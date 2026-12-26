@@ -16,13 +16,25 @@ const MAX_STREAMING_DRAFTS_PER_SESSION = 20
 const MAX_PLUGIN_INSTALL_LOGS = 500
 const THEME_STORAGE_KEY = 'elysia:ui:theme'
 const SIDEBAR_STORAGE_KEY = 'elysia:ui:sidebarCollapsed'
+const COMPANION_WIDTH_STORAGE_KEY = 'elysia:ui:companionWidth'
+
+/** Default width (px) of the docked Agent companion split pane. */
+export const DEFAULT_AGENT_COMPANION_WIDTH_PX = 430
+/** Minimum resizable width (px) of the docked Agent companion split pane. */
+export const MIN_AGENT_COMPANION_WIDTH_PX = 360
+/** Maximum resizable width (px) of the docked Agent companion split pane. */
+export const MAX_AGENT_COMPANION_WIDTH_PX = 680
+
 const DEFAULT_THEME: StudioTheme = 'light'
 const DARK_THEME: StudioTheme = 'dark'
+const DEFAULT_WS_STATUS: StudioWsStatus = 'idle'
+const DEFAULT_IS_SIDEBAR_COLLAPSED = true
 const DEFAULT_PLUGINS_HUB_TAB: PluginsHubTab = 'all'
 const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
 const LEGACY_DRAFT_SOURCE_ID = '__legacy__'
 const STORAGE_TRUE_VALUE = 'true'
 const MAX_VISIBLE_TOASTS = 4
+const INITIAL_TOAST_ID = 1
 const DEFAULT_TOAST_TONE: StudioToastTone = 'info'
 const PENDING_APPROVAL_STATUS = 'pending'
 
@@ -179,6 +191,9 @@ export interface StudioStoreState {
   readonly isCommandPaletteOpen: boolean
   readonly isInspectorOpen: boolean
   readonly inspectorRecord: StudioInspectorRecord | null
+  readonly isAgentCompanionOpen: boolean
+  readonly agentCompanionWidthPx: number
+  readonly agentCompanionSessionId: string | null
   readonly hasUnsavedDraft: boolean
   readonly unsavedDraftLabel: string | null
   readonly unsavedDrafts: Readonly<Record<string, UnsavedDraftEntry>>
@@ -218,7 +233,12 @@ export interface StudioStoreState {
   readonly setSidebarCollapsed: (isCollapsed: boolean, shouldPersist?: boolean) => void
   readonly setCommandPaletteOpen: (isOpen: boolean) => void
   readonly openInspector: (record: StudioInspectorRecord) => void
+  readonly closeInspector: () => void
   readonly toggleInspector: () => void
+  readonly toggleAgentCompanion: () => void
+  readonly setAgentCompanionOpen: (isOpen: boolean) => void
+  readonly setAgentCompanionWidthPx: (widthPx: number) => void
+  readonly setAgentCompanionSessionId: (sessionId: string | null) => void
   readonly upsertUnsavedDraft: (entry: UnsavedDraftEntry) => void
   readonly removeUnsavedDraft: (sourceId: string) => void
   readonly clearAllUnsavedDrafts: () => void
@@ -252,7 +272,27 @@ export function hasStoredSidebarPreference(): boolean {
 
 function isStoredSidebarCollapsed(): boolean {
   const stored = readStorageItem(SIDEBAR_STORAGE_KEY)
-  return stored === null ? true : stored === STORAGE_TRUE_VALUE
+  return stored === null ? DEFAULT_IS_SIDEBAR_COLLAPSED : stored === STORAGE_TRUE_VALUE
+}
+
+/**
+ * Clamp a requested Agent companion split-pane width into the supported pixel bounds.
+ *
+ * @param widthPx - Raw width candidate in CSS pixels.
+ * @returns Rounded pixel width clamped to `[MIN_AGENT_COMPANION_WIDTH_PX, MAX_AGENT_COMPANION_WIDTH_PX]`.
+ */
+export function clampAgentCompanionWidthPx(widthPx: number): number {
+  if (!Number.isFinite(widthPx)) return DEFAULT_AGENT_COMPANION_WIDTH_PX
+  return Math.min(
+    MAX_AGENT_COMPANION_WIDTH_PX,
+    Math.max(MIN_AGENT_COMPANION_WIDTH_PX, Math.round(widthPx)),
+  )
+}
+
+function readStoredCompanionWidthPx(): number {
+  const stored = readStorageItem(COMPANION_WIDTH_STORAGE_KEY)
+  if (stored === null) return DEFAULT_AGENT_COMPANION_WIDTH_PX
+  return clampAgentCompanionWidthPx(Number.parseFloat(stored))
 }
 
 function persistNonSensitivePreference(key: string, value: string): void {
@@ -396,7 +436,7 @@ type StoreSetter = (
 
 function buildConnectionSlice(set: StoreSetter) {
   return {
-    wsStatus: 'idle' as StudioWsStatus,
+    wsStatus: DEFAULT_WS_STATUS,
     lastSeq: null as number | null,
     serverEpoch: null as string | null,
     reconnectAttempt: 0,
@@ -528,6 +568,9 @@ function buildUiSlice(set: StoreSetter) {
     isCommandPaletteOpen: false,
     isInspectorOpen: false,
     inspectorRecord: null as StudioInspectorRecord | null,
+    isAgentCompanionOpen: false,
+    agentCompanionWidthPx: readStoredCompanionWidthPx(),
+    agentCompanionSessionId: null as string | null,
     ...EMPTY_UNSAVED_DRAFTS_STATE,
     draftDiscardNonce: 0,
     setActivePage: (activePage: StudioPage) =>
@@ -580,7 +623,19 @@ function buildUiSlice(set: StoreSetter) {
     setCommandPaletteOpen: (isCommandPaletteOpen: boolean) => set({ isCommandPaletteOpen }),
     openInspector: (inspectorRecord: StudioInspectorRecord) =>
       set({ isInspectorOpen: true, inspectorRecord }),
+    closeInspector: () => set({ isInspectorOpen: false, inspectorRecord: null }),
     toggleInspector: () => set((state) => ({ isInspectorOpen: !state.isInspectorOpen })),
+    toggleAgentCompanion: () =>
+      set((state) => ({ isAgentCompanionOpen: !state.isAgentCompanionOpen })),
+    setAgentCompanionOpen: (isAgentCompanionOpen: boolean) => set({ isAgentCompanionOpen }),
+    setAgentCompanionWidthPx: (widthPx: number) =>
+      set(() => {
+        const clamped = clampAgentCompanionWidthPx(widthPx)
+        persistNonSensitivePreference(COMPANION_WIDTH_STORAGE_KEY, String(clamped))
+        return { agentCompanionWidthPx: clamped }
+      }),
+    setAgentCompanionSessionId: (agentCompanionSessionId: string | null) =>
+      set({ agentCompanionSessionId }),
     upsertUnsavedDraft: (entry: UnsavedDraftEntry) =>
       set((state) => {
         const unsavedDrafts = { ...state.unsavedDrafts, [entry.sourceId]: entry }
@@ -615,7 +670,7 @@ function buildUiSlice(set: StoreSetter) {
 }
 
 function buildToastSlice(set: StoreSetter) {
-  let nextToastId = 1
+  let nextToastId = INITIAL_TOAST_ID
   return {
     toasts: [] as readonly StudioToast[],
     pushToast: (toast: StudioToastInput): number => {

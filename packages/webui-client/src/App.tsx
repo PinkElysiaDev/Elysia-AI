@@ -3,6 +3,7 @@ import type {
   AuthLoginRequest,
   AuthStatusResponse,
   ControlPlaneInstalledPluginSummary,
+  ControlPlaneLogEntry,
   LlmListModelsOutput,
   RpcManifest,
 } from '@elysia-ai/webui/contracts'
@@ -28,6 +29,8 @@ import {
   useState,
 } from 'react'
 import { useShallow } from 'zustand/react/shallow'
+import { AgentCompanionPane } from './components/agent/AgentCompanionPane.tsx'
+import type { AgentPageContextChip } from './components/agent/AgentComposerDock.tsx'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
 import { PluginCustomNavPageHost } from './components/PluginUiHost.tsx'
@@ -37,6 +40,8 @@ import {
   StudioPage,
   StudioShell,
 } from './components/StudioShell.tsx'
+import { resolveShellTitle } from './components/shell/navigation.ts'
+import { RecordInspectorSlideOver } from './components/shell/RecordInspectorSlideOver.tsx'
 import { UnsavedDraftLeaveDialog } from './components/UnsavedDraftLeaveDialog.tsx'
 import { StudioButton, StudioModal, StudioToaster } from './components/ui/index.ts'
 import {
@@ -85,9 +90,22 @@ import { SplashOnboardingPage } from './pages/SplashOnboardingPage.tsx'
 
 const QUERY_STALE_TIME_MS = 10_000
 const DEFAULT_QUERY_RETRY_COUNT = 1
-const JSON_INDENT_SPACES = 2
-const DEFAULT_INSPECTOR_TITLE = '详情栏'
 const OBSERVER_ROLE = 'observer'
+const COMPANION_TOGGLE_SHORTCUT_KEY = 'j'
+const KEY_EVENT_NAME = 'keydown'
+const BEFORE_UNLOAD_EVENT_NAME = 'beforeunload'
+const THEME_DATA_ATTRIBUTE = 'data-theme'
+const QUERY_CACHE_UPDATED_EVENT = 'updated'
+const QUERY_CACHE_ERROR_ACTION = 'error'
+const ROOT_FALLBACK_PATH = '/'
+const LOG_INSPECTOR_TITLE_PREFIX = '日志 · '
+const PAGE_CONTEXT_ID_PREFIX = 'page:'
+const PAGE_CONTEXT_CHIP_PREFIX = '@当前页面: '
+const PAGE_CONTEXT_SUMMARY_PREFIX = '当前左侧视图：'
+const PALETTE_SECTION_NAV = '导航'
+const PALETTE_SECTION_PLUGINS = '已装载插件'
+const PALETTE_SECTION_SYSTEM = '系统运维'
+const PALETTE_SECTION_UI = '界面'
 
 const PLUGIN_LLM_PACKAGE = '@elysia-ai/plugin-llm'
 const PLUGIN_LLM_SOURCES_TAB = 'sources'
@@ -142,16 +160,16 @@ function isRootLandingPath(): boolean {
 }
 
 function deriveIsOnboardingNeeded(
-  onboardingData: AgentOnboardingStatusOutput | undefined,
-  llmModelsData: LlmListModelsOutput | undefined,
+  onboardingStatus: AgentOnboardingStatusOutput | undefined,
+  llmModelsOutput: LlmListModelsOutput | undefined,
 ): boolean {
-  if (typeof onboardingData?.needsSetup === 'boolean') {
-    return onboardingData.needsSetup
+  if (typeof onboardingStatus?.needsSetup === 'boolean') {
+    return onboardingStatus.needsSetup
   }
   return (
-    Array.isArray(llmModelsData?.items) &&
-    llmModelsData.items.length === 0 &&
-    typeof llmModelsData.defaultModel === 'string'
+    Array.isArray(llmModelsOutput?.items) &&
+    llmModelsOutput.items.length === 0 &&
+    typeof llmModelsOutput.defaultModel === 'string'
   )
 }
 
@@ -395,20 +413,86 @@ function LoginModal(props: {
   )
 }
 
-function renderInspectorDetails(record: StudioInspectorRecord | null): JSX.Element | undefined {
-  if (!record) return undefined
-  return (
-    <div className="space-y-2">
-      {record.subtitle && (
-        <div className="text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-          {record.subtitle}
-        </div>
-      )}
-      <pre className="p-2.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] studio-mono text-[11px] overflow-x-auto overflow-y-hidden whitespace-pre-wrap">
-        {JSON.stringify(record.fields, null, JSON_INDENT_SPACES)}
-      </pre>
-    </div>
-  )
+function buildCurrentPageChip(params: {
+  readonly route: StudioRoute
+  readonly activePage: StudioPage
+  readonly activeCustomNavPageId: string | null
+  readonly configuredPlugins: readonly ControlPlaneInstalledPluginSummary[]
+  readonly manifest?: RpcManifest
+  readonly hasMemory: boolean
+}): AgentPageContextChip | null {
+  const { route } = params
+  if (route.kind === StudioRouteKind.CHAT || route.kind === StudioRouteKind.SPLASH) {
+    return null
+  }
+  const title = resolveShellTitle({
+    activeRoute: route,
+    activePage: params.activePage,
+    activeCustomNavPageId: params.activeCustomNavPageId,
+    configuredPlugins: params.configuredPlugins,
+    manifestMcpApps: params.manifest?.mcpApps,
+    dynamicNavPages: params.manifest?.navPages,
+    hasMemory: params.hasMemory,
+  })
+  const routeKey = resolvePageTransitionKey(route)
+  return {
+    id: `${PAGE_CONTEXT_ID_PREFIX}${routeKey}`,
+    label: `${PAGE_CONTEXT_CHIP_PREFIX}${title}`,
+    summary: `${PAGE_CONTEXT_SUMMARY_PREFIX}${title} (${routeKey})`,
+  }
+}
+
+function buildGenericInspectorRecord(title: string, payload: unknown): StudioInspectorRecord {
+  const fields =
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Readonly<Record<string, unknown>>)
+      : { value: payload }
+  return { title, fields }
+}
+
+function buildLogInspectorRecord(entry: ControlPlaneLogEntry): StudioInspectorRecord {
+  return {
+    title: `${LOG_INSPECTOR_TITLE_PREFIX}${entry.scope}`,
+    subtitle: `${entry.level.toUpperCase()} · #${String(entry.seq)}`,
+    fields: {
+      seq: entry.seq,
+      timestamp: new Date(entry.timestamp).toISOString(),
+      level: entry.level,
+      scope: entry.scope,
+      message: entry.message,
+      ...(entry.plugin ? { plugin: entry.plugin } : {}),
+      ...(entry.fiberId ? { fiberId: entry.fiberId } : {}),
+      ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+      ...(entry.turnId ? { turnId: entry.turnId } : {}),
+      ...(entry.traceId ? { traceId: entry.traceId } : {}),
+      ...(entry.spanId ? { spanId: entry.spanId } : {}),
+      ...(entry.fields ? { fields: entry.fields } : {}),
+    },
+  }
+}
+
+function parseRouteString(routePath: string): StudioRoute {
+  const [pathnamePart, queryPart = ''] = routePath.split('?')
+  const cleanedPath = pathnamePart?.split('#')[0] ?? ROOT_FALLBACK_PATH
+  const cleanedSearch = queryPart.split('#')[0] ?? ''
+  return parseStudioLocation(cleanedPath, cleanedSearch.length > 0 ? `?${cleanedSearch}` : '')
+}
+
+function useAgentCompanionShortcut(onToggleCompanion: () => void): void {
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      const isToggleCombo =
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === COMPANION_TOGGLE_SHORTCUT_KEY
+      if (!isToggleCombo) return
+      event.preventDefault()
+      onToggleCompanion()
+    }
+    window.addEventListener(KEY_EVENT_NAME, handleKeyDown)
+    return () => window.removeEventListener(KEY_EVENT_NAME, handleKeyDown)
+  }, [onToggleCompanion])
 }
 
 function isCacheUnauthorizedErrorEvent(event: {
@@ -416,8 +500,8 @@ function isCacheUnauthorizedErrorEvent(event: {
   readonly action?: { readonly type: string; readonly error?: unknown }
 }): boolean {
   return (
-    event.type === 'updated' &&
-    event.action?.type === 'error' &&
+    event.type === QUERY_CACHE_UPDATED_EVENT &&
+    event.action?.type === QUERY_CACHE_ERROR_ACTION &&
     isUnauthorizedError(event.action.error)
   )
 }
@@ -480,7 +564,7 @@ function useWorkbenchLifecycle(params: {
   shouldSubscribeRef.current = shouldSubscribeTurnDelta
 
   useLayoutEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
+    document.documentElement.setAttribute(THEME_DATA_ATTRIBUTE, theme)
   }, [theme])
 
   useExternalQueryClient401Recovery(queryClient, isExternalQueryClient)
@@ -560,12 +644,12 @@ function buildPaletteActions(params: {
   readonly isSidebarCollapsed: boolean
   readonly toggleSidebar: () => void
   readonly toggleTheme: () => void
-  readonly toggleInspector: () => void
+  readonly toggleAgentCompanion: () => void
 }): readonly CommandPaletteAction[] {
   const pluginActions: CommandPaletteAction[] = params.configuredPlugins.map((plugin) => ({
     id: `plugin-${plugin.packageName}`,
     label: plugin.manifest.displayName || plugin.packageName,
-    section: '已装载插件',
+    section: PALETTE_SECTION_PLUGINS,
     icon: resolvePluginIcon(plugin.packageName, plugin.manifest.category),
     keywords: [plugin.packageName, plugin.manifest.category, plugin.description],
     onSelect: () =>
@@ -579,20 +663,20 @@ function buildPaletteActions(params: {
     {
       id: 'nav-chat',
       label: 'Agent 对话空间',
-      section: '导航',
+      section: PALETTE_SECTION_NAV,
       onSelect: () => params.navigate({ kind: StudioRouteKind.CHAT }),
     },
     {
       id: 'nav-setup',
       label: '大模型快速连接向导',
-      section: '导航',
+      section: PALETTE_SECTION_NAV,
       keywords: ['setup', 'llm', 'onboarding', 'splash'],
       onSelect: () => params.navigate({ kind: StudioRouteKind.SPLASH }),
     },
     {
       id: 'nav-plugins',
       label: '插件中心与市场',
-      section: '导航',
+      section: PALETTE_SECTION_NAV,
       keywords: ['plugins', 'market', 'install'],
       onSelect: () => params.navigate({ kind: StudioRouteKind.PLUGINS }),
     },
@@ -600,42 +684,43 @@ function buildPaletteActions(params: {
     {
       id: 'nav-system-status',
       label: '系统状态与诊断',
-      section: '系统运维',
+      section: PALETTE_SECTION_SYSTEM,
       keywords: ['dashboard', 'health', 'diagnostics'],
       onSelect: () => params.navigate({ kind: StudioRouteKind.SYSTEM_STATUS }),
     },
     {
       id: 'nav-system-logs',
       label: '实时日志流',
-      section: '系统运维',
+      section: PALETTE_SECTION_SYSTEM,
       keywords: ['logs', 'tail'],
       onSelect: () => params.navigate({ kind: StudioRouteKind.SYSTEM_LOGS }),
     },
     {
       id: 'nav-system-config',
       label: '源码与历史',
-      section: '系统运维',
+      section: PALETTE_SECTION_SYSTEM,
       keywords: ['config', 'jsonc', 'history'],
       onSelect: () => params.navigate({ kind: StudioRouteKind.SYSTEM_CONFIG }),
     },
     {
       id: 'ui-sidebar',
       label: params.isSidebarCollapsed ? '展开侧边栏' : '收起侧边栏',
-      section: '界面',
+      section: PALETTE_SECTION_UI,
       shortcut: '⌘B',
       onSelect: params.toggleSidebar,
     },
     {
       id: 'ui-theme',
       label: '切换浅色 / 深色主题',
-      section: '界面',
+      section: PALETTE_SECTION_UI,
       onSelect: params.toggleTheme,
     },
     {
-      id: 'ui-inspector',
-      label: '开关右侧详情抽屉',
-      section: '界面',
-      onSelect: params.toggleInspector,
+      id: 'ui-agent-companion',
+      label: '开关右侧 Agent 对话侧栏',
+      section: PALETTE_SECTION_UI,
+      shortcut: '⌘J',
+      onSelect: params.toggleAgentCompanion,
     },
   ]
 }
@@ -658,6 +743,7 @@ interface ActiveWorkspaceParams {
   readonly onNavigateRoute: (next: StudioRoute, options?: GuardedNavigateOptions) => void
   readonly onOpenRouteString: (routePath: string) => void
   readonly onInspect: (title: string, payload: unknown) => void
+  readonly onInspectLogEntry: (entry: ControlPlaneLogEntry) => void
   readonly onDismissSplash: () => void
 }
 
@@ -815,7 +901,7 @@ function renderRoutedWorkspace(params: ActiveWorkspaceParams): JSX.Element {
         />
       )
     case StudioRouteKind.SYSTEM_LOGS:
-      return <LogsPage rpcClient={rpcClient} />
+      return <LogsPage rpcClient={rpcClient} onInspect={params.onInspectLogEntry} />
     case StudioRouteKind.SYSTEM_CONFIG:
       return <ConfigPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
     case StudioRouteKind.SYSTEM_SANDBOX:
@@ -847,7 +933,14 @@ function useShellUiSlice() {
       isInspectorOpen: state.isInspectorOpen,
       inspectorRecord: state.inspectorRecord,
       openInspector: state.openInspector,
-      onToggleInspector: state.toggleInspector,
+      closeInspector: state.closeInspector,
+      isAgentCompanionOpen: state.isAgentCompanionOpen,
+      agentCompanionWidthPx: state.agentCompanionWidthPx,
+      agentCompanionSessionId: state.agentCompanionSessionId,
+      toggleAgentCompanion: state.toggleAgentCompanion,
+      setAgentCompanionOpen: state.setAgentCompanionOpen,
+      setAgentCompanionWidthPx: state.setAgentCompanionWidthPx,
+      setAgentCompanionSessionId: state.setAgentCompanionSessionId,
       hasUnsavedDraft: state.hasUnsavedDraft,
       unsavedDraftLabel: state.unsavedDraftLabel,
       unsavedDrafts: state.unsavedDrafts,
@@ -861,6 +954,9 @@ function WorkbenchOverlays(props: {
   readonly isCommandPaletteOpen: boolean
   readonly onCommandPaletteChange: (isOpen: boolean) => void
   readonly paletteActions: readonly CommandPaletteAction[]
+  readonly isInspectorOpen: boolean
+  readonly inspectorRecord: StudioInspectorRecord | null
+  readonly onCloseInspector: () => void
   readonly isLoginRequired: boolean
   readonly isLoginPending: boolean
   readonly loginError: unknown
@@ -877,6 +973,11 @@ function WorkbenchOverlays(props: {
         isOpen={props.isCommandPaletteOpen}
         onOpenChange={props.onCommandPaletteChange}
         actions={props.paletteActions}
+      />
+      <RecordInspectorSlideOver
+        isOpen={props.isInspectorOpen}
+        record={props.inspectorRecord}
+        onClose={props.onCloseInspector}
       />
       <LoginModal
         isOpen={props.isLoginRequired}
@@ -920,9 +1021,19 @@ function useBeforeUnloadGuard(hasUnsavedDraft: boolean): void {
       event.preventDefault()
       event.returnValue = ''
     }
-    window.addEventListener('beforeunload', handleBeforeUnload)
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+    window.addEventListener(BEFORE_UNLOAD_EVENT_NAME, handleBeforeUnload)
+    return () => window.removeEventListener(BEFORE_UNLOAD_EVENT_NAME, handleBeforeUnload)
   }, [hasUnsavedDraft])
+}
+
+function useInspectorRouteReset(routeTransitionKey: string, closeInspector: () => void): void {
+  const previousRouteKeyRef = useRef(routeTransitionKey)
+  useEffect(() => {
+    if (previousRouteKeyRef.current !== routeTransitionKey) {
+      previousRouteKeyRef.current = routeTransitionKey
+      closeInspector()
+    }
+  }, [closeInspector, routeTransitionKey])
 }
 
 function useStudioNavigation(params: {
@@ -983,14 +1094,7 @@ function useStudioNavigation(params: {
 
   const handleOpenRouteString = useCallback(
     (routePath: string) => {
-      const [pathnamePart, queryPart = ''] = routePath.split('?')
-      const cleanedPath = pathnamePart?.split('#')[0] ?? '/'
-      const cleanedSearch = queryPart.split('#')[0] ?? ''
-      const parsed = parseStudioLocation(
-        cleanedPath,
-        cleanedSearch.length > 0 ? `?${cleanedSearch}` : '',
-      )
-      navigateGuarded(parsed)
+      navigateGuarded(parseRouteString(routePath))
     },
     [navigateGuarded],
   )
@@ -1028,6 +1132,8 @@ function StudioWorkbench(props: {
 
   useSyncRouteAndSidebar(route, ui.isSidebarCollapsed, ui.setActivePage, ui.setSidebarCollapsed)
   useBeforeUnloadGuard(ui.hasUnsavedDraft)
+  useAgentCompanionShortcut(ui.toggleAgentCompanion)
+  useInspectorRouteReset(resolvePageTransitionKey(route), ui.closeInspector)
 
   const { authQuery, manifestQuery, catalogQuery, onboardingQuery, llmModelsQuery, loginMutation } =
     useWorkbenchLifecycle({
@@ -1035,7 +1141,7 @@ function StudioWorkbench(props: {
       queryClient: props.queryClient,
       isExternalQueryClient: props.isExternalQueryClient,
       shouldAutoConnectWs: props.shouldAutoConnectWs,
-      shouldSubscribeTurnDelta: route.kind === StudioRouteKind.CHAT,
+      shouldSubscribeTurnDelta: route.kind === StudioRouteKind.CHAT || ui.isAgentCompanionOpen,
       wsOptions: props.wsOptions,
     })
 
@@ -1060,11 +1166,14 @@ function StudioWorkbench(props: {
 
   const handleInspect = useCallback(
     (title: string, payload: unknown) => {
-      const fields =
-        payload !== null && typeof payload === 'object' && !Array.isArray(payload)
-          ? (payload as Readonly<Record<string, unknown>>)
-          : { value: payload }
-      ui.openInspector({ title, fields })
+      ui.openInspector(buildGenericInspectorRecord(title, payload))
+    },
+    [ui.openInspector],
+  )
+
+  const handleInspectLogEntry = useCallback(
+    (entry: ControlPlaneLogEntry) => {
+      ui.openInspector(buildLogInspectorRecord(entry))
     },
     [ui.openInspector],
   )
@@ -1078,9 +1187,61 @@ function StudioWorkbench(props: {
   )
   const hasMemory = manifestQuery.data?.capabilities?.hasMemory ?? true
 
+  const activeStudioPage = mapRouteToStudioPage(effectiveRoute)
+  const activeCustomNavPageId =
+    effectiveRoute.kind === StudioRouteKind.CUSTOM_NAV ? effectiveRoute.navPageId : null
+
+  const currentPageChip = useMemo(
+    () =>
+      buildCurrentPageChip({
+        route: effectiveRoute,
+        activePage: activeStudioPage,
+        activeCustomNavPageId,
+        configuredPlugins,
+        manifest: manifestQuery.data,
+        hasMemory,
+      }),
+    [
+      activeCustomNavPageId,
+      activeStudioPage,
+      configuredPlugins,
+      effectiveRoute,
+      hasMemory,
+      manifestQuery.data,
+    ],
+  )
+
   const handleToggleTheme = useCallback(
     () => runThemeViewTransition(ui.onToggleTheme),
     [ui.onToggleTheme],
+  )
+
+  const handleOpenPendingApprovals = useCallback(() => {
+    if (effectiveRoute.kind === StudioRouteKind.CHAT) {
+      navigation.navigateGuarded({ kind: StudioRouteKind.CHAT })
+      return
+    }
+    const latestPending = useStudioStore.getState().pendingApprovals[0]
+    if (latestPending?.sessionId) {
+      ui.setAgentCompanionSessionId(latestPending.sessionId)
+    }
+    ui.setAgentCompanionOpen(true)
+  }, [
+    effectiveRoute.kind,
+    navigation.navigateGuarded,
+    ui.setAgentCompanionOpen,
+    ui.setAgentCompanionSessionId,
+  ])
+
+  const handleOpenCompanionInMain = useCallback(
+    (sessionId: string | null) => {
+      ui.setAgentCompanionOpen(false)
+      navigation.navigateGuarded({
+        kind: StudioRouteKind.CHAT,
+        ...(sessionId !== null ? { sessionId } : {}),
+      })
+    },
+    [navigation.navigateGuarded, ui.setAgentCompanionOpen],
   )
 
   const paletteActions = useMemo(
@@ -1091,26 +1252,38 @@ function StudioWorkbench(props: {
         isSidebarCollapsed: ui.isSidebarCollapsed,
         toggleSidebar: ui.onToggleSidebar,
         toggleTheme: handleToggleTheme,
-        toggleInspector: ui.onToggleInspector,
+        toggleAgentCompanion: ui.toggleAgentCompanion,
       }),
     [
       configuredPlugins,
       handleToggleTheme,
       navigation.navigateGuarded,
       ui.isSidebarCollapsed,
-      ui.onToggleInspector,
       ui.onToggleSidebar,
+      ui.toggleAgentCompanion,
     ],
   )
+
+  const companionPane = ui.isAgentCompanionOpen ? (
+    <AgentCompanionPane
+      rpcClient={props.rpcClient}
+      isReadOnly={isReadOnly}
+      widthPx={ui.agentCompanionWidthPx}
+      sessionId={ui.agentCompanionSessionId}
+      currentPageChip={currentPageChip}
+      onResizeWidthPx={ui.setAgentCompanionWidthPx}
+      onChangeSessionId={ui.setAgentCompanionSessionId}
+      onOpenInMainWorkspace={handleOpenCompanionInMain}
+      onClose={() => ui.setAgentCompanionOpen(false)}
+    />
+  ) : null
 
   return (
     <>
       <StudioShell
-        activePage={mapRouteToStudioPage(effectiveRoute)}
+        activePage={activeStudioPage}
         activeRoute={effectiveRoute}
-        activeCustomNavPageId={
-          effectiveRoute.kind === StudioRouteKind.CUSTOM_NAV ? effectiveRoute.navPageId : null
-        }
+        activeCustomNavPageId={activeCustomNavPageId}
         onSelectPage={navigation.handleSelectPageGuarded}
         onNavigateRoute={navigation.navigateGuarded}
         onSelectCustomNavPage={navigation.handleSelectCustomNavPageGuarded}
@@ -1121,17 +1294,13 @@ function StudioWorkbench(props: {
         isSidebarCollapsed={ui.isSidebarCollapsed}
         onToggleSidebar={ui.onToggleSidebar}
         wsStatusBadge={<WsStatusBadge />}
-        pendingApprovalBadge={
-          <PendingApprovalBadge
-            onOpenApprovals={() => navigation.navigateGuarded({ kind: StudioRouteKind.CHAT })}
-          />
-        }
+        pendingApprovalBadge={<PendingApprovalBadge onOpenApprovals={handleOpenPendingApprovals} />}
         topBanners={<StudioStatusBanners onApplyBuildUpdate={props.onApplyBuildUpdate} />}
         onOpenCommandPalette={() => ui.setCommandPaletteOpen(true)}
-        isInspectorOpen={ui.isInspectorOpen}
-        inspectorTitle={ui.inspectorRecord?.title ?? DEFAULT_INSPECTOR_TITLE}
-        inspectorContent={renderInspectorDetails(ui.inspectorRecord)}
-        onToggleInspector={ui.onToggleInspector}
+        isCompanionOpen={ui.isAgentCompanionOpen}
+        companionWidthPx={ui.agentCompanionWidthPx}
+        onToggleCompanion={ui.toggleAgentCompanion}
+        companionPane={companionPane}
         hasMemory={hasMemory}
         hasMcpApps={(manifestQuery.data?.mcpApps.length ?? 0) > 0}
         dynamicNavPages={manifestQuery.data?.navPages}
@@ -1152,6 +1321,7 @@ function StudioWorkbench(props: {
           onNavigateRoute: navigation.navigateGuarded,
           onOpenRouteString: navigation.handleOpenRouteString,
           onInspect: handleInspect,
+          onInspectLogEntry: handleInspectLogEntry,
           onDismissSplash: dismissSplash,
         })}
       </StudioShell>
@@ -1159,6 +1329,9 @@ function StudioWorkbench(props: {
         isCommandPaletteOpen={ui.isCommandPaletteOpen}
         onCommandPaletteChange={ui.setCommandPaletteOpen}
         paletteActions={paletteActions}
+        isInspectorOpen={ui.isInspectorOpen}
+        inspectorRecord={ui.inspectorRecord}
+        onCloseInspector={ui.closeInspector}
         isLoginRequired={isLoginRequired}
         isLoginPending={loginMutation.isPending}
         loginError={loginMutation.error}

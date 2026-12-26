@@ -1,4 +1,4 @@
-import { Command, Moon, PanelRight, Sun, X } from 'lucide-react'
+import { Command, MessageSquareCode, Moon, Sun, X } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion, type Variants } from 'motion/react'
 import { type JSX, type ReactNode, useState } from 'react'
 import {
@@ -16,6 +16,18 @@ const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const QUICK_NAV_LABEL = '快速导航'
 const QUICK_NAV_KEY_HINT = 'K'
 const QUICK_NAV_TEST_ID = 'topbar-quick-nav-btn'
+const COMPANION_TOGGLE_TEST_ID = 'topbar-agent-companion-btn'
+const COMPANION_TOOLTIP_LABEL = '侧栏对话 (Ctrl+J)'
+const COMPANION_ARIA_LABEL = '伴随式 Agent 对话'
+const DARK_THEME = 'dark'
+const LIGHT_THEME_LABEL = '切换浅色主题'
+const DARK_THEME_LABEL = '切换深色主题'
+const THEME_TOGGLE_ARIA_LABEL = '切换浅色深色主题'
+const INSPECTOR_DRAWER_ARIA_LABEL = '详情侧滑抽屉'
+const INSPECTOR_CLOSE_ARIA_LABEL = '关闭详情栏'
+const INSPECTOR_EMPTY_HINT = '选择任意条目查看详情'
+const COMPANION_ACTIVE_CLASS =
+  'bg-[var(--studio-accent-soft)] text-[var(--studio-accent)] border border-[var(--studio-accent-border)]'
 const FADE_HIDDEN_STATE = { opacity: 0 } as const
 const FADE_VISIBLE_STATE = { opacity: 1 } as const
 const QUICK_NAV_BUTTON_CLASS =
@@ -68,29 +80,36 @@ function QuickNavButton(props: { readonly onClick: () => void }): JSX.Element {
 
 function TopBarIconActions(props: {
   readonly theme: 'light' | 'dark'
-  readonly onToggleInspector: () => void
+  readonly isCompanionOpen: boolean
+  readonly onToggleCompanion?: () => void
   readonly onToggleTheme: () => void
 }): JSX.Element {
-  const nextThemeLabel = props.theme === 'dark' ? '切换浅色主题' : '切换深色主题'
+  const isDarkTheme = props.theme === DARK_THEME
+  const nextThemeLabel = isDarkTheme ? LIGHT_THEME_LABEL : DARK_THEME_LABEL
   return (
     <>
-      <StudioTooltip label="详情栏" side="bottom">
-        <StudioButton
-          variant="ghost"
-          size="sm"
-          isIconOnly
-          icon={PanelRight}
-          aria-label="切换侧滑详情抽屉"
-          onClick={props.onToggleInspector}
-        />
-      </StudioTooltip>
+      {props.onToggleCompanion && (
+        <StudioTooltip label={COMPANION_TOOLTIP_LABEL} side="bottom">
+          <StudioButton
+            variant="ghost"
+            size="sm"
+            isIconOnly
+            icon={MessageSquareCode}
+            data-testid={COMPANION_TOGGLE_TEST_ID}
+            aria-label={COMPANION_ARIA_LABEL}
+            aria-pressed={props.isCompanionOpen}
+            className={props.isCompanionOpen ? COMPANION_ACTIVE_CLASS : undefined}
+            onClick={props.onToggleCompanion}
+          />
+        </StudioTooltip>
+      )}
       <StudioTooltip label={nextThemeLabel} side="bottom">
         <StudioButton
           variant="ghost"
           size="sm"
           isIconOnly
-          icon={props.theme === 'dark' ? Sun : Moon}
-          aria-label="切换浅色深色主题"
+          icon={isDarkTheme ? Sun : Moon}
+          aria-label={THEME_TOGGLE_ARIA_LABEL}
           onClick={props.onToggleTheme}
         />
       </StudioTooltip>
@@ -100,7 +119,7 @@ function TopBarIconActions(props: {
 
 /**
  * Sticky Plane-2 glass top bar showing the active route title, command trigger, status pills,
- * detail-drawer toggle, and theme switch.
+ * Agent companion pane toggle, and theme switch.
  *
  * @param props - Title, isolated badge nodes, theme state, and action callbacks.
  * @returns Top navigation `<header>`.
@@ -110,8 +129,10 @@ export function StudioTopBar(props: {
   readonly wsStatusBadge: ReactNode
   readonly pendingApprovalBadge: ReactNode
   readonly theme: 'light' | 'dark'
+  readonly isCompanionOpen?: boolean
   readonly onOpenCommandPalette: () => void
-  readonly onToggleInspector: () => void
+  readonly onToggleCompanion?: () => void
+  readonly onToggleInspector?: () => void
   readonly onToggleTheme: () => void
 }): JSX.Element {
   return (
@@ -123,7 +144,8 @@ export function StudioTopBar(props: {
         {props.pendingApprovalBadge}
         <TopBarIconActions
           theme={props.theme}
-          onToggleInspector={props.onToggleInspector}
+          isCompanionOpen={props.isCompanionOpen === true}
+          onToggleCompanion={props.onToggleCompanion ?? props.onToggleInspector}
           onToggleTheme={props.onToggleTheme}
         />
       </div>
@@ -149,7 +171,7 @@ export function InspectorDrawer(props: {
       {props.isOpen && (
         <motion.aside
           key="studio-inspector"
-          aria-label="详情侧滑抽屉"
+          aria-label={INSPECTOR_DRAWER_ARIA_LABEL}
           variants={props.isReducedMotion ? REDUCED_SLIDE_OVER_VARIANTS : SLIDE_OVER_VARIANTS}
           initial="hidden"
           animate="visible"
@@ -163,13 +185,13 @@ export function InspectorDrawer(props: {
               size="xs"
               isIconOnly
               icon={X}
-              aria-label="关闭详情栏"
+              aria-label={INSPECTOR_CLOSE_ARIA_LABEL}
               onClick={props.onClose}
             />
           </div>
           <div className="p-3 text-xs space-y-3">
             {props.content ?? (
-              <div className="text-[var(--studio-ink-muted)]">选择任意条目查看详情</div>
+              <div className="text-[var(--studio-ink-muted)]">{INSPECTOR_EMPTY_HINT}</div>
             )}
             <SlotHost
               targetSlot={SLOT_INSPECTOR_PANEL}

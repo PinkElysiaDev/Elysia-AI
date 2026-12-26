@@ -5,7 +5,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import * as Tooltip from '@radix-ui/react-tooltip'
 import { motion, useReducedMotion } from 'motion/react'
-import { type JSX, type ReactNode, useEffect } from 'react'
+import { type CSSProperties, type JSX, type ReactNode, useEffect } from 'react'
 import { PAGE_TRANSITION_VARIANTS } from '../lib/motion.ts'
 import { type StudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { resolveShellTitle, StudioPage } from './shell/navigation.ts'
@@ -37,6 +37,10 @@ export {
 const KEY_EVENT_NAME = 'keydown'
 const SIDEBAR_TOGGLE_SHORTCUT_KEY = 'b'
 const DEFAULT_WS_STATUS: StudioWsStatus = 'idle'
+const DEFAULT_COMPANION_WIDTH_PX = 430
+const DEFAULT_INSPECTOR_TITLE = '详情栏'
+const RIGHT_DOCK_WIDTH_CSS_VAR = '--studio-right-dock-width'
+const ZERO_DOCK_WIDTH_CSS = '0px'
 const SHELL_ROOT_CLASS =
   'h-screen w-screen flex flex-col overflow-clip bg-[var(--studio-canvas)] text-[var(--studio-ink-primary)]'
 const MAIN_BASE_CLASS = 'relative flex-1 min-w-0 studio-aura bg-[var(--studio-canvas)]'
@@ -82,10 +86,18 @@ export interface StudioShellProps {
   /** Isolated leaf node rendering live pending-approval count in the top bar. */
   readonly pendingApprovalBadge?: ReactNode
   readonly onOpenCommandPalette: () => void
-  readonly isInspectorOpen: boolean
-  readonly inspectorTitle: string
+  readonly isInspectorOpen?: boolean
+  readonly inspectorTitle?: string
   readonly inspectorContent?: ReactNode
-  readonly onToggleInspector: () => void
+  readonly onToggleInspector?: () => void
+  /** Whether the right-side docked Agent companion pane is open. */
+  readonly isCompanionOpen?: boolean
+  /** Current width (px) of the docked Agent companion pane (publishes `--studio-right-dock-width`). */
+  readonly companionWidthPx?: number
+  /** Toggle callback for the top-bar Agent companion button. */
+  readonly onToggleCompanion?: () => void
+  /** Optional docked Agent companion split-pane node rendered beside `<main>`. */
+  readonly companionPane?: ReactNode
   /** Whether the long-term memory capability is available (defaults to `true` when omitted). */
   readonly hasMemory?: boolean
   /** Dynamic navigation pages contributed by active plugins via `ctx.webui.registerNavPage()`. */
@@ -199,10 +211,17 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
     />
   )
   const topBanners = props.topBanners ?? renderDefaultTopBanners(props, wsStatus, isReducedMotion)
+  const isCompanionOpen = props.isCompanionOpen === true
+  const companionWidthPx = props.companionWidthPx ?? DEFAULT_COMPANION_WIDTH_PX
+  const shellRootStyle = {
+    [RIGHT_DOCK_WIDTH_CSS_VAR]: isCompanionOpen
+      ? `${String(companionWidthPx)}px`
+      : ZERO_DOCK_WIDTH_CSS,
+  } as CSSProperties
 
   return (
     <Tooltip.Provider delayDuration={STUDIO_TOOLTIP_DELAY_MS}>
-      <div className={SHELL_ROOT_CLASS}>
+      <div className={SHELL_ROOT_CLASS} style={shellRootStyle}>
         {topBanners}
         <div className="flex-1 min-h-0 flex overflow-clip">
           <SidebarRail
@@ -227,7 +246,9 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
               wsStatusBadge={wsStatusBadge}
               pendingApprovalBadge={pendingApprovalBadge}
               theme={props.theme}
+              isCompanionOpen={isCompanionOpen}
               onOpenCommandPalette={props.onOpenCommandPalette}
+              onToggleCompanion={props.onToggleCompanion}
               onToggleInspector={props.onToggleInspector}
               onToggleTheme={props.onToggleTheme}
             />
@@ -240,13 +261,16 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
                   isViewportLocked,
                 )}
               </main>
-              <InspectorDrawer
-                isOpen={props.isInspectorOpen}
-                title={props.inspectorTitle}
-                content={props.inspectorContent}
-                isReducedMotion={isReducedMotion}
-                onClose={props.onToggleInspector}
-              />
+              {props.companionPane}
+              {props.onToggleInspector && (
+                <InspectorDrawer
+                  isOpen={props.isInspectorOpen === true}
+                  title={props.inspectorTitle ?? DEFAULT_INSPECTOR_TITLE}
+                  content={props.inspectorContent}
+                  isReducedMotion={isReducedMotion}
+                  onClose={props.onToggleInspector}
+                />
+              )}
             </div>
           </div>
         </div>

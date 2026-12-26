@@ -45,6 +45,8 @@ const SAVING_HINT_TEXT = '正在保存配置并计算影响…'
 const IMPACT_HEADING_PREVIEW = '变更影响预览'
 const IMPACT_HEADING_APPLIED_HOT = '已保存 · 热更新生效'
 const IMPACT_HEADING_APPLIED_RESTART = '需重启进程生效'
+const CHANGED_POINTERS_PREFIX = '变更项：'
+const AFFECTED_ENTRIES_PREFIX = '受影响实例：'
 const NO_CHANGES_LABEL = '无变更'
 const RESTARTING_LABEL = '正在重启…'
 const RESTART_SERVICE_LABEL = '立即重启服务'
@@ -52,9 +54,17 @@ const ADVANCED_BADGE_LABEL = '高级'
 const CLOSE_IMPACT_ARIA_LABEL = '关闭消息框'
 const CLOSE_OUTLINE_ARIA_LABEL = '关闭目录'
 const KEY_ESCAPE = 'Escape'
+const RIGHT_DOCK_WIDTH_CSS_EXPR = 'var(--studio-right-dock-width, 0px)'
+const FLOATING_DOCK_TEST_ID = 'floating-dock'
+const FLOATING_DOCK_POPOVER_TEST_ID = 'floating-dock-popover'
+const FLOATING_DOCK_POPOVER_CLOSE_TEST_ID = 'floating-dock-popover-close'
+const FLOATING_DOCK_SAVE_TEST_ID = 'floating-dock-save'
+const FLOATING_DOCK_PREVIEW_TEST_ID = 'floating-dock-preview'
+const FLOATING_DOCK_OUTLINE_TEST_ID = 'floating-dock-outline'
+const FLOATING_OUTLINE_ITEM_TEST_ID_PREFIX = 'floating-outline-item-'
 
 const POPOVER_CARD_CLASS =
-  'studio-glass-elevated w-[264px] max-w-[calc(100vw-88px)] rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline-strong)] p-3 text-xs text-[var(--studio-ink-primary)] origin-left pointer-events-auto'
+  'studio-glass-elevated w-[264px] max-w-[calc(100vw-88px-var(--studio-right-dock-width,0px))] rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline-strong)] p-3 text-xs text-[var(--studio-ink-primary)] origin-left pointer-events-auto'
 const DOCK_ICON_BUTTON_CLASS =
   'studio-press studio-glass-elevated h-9 w-9 inline-flex items-center justify-center rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] text-[var(--studio-ink-primary)] hover:border-[var(--studio-accent-border)] hover:text-[var(--studio-accent)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed'
 const DOCK_ICON_BUTTON_ACTIVE_CLASS =
@@ -169,6 +179,20 @@ function computeDockLeftPx(
   return Math.max(minLeft, Math.min(idealLeft, maxLeft))
 }
 
+function resolveViewportHeight(clientHeight: number): number {
+  if (clientHeight > 0) return clientHeight
+  return typeof window !== 'undefined' ? window.innerHeight : DEFAULT_VIEWPORT_HEIGHT_PX
+}
+
+function resolveDockAssemblyWidth(
+  assemblyElement: HTMLDivElement | null,
+  isPopoverOpen: boolean,
+): number {
+  if (!isPopoverOpen) return FALLBACK_DOCK_CLOSED_WIDTH_PX
+  const measuredWidth = assemblyElement?.getBoundingClientRect().width ?? 0
+  return measuredWidth > 0 ? measuredWidth : FALLBACK_DOCK_OPEN_WIDTH_PX
+}
+
 function computeIsLongPage(params: {
   readonly scrollHeight: number
   readonly clientHeight: number
@@ -176,12 +200,7 @@ function computeIsLongPage(params: {
   readonly estimatedFieldCount: number
   readonly sectionCount: number
 }): boolean {
-  const viewportHeight =
-    params.clientHeight > 0
-      ? params.clientHeight
-      : typeof window !== 'undefined'
-        ? window.innerHeight
-        : DEFAULT_VIEWPORT_HEIGHT_PX
+  const viewportHeight = resolveViewportHeight(params.clientHeight)
   const computedExpandedHeight =
     params.estimatedExpandedHeightPx ??
     params.estimatedFieldCount * ESTIMATED_FIELD_ROW_HEIGHT_PX +
@@ -204,49 +223,41 @@ function useDockGeometry(
     clientHeight: 0,
   })
 
-  const measure = useCallback(() => {
-    const mainEl = resolveMainElement(toolbarAnchorRef.current)
-    if (!mainEl) {
+  const measureDockGeometry = useCallback(() => {
+    const mainElement = resolveMainElement(toolbarAnchorRef.current)
+    if (!mainElement) {
       setLeftPx(null)
       return
     }
-    const rect = mainEl.getBoundingClientRect()
-    const measuredWidth = isPopoverOpen
-      ? (assemblyRef.current?.getBoundingClientRect().width ?? 0)
-      : 0
-    const assemblyWidth =
-      measuredWidth > 0
-        ? measuredWidth
-        : isPopoverOpen
-          ? FALLBACK_DOCK_OPEN_WIDTH_PX
-          : FALLBACK_DOCK_CLOSED_WIDTH_PX
-    if (rect.width > 0) {
-      setLeftPx(computeDockLeftPx(rect, assemblyWidth))
+    const mainRect = mainElement.getBoundingClientRect()
+    const assemblyWidth = resolveDockAssemblyWidth(assemblyRef.current, isPopoverOpen)
+    if (mainRect.width > 0) {
+      setLeftPx(computeDockLeftPx(mainRect, assemblyWidth))
     }
     setMainMetrics({
-      scrollHeight: mainEl.scrollHeight,
-      clientHeight: mainEl.clientHeight,
+      scrollHeight: mainElement.scrollHeight,
+      clientHeight: mainElement.clientHeight,
     })
   }, [assemblyRef, isPopoverOpen, toolbarAnchorRef])
 
   useLayoutEffect(() => {
     if (isLocked) return
-    measure()
-    const mainEl = resolveMainElement(toolbarAnchorRef.current)
+    measureDockGeometry()
+    const mainElement = resolveMainElement(toolbarAnchorRef.current)
     let resizeObserver: ResizeObserver | null = null
-    if (typeof ResizeObserver !== 'undefined' && mainEl !== null) {
-      resizeObserver = new ResizeObserver(() => measure())
-      resizeObserver.observe(mainEl)
+    if (typeof ResizeObserver !== 'undefined' && mainElement !== null) {
+      resizeObserver = new ResizeObserver(() => measureDockGeometry())
+      resizeObserver.observe(mainElement)
       if (assemblyRef.current !== null) resizeObserver.observe(assemblyRef.current)
     }
-    window.addEventListener('resize', measure)
-    mainEl?.addEventListener('scroll', measure, { passive: true })
+    window.addEventListener('resize', measureDockGeometry)
+    mainElement?.addEventListener('scroll', measureDockGeometry, { passive: true })
     return () => {
       resizeObserver?.disconnect()
-      window.removeEventListener('resize', measure)
-      mainEl?.removeEventListener('scroll', measure)
+      window.removeEventListener('resize', measureDockGeometry)
+      mainElement?.removeEventListener('scroll', measureDockGeometry)
     }
-  }, [assemblyRef, isLocked, measure, toolbarAnchorRef])
+  }, [assemblyRef, isLocked, measureDockGeometry, toolbarAnchorRef])
 
   return { leftPx, mainMetrics }
 }
@@ -367,7 +378,7 @@ function PopoverHeader(props: {
       <span className="font-semibold text-[var(--studio-ink-primary)]">{props.title}</span>
       <button
         type="button"
-        data-testid="floating-dock-popover-close"
+        data-testid={FLOATING_DOCK_POPOVER_CLOSE_TEST_ID}
         aria-label={props.closeAriaLabel}
         onClick={props.onClose}
         className={POPOVER_CLOSE_BUTTON_CLASS}
@@ -419,14 +430,15 @@ function ImpactPopoverContent(props: {
             </span>
           </div>
           <div className="studio-mono text-[11px] text-[var(--studio-ink-muted)] break-all">
-            变更项：
+            {CHANGED_POINTERS_PREFIX}
             {impactResult.changedPointers.length > 0
               ? impactResult.changedPointers.join(', ')
               : NO_CHANGES_LABEL}
           </div>
           {impactResult.affectedEntryIds && impactResult.affectedEntryIds.length > 0 && (
             <div className="studio-mono text-[11px] text-[var(--studio-ink-muted)] break-all">
-              受影响实例：{impactResult.affectedEntryIds.join(', ')}
+              {AFFECTED_ENTRIES_PREFIX}
+              {impactResult.affectedEntryIds.join(', ')}
             </div>
           )}
           {impactResult.isApplied && impactResult.isRestartRequired && props.onRequestRestart && (
@@ -472,7 +484,7 @@ function OutlinePopoverContent(props: {
             <button
               key={section.id}
               type="button"
-              data-testid={`floating-outline-item-${section.id}`}
+              data-testid={`${FLOATING_OUTLINE_ITEM_TEST_ID_PREFIX}${section.id}`}
               aria-current={isActive ? 'location' : undefined}
               onClick={() => props.onSelectSection(section)}
               className={joinClassNames(
@@ -519,7 +531,7 @@ function FloatingDockButtonColumn(props: {
           {props.hasSaveHandler && (
             <DockTooltipButton
               label={props.saveLabel}
-              testId="floating-dock-save"
+              testId={FLOATING_DOCK_SAVE_TEST_ID}
               isActive={props.popoverMode === 'impact'}
               isDisabled={props.isSaveDisabled && props.isDirty}
               onClick={props.onSaveClick}
@@ -534,7 +546,7 @@ function FloatingDockButtonColumn(props: {
           {props.hasPreviewHandler && (
             <DockTooltipButton
               label={PREVIEW_LABEL}
-              testId="floating-dock-preview"
+              testId={FLOATING_DOCK_PREVIEW_TEST_ID}
               isDisabled={props.isPreviewDisabled && props.isDirty}
               onClick={props.onPreviewClick}
             >
@@ -546,7 +558,7 @@ function FloatingDockButtonColumn(props: {
       {props.shouldShowOutlineButton && (
         <DockTooltipButton
           label={OUTLINE_LABEL}
-          testId="floating-dock-outline"
+          testId={FLOATING_DOCK_OUTLINE_TEST_ID}
           isActive={props.popoverMode === 'outline'}
           onClick={props.onToggleOutline}
         >
@@ -554,6 +566,50 @@ function FloatingDockButtonColumn(props: {
         </DockTooltipButton>
       )}
     </div>
+  )
+}
+
+function FloatingDockPopover(props: {
+  readonly popoverMode: DockPopoverMode
+  readonly isDirty: boolean
+  readonly isSaving: boolean
+  readonly impactResult: FloatingDockImpactPreview | null
+  readonly isRestarting: boolean
+  readonly onRequestRestart?: () => void
+  readonly sections: readonly FloatingDockSectionItem[]
+  readonly activeSectionId: string | null
+  readonly onSelectSection: (section: FloatingDockSectionItem) => void
+  readonly onClose: () => void
+}): JSX.Element {
+  return (
+    <AnimatePresence>
+      {props.popoverMode !== null && (
+        <motion.div
+          key={props.popoverMode}
+          data-testid={FLOATING_DOCK_POPOVER_TEST_ID}
+          {...POPOVER_MOTION_PROPS}
+          className={POPOVER_CARD_CLASS}
+        >
+          {props.popoverMode === 'impact' ? (
+            <ImpactPopoverContent
+              isDirty={props.isDirty}
+              isSaving={props.isSaving}
+              impactResult={props.impactResult}
+              isRestarting={props.isRestarting}
+              onRequestRestart={props.onRequestRestart}
+              onClose={props.onClose}
+            />
+          ) : (
+            <OutlinePopoverContent
+              sections={props.sections}
+              activeSectionId={props.activeSectionId}
+              onSelectSection={props.onSelectSection}
+              onClose={props.onClose}
+            />
+          )}
+        </motion.div>
+      )}
+    </AnimatePresence>
   )
 }
 
@@ -640,11 +696,13 @@ export function StudioFloatingDock(props: StudioFloatingDockProps): JSX.Element 
     <Tooltip.Provider delayDuration={TOOLTIP_DELAY_MS}>
       <div
         ref={assemblyRef}
-        data-testid="floating-dock"
+        data-testid={FLOATING_DOCK_TEST_ID}
         style={
           leftPx !== null
             ? { left: `${String(leftPx)}px` }
-            : { right: `${String(DOCK_EDGE_GUTTER_PX)}px` }
+            : {
+                right: `calc(${String(DOCK_EDGE_GUTTER_PX)}px + ${RIGHT_DOCK_WIDTH_CSS_EXPR})`,
+              }
         }
         className="fixed bottom-7 z-20 flex items-end gap-2.5 pointer-events-none"
       >
@@ -665,34 +723,18 @@ export function StudioFloatingDock(props: StudioFloatingDockProps): JSX.Element 
           onToggleOutline={() => setPopoverMode((prev) => (prev === 'outline' ? null : 'outline'))}
         />
 
-        <AnimatePresence>
-          {popoverMode !== null && (
-            <motion.div
-              key={popoverMode}
-              data-testid="floating-dock-popover"
-              {...POPOVER_MOTION_PROPS}
-              className={POPOVER_CARD_CLASS}
-            >
-              {popoverMode === 'impact' ? (
-                <ImpactPopoverContent
-                  isDirty={isDirty}
-                  isSaving={isSaving}
-                  impactResult={impactResult}
-                  isRestarting={isRestarting}
-                  onRequestRestart={onRequestRestart}
-                  onClose={closePopover}
-                />
-              ) : (
-                <OutlinePopoverContent
-                  sections={sections}
-                  activeSectionId={activeSectionId}
-                  onSelectSection={handleSelectSection}
-                  onClose={closePopover}
-                />
-              )}
-            </motion.div>
-          )}
-        </AnimatePresence>
+        <FloatingDockPopover
+          popoverMode={popoverMode}
+          isDirty={isDirty}
+          isSaving={isSaving}
+          impactResult={impactResult}
+          isRestarting={isRestarting}
+          onRequestRestart={onRequestRestart}
+          sections={sections}
+          activeSectionId={activeSectionId}
+          onSelectSection={handleSelectSection}
+          onClose={closePopover}
+        />
       </div>
     </Tooltip.Provider>
   )
