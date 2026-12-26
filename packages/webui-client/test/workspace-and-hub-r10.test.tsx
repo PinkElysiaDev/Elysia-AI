@@ -345,7 +345,7 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
 
     const composerInput = screen.getByLabelText('对话输入框')
     expect(composerInput.getAttribute('placeholder')).toBe(
-      '给智能体发消息，Enter 发送，Shift+Enter 换行',
+      '随时提问，支持粘贴/拖拽图片与文件，输入 @ 引用上下文，/ 快捷操作',
     )
     fireEvent.focus(composerInput)
     expect(screen.getByTestId('agent-composer-dock').getAttribute('data-active')).toBe('true')

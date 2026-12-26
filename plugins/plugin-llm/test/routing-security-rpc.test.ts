@@ -1,4 +1,4 @@
-import { LlmErrorCode, LlmService } from '@elysia-ai/agent'
+import { LlmErrorCode, LlmService, type LlmStreamChunk } from '@elysia-ai/agent'
 import { SQLITE_MEMORY_PATH } from '@elysia-ai/database'
 import {
   type Context,
@@ -19,17 +19,33 @@ import {
   validateAndVerifyCustomPackage,
 } from '@elysia-ai/protocol-custom'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createBridgeContinuationCodec } from '../src/bridge.ts'
+import { createProtocolRegistry } from '../src/config.ts'
 import {
   LlmGatewayConfigSchema,
   LlmSourceItemConfigSchema,
   LlmSourceProvider,
   llmSourcePlugin,
   normalizeLegacyLlmConfig,
+  prepareWireRequest,
   registerLlmSourceWebuiRpcs,
   type WebuiRpcHostLike,
 } from '../src/index.ts'
 
 const CLEAN_EXIT_CODE = 0
+const HTTP_OK = 200
+const HTTP_FOUND = 302
+const HTTP_BAD_REQUEST = 400
+const HTTP_TOO_MANY_REQUESTS = 429
+const HTTP_SERVICE_UNAVAILABLE = 503
+const EXPECTED_RETRY_AFTER_MS = 3_000
+const TEST_MAX_OUTPUT_TOKENS = 1_024
+const TEST_VENDOR_FIELD_VALUE = 42
+const SAMPLE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+const SAMPLE_PDF_BASE64 = Buffer.from('%PDF-1.4\n%test\n').toString('base64')
+const SAMPLE_TEXT_CONTENT = 'console.log("hello")\n'
+const EXPECTED_ATTACHED_TS_TAG = '<attached-file name=\\"demo.ts\\" mime=\\"text/typescript\\">'
 const TEST_PUBLIC_DNS_LOOKUP = async (): Promise<readonly string[]> => ['93.184.216.34']
 
 class MutableSecretConfigService extends Service {
@@ -98,17 +114,48 @@ function createFakeWebuiHost(): {
 }
 
 function createTextSseResponse(text: string): Response {
-  const data = JSON.stringify({
+  const payloadJson = JSON.stringify({
     id: 'chat_ok',
     object: 'chat.completion.chunk',
     created: 1,
     model: 'gpt-4.1',
     choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }],
   })
-  return new Response(`data: ${data}\n\ndata: [DONE]\n\n`, {
-    status: 200,
+  return new Response(`data: ${payloadJson}\n\ndata: [DONE]\n\n`, {
+    status: HTTP_OK,
     headers: { 'content-type': 'text/event-stream' },
   })
+}
+
+async function collectProviderStreamChunks(
+  provider: LlmSourceProvider,
+  modelId: string,
+  promptText = 'hi',
+): Promise<LlmStreamChunk[]> {
+  const chunks: LlmStreamChunk[] = []
+  for await (const chunk of provider.stream({
+    modelId,
+    system: [],
+    messages: [{ role: 'user', content: [{ type: 'text', text: promptText }] }],
+    signal: new AbortController().signal,
+  })) {
+    chunks.push(chunk)
+  }
+  return chunks
+}
+
+async function createTestKernelWithSecrets(
+  rootDir: string,
+  kernels: KernelHandle[],
+): Promise<KernelHandle> {
+  const kernel = createKernel({
+    rootDir,
+    logLevel: LogLevel.ERROR,
+    logDestination: { write: () => {} },
+  })
+  kernels.push(kernel)
+  await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MutableSecretConfigService)
+  return kernel
 }
 
 describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
@@ -147,7 +194,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
         calledUrls.push(url)
         if (url.endsWith('/v1/messages')) {
           return new Response(JSON.stringify({ error: { message: 'overloaded' } }), {
-            status: 503,
+            status: HTTP_SERVICE_UNAVAILABLE,
             headers: { 'content-type': 'application/json' },
           })
         }
@@ -155,15 +202,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       },
     })
 
-    const chunks = []
-    for await (const chunk of provider.stream({
-      modelId: 'multi/claude-sonnet-4-5',
-      system: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      signal: new AbortController().signal,
-    })) {
-      chunks.push(chunk)
-    }
+    const chunks = await collectProviderStreamChunks(provider, 'multi/claude-sonnet-4-5')
 
     expect(calledUrls).toEqual([
       'https://api.example.com/v1/messages',
@@ -207,25 +246,14 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
         anthropicAuths.push(headers.get('x-api-key') ?? '')
         return new Response(
           'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude-4","content":[]}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
-          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          { status: HTTP_OK, headers: { 'content-type': 'text/event-stream' } },
         )
       },
     })
 
-    const consume = async (modelId: string): Promise<void> => {
-      for await (const _chunk of provider.stream({
-        modelId,
-        system: [],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-        signal: new AbortController().signal,
-      })) {
-        // drain
-      }
-    }
-
-    await consume('keys-src/gpt-4.1')
-    await consume('keys-src/claude-4')
-    await consume('keys-src/gpt-4.1')
+    await collectProviderStreamChunks(provider, 'keys-src/gpt-4.1')
+    await collectProviderStreamChunks(provider, 'keys-src/claude-4')
+    await collectProviderStreamChunks(provider, 'keys-src/gpt-4.1')
 
     expect(chatAuths).toEqual(['Bearer sk-chat-1', 'Bearer sk-chat-2'])
     expect(anthropicAuths).toEqual(['sk-ant-only'])
@@ -248,14 +276,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       },
     })
 
-    for await (const _chunk of provider.stream({
-      modelId: 'authority-src/gpt-4.1',
-      system: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      signal: new AbortController().signal,
-    })) {
-      // drain
-    }
+    await collectProviderStreamChunks(provider, 'authority-src/gpt-4.1')
 
     expect(seenAuths).toEqual(['Bearer sk-authoritative'])
   })
@@ -281,14 +302,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       },
     })
 
-    for await (const _chunk of keyedProvider.stream({
-      modelId: 'partial-keyed/claude-4',
-      system: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      signal: new AbortController().signal,
-    })) {
-      // drain
-    }
+    await collectProviderStreamChunks(keyedProvider, 'partial-keyed/claude-4')
 
     // Anthropic has 0 permitted keys so it must be skipped instead of sending an empty auth call.
     expect(calledPaths).toEqual(['/v1/chat/completions'])
@@ -310,27 +324,14 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       },
     })
 
-    for await (const _chunk of keylessProvider.stream({
-      modelId: 'local-ollama/llama3',
-      system: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      signal: new AbortController().signal,
-    })) {
-      // drain
-    }
+    await collectProviderStreamChunks(keylessProvider, 'local-ollama/llama3')
 
     expect(ollamaPaths).toEqual(['/v1/chat/completions'])
     expect(ollamaAuths).toEqual(['Bearer'])
   })
 
   it(`resolves \${secret:...} live on every request and redacts secrets from thrown errors`, async () => {
-    const kernel = createKernel({
-      rootDir: '/virtual/plugin-llm-secret',
-      logLevel: LogLevel.ERROR,
-      logDestination: { write: () => {} },
-    })
-    kernels.push(kernel)
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MutableSecretConfigService)
+    const kernel = await createTestKernelWithSecrets('/virtual/plugin-llm-secret', kernels)
     const configService = kernel.root.config as unknown as MutableSecretConfigService
     configService.setSecretValue('openai_key', 'sk-secret-v1')
 
@@ -354,32 +355,18 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
           JSON.stringify({
             error: { message: 'bad key sk-secret-v2 at https://api.example.com?key=sk-secret-v2' },
           }),
-          { status: 400, headers: { 'content-type': 'application/json' } },
+          { status: HTTP_BAD_REQUEST, headers: { 'content-type': 'application/json' } },
         )
       },
     })
 
-    for await (const _chunk of provider.stream({
-      modelId: 'sec/gpt-4.1',
-      system: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'first' }] }],
-      signal: new AbortController().signal,
-    })) {
-      // drain
-    }
+    await collectProviderStreamChunks(provider, 'sec/gpt-4.1', 'first')
 
     configService.setSecretValue('openai_key', 'sk-secret-v2')
 
     let caught: unknown
     try {
-      for await (const _chunk of provider.stream({
-        modelId: 'sec/gpt-4.1',
-        system: [],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'second' }] }],
-        signal: new AbortController().signal,
-      })) {
-        // drain
-      }
+      await collectProviderStreamChunks(provider, 'sec/gpt-4.1', 'second')
     } catch (error: unknown) {
       caught = error
     }
@@ -401,24 +388,17 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       lookupAddresses: TEST_PUBLIC_DNS_LOOKUP,
       fetch: async () =>
         new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
-          status: 429,
+          status: HTTP_TOO_MANY_REQUESTS,
           headers: { 'content-type': 'application/json', 'retry-after': '3' },
         }),
     })
 
-    await expect(async () => {
-      for await (const _chunk of rateLimitProvider.stream({
-        modelId: 'rl/gpt-4.1',
-        system: [],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-        signal: new AbortController().signal,
-      })) {
-        // drain
-      }
-    }).rejects.toMatchObject({
+    await expect(
+      collectProviderStreamChunks(rateLimitProvider, 'rl/gpt-4.1'),
+    ).rejects.toMatchObject({
       code: LlmErrorCode.RATE_LIMITED,
       retryable: true,
-      details: expect.objectContaining({ retryAfterMs: 3_000 }),
+      details: expect.objectContaining({ retryAfterMs: EXPECTED_RETRY_AFTER_MS }),
     })
 
     const overflowProvider = new LlmSourceProvider({
@@ -434,23 +414,16 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
           JSON.stringify({
             error: { code: 'context_length_exceeded', message: 'too many tokens' },
           }),
-          { status: 400, headers: { 'content-type': 'application/json' } },
+          { status: HTTP_BAD_REQUEST, headers: { 'content-type': 'application/json' } },
         ),
     })
 
-    await expect(async () => {
-      for await (const _chunk of overflowProvider.stream({
-        modelId: 'ov/gpt-4.1',
-        system: [],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-        signal: new AbortController().signal,
-      })) {
-        // drain
-      }
-    }).rejects.toMatchObject({
-      code: LlmErrorCode.CONTEXT_OVERFLOW,
-      retryable: false,
-    })
+    await expect(collectProviderStreamChunks(overflowProvider, 'ov/gpt-4.1')).rejects.toMatchObject(
+      {
+        code: LlmErrorCode.CONTEXT_OVERFLOW,
+        retryable: false,
+      },
+    )
   })
 
   it('honors trailing-slash verbatim URL mode and blocks HTTP 302 redirects', async () => {
@@ -469,14 +442,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       },
     })
 
-    for await (const _chunk of verbatimProvider.stream({
-      modelId: 'verb/gpt-4.1',
-      system: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      signal: new AbortController().signal,
-    })) {
-      // drain
-    }
+    await collectProviderStreamChunks(verbatimProvider, 'verb/gpt-4.1')
     expect(seenUrls).toEqual(['https://proxy.example.com/custom/endpoint'])
 
     const redirectProvider = new LlmSourceProvider({
@@ -488,29 +454,19 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       }),
       lookupAddresses: TEST_PUBLIC_DNS_LOOKUP,
       fetch: async () =>
-        new Response(null, { status: 302, headers: { location: 'https://evil.example.com' } }),
+        new Response(null, {
+          status: HTTP_FOUND,
+          headers: { location: 'https://evil.example.com' },
+        }),
     })
 
-    await expect(async () => {
-      for await (const _chunk of redirectProvider.stream({
-        modelId: 'redir/gpt-4.1',
-        system: [],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-        signal: new AbortController().signal,
-      })) {
-        // drain
-      }
-    }).rejects.toThrow(/redirect/i)
+    await expect(collectProviderStreamChunks(redirectProvider, 'redir/gpt-4.1')).rejects.toThrow(
+      /redirect/i,
+    )
   })
 
   it('registers previewWire and verifyCustomProtocol RPCs safely across multiple reusable instances', async () => {
-    const kernel = createKernel({
-      rootDir: '/virtual/plugin-llm-rpcs',
-      logLevel: LogLevel.ERROR,
-      logDestination: { write: () => {} },
-    })
-    kernels.push(kernel)
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MutableSecretConfigService)
+    const kernel = await createTestKernelWithSecrets('/virtual/plugin-llm-rpcs', kernels)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
 
     const fakeWebui = createFakeWebuiHost()
@@ -522,8 +478,10 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     const secondProvider = new LlmSourceProvider({
       config: LlmSourceItemConfigSchema.parse({ sourceId: 's2', models: ['gpt-4.1'] }),
     })
-    const dispose1 = registerLlmSourceWebuiRpcs(kernel.root, () => firstProvider.getRegistry())
-    const dispose2 = registerLlmSourceWebuiRpcs(kernel.root, () => secondProvider.getRegistry())
+    const disposeFirst = registerLlmSourceWebuiRpcs(kernel.root, () => firstProvider.getRegistry())
+    const disposeSecond = registerLlmSourceWebuiRpcs(kernel.root, () =>
+      secondProvider.getRegistry(),
+    )
 
     expect(fakeWebui.routes.has('llmSource/previewWire')).toBe(true)
     expect(fakeWebui.routes.has('llmSource/verifyCustomProtocol')).toBe(true)
@@ -535,7 +493,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       protocolId: 'google-gemini',
       baseUrl: 'https://generativelanguage.googleapis.com',
       model: 'gemini-2.5-pro',
-      wireOverrides: { setBody: { '/extra_vendor_field': 42 } },
+      wireOverrides: { setBody: { '/extra_vendor_field': TEST_VENDOR_FIELD_VALUE } },
     })
     const previewOut = (await previewRoute?.handler(previewInput)) as {
       resolvedUrl: string
@@ -545,7 +503,9 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     }
     expect(previewOut.resolvedUrl).toContain('gemini-2.5-pro:streamGenerateContent')
     expect(previewOut.headers['x-goog-api-key']).toBe('[REDACTED]')
-    expect(JSON.parse(previewOut.wireBodyJson)).toMatchObject({ extra_vendor_field: 42 })
+    expect(JSON.parse(previewOut.wireBodyJson)).toMatchObject({
+      extra_vendor_field: TEST_VENDOR_FIELD_VALUE,
+    })
 
     const verbatimPreviewOut = (await previewRoute?.handler(
       previewRoute.input.parse({
@@ -571,7 +531,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
         requiresApiKey: boolean
       }>
     }
-    expect(listBuiltinOut.items.map((item) => item.protocolId)).toEqual([
+    expect(listBuiltinOut.items.map((protocol) => protocol.protocolId)).toEqual([
       BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
       BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES,
       BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
@@ -608,9 +568,9 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     expect(verifyOut.protocolId).toBe('custom:verify-me')
 
     // Disposing first instance keeps shared RPCs mounted for second instance.
-    dispose1()
+    disposeFirst()
     expect(fakeWebui.routes.has('llmSource/previewWire')).toBe(true)
-    dispose2()
+    disposeSecond()
     expect(fakeWebui.routes.has('llmSource/previewWire')).toBe(false)
 
     // Mounting llmSourcePlugin directly on Cordis registers providers cleanly.
@@ -685,13 +645,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     expect(projected.uiPresets).toEqual([])
 
     // 5. Multi-source registration sharing customProtocols and honoring enabled: false
-    const kernel = createKernel({
-      rootDir: '/virtual/plugin-llm-multi-source',
-      logLevel: LogLevel.ERROR,
-      logDestination: { write: () => {} },
-    })
-    kernels.push(kernel)
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MutableSecretConfigService)
+    const kernel = await createTestKernelWithSecrets('/virtual/plugin-llm-multi-source', kernels)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
 
     const fakeWebui = createFakeWebuiHost()
@@ -746,8 +700,85 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       protocolId: 'custom:shared-proto',
     })
     expect(kernel.root.llm.getModelInfo('src-disabled/model-off')).toBeUndefined()
-    // Ensure registry class is still constructible cleanly
     expect(new ProtocolRegistry().hasProtocol(BUILTIN_PROTOCOL_IDS.OPENAI_CHAT)).toBe(true)
     disposePlugin.dispose()
+  })
+
+  it('encodes inline images, data-URI images, text files, and binary PDF documents across all 4 built-in protocols', () => {
+    const registry = createProtocolRegistry()
+    const codec = createBridgeContinuationCodec()
+    const request = {
+      modelId: 'test/multimodal',
+      system: ['You are a helpful multimodal assistant.'],
+      messages: [
+        {
+          role: 'user' as const,
+          content: [
+            { type: 'image' as const, mimeType: 'image/png', dataBase64: SAMPLE_PNG_BASE64 },
+            {
+              type: 'image' as const,
+              mimeType: 'image/jpeg',
+              url: `data:image/jpeg;base64,${SAMPLE_PNG_BASE64}`,
+            },
+            {
+              type: 'file' as const,
+              mimeType: 'text/typescript',
+              name: 'demo.ts',
+              ref: 'webui-upload:demo.ts',
+              textContent: SAMPLE_TEXT_CONTENT,
+            },
+            {
+              type: 'file' as const,
+              mimeType: 'application/pdf',
+              name: 'spec.pdf',
+              ref: 'webui-upload:spec.pdf',
+              dataBase64: SAMPLE_PDF_BASE64,
+            },
+            { type: 'text' as const, text: 'Inspect these attachments.' },
+          ],
+        },
+      ],
+      signal: new AbortController().signal,
+    }
+
+    const protocolExpectations: readonly {
+      readonly protocolId: string
+      readonly expectedMarkers: readonly string[]
+    }[] = [
+      { protocolId: BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI, expectedMarkers: ['inlineData'] },
+      {
+        protocolId: BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
+        expectedMarkers: ['"type":"base64"', '"type":"document"'],
+      },
+      {
+        protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
+        expectedMarkers: ['image_url', '"type":"file"'],
+      },
+      {
+        protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES,
+        expectedMarkers: ['input_image', 'input_file'],
+      },
+    ]
+
+    for (const { protocolId, expectedMarkers } of protocolExpectations) {
+      const compiled = registry.resolveProtocol(protocolId)
+      const prepared = prepareWireRequest(request, {
+        compiled,
+        modelName: 'test-model',
+        owner: 'test-owner',
+        scope: { source: 'test' },
+        operationName: 'generate',
+        isStreaming: false,
+        maxOutputTokens: TEST_MAX_OUTPUT_TOKENS,
+        codec,
+      })
+      const serializedWire = JSON.stringify(JSON.parse(prepared.wireBodyJson))
+      for (const marker of expectedMarkers) {
+        expect(serializedWire).toContain(marker)
+      }
+      expect(serializedWire).toContain(SAMPLE_PNG_BASE64)
+      expect(serializedWire).toContain(SAMPLE_PDF_BASE64)
+      expect(serializedWire).toContain(EXPECTED_ATTACHED_TS_TAG)
+    }
   })
 })

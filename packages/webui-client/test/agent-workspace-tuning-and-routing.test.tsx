@@ -12,10 +12,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { JSX } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { App } from '../src/App.tsx'
 import { StudioToaster } from '../src/components/ui/index.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../src/lib/rpc-client.ts'
 import { createStudioStore, useStudioStore } from '../src/lib/store.ts'
-import { createControlPlaneWsClient, type WebSocketLike } from '../src/lib/ws-client.ts'
+import {
+  AGENT_TURN_DELTA_TOPIC,
+  createControlPlaneWsClient,
+  type WebSocketLike,
+} from '../src/lib/ws-client.ts'
 import { AgentWorkspacePage } from '../src/pages/AgentWorkspacePage.tsx'
 
 const STALE_DEFAULT_MODEL = 'openai/gpt-4.1'
@@ -35,12 +40,22 @@ const TAIL_SECOND_SEQ = 102
 const FIRST_SERVER_EPOCH = 'epoch-1'
 const TEST_CLIENT_BUILD_HASH = 'hash-1'
 
+const COMPANION_SESSION_ID = 'sess-companion-1'
+const SAMPLE_SKILL_PATH = '/workspace/skills/daily-summary/SKILL.md'
+const SAMPLE_PLUGIN_PACKAGE = '@elysia-ai/plugin-qq'
+const SAMPLE_PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+const SAMPLE_PNG_BASE64 = 'iVBORw0KGgo='
+const MODEL_SELECT_LABEL = '选择对话模型'
+const COMPOSER_INPUT_LABEL = '对话输入框'
+
 const SAMPLE_TOOLS = [
   { name: 'read_file', description: '读取文件', riskLevel: 'low' },
   { name: 'web.fetch', description: '抓取网页', riskLevel: 'medium' },
 ] as const
 
-const SAMPLE_SKILLS = [{ name: 'daily-summary', description: '每日总结' }] as const
+const SAMPLE_SKILLS = [
+  { name: 'daily-summary', description: '每日总结', sourcePath: SAMPLE_SKILL_PATH },
+] as const
 
 const MOYUU_MODELS: readonly ControlPlaneLlmModelItem[] = [
   {
@@ -147,10 +162,18 @@ const SAMPLE_APPROVAL: ControlPlaneApprovalItem = {
 afterEach(() => {
   cleanup()
   localStorage.clear()
+  if (typeof window !== 'undefined') {
+    window.history.replaceState(null, '', '/')
+  }
   useStudioStore.setState({
     pendingApprovals: [],
+    liveLogs: [],
     liveAgentEventsBySession: {},
     streamingDraftsBySession: {},
+    isAgentCompanionOpen: false,
+    agentCompanionSessionId: null,
+    isInspectorOpen: false,
+    inspectorRecord: null,
   })
   vi.restoreAllMocks()
 })
@@ -180,6 +203,7 @@ interface RecordedCalls {
 
 interface HarnessConfig {
   readonly defaultModel: string
+  readonly configuredDefaultModel?: string
   readonly sessions: readonly ControlPlaneAgentSessionSummary[]
   readonly events: readonly ControlPlaneAgentEventItem[]
   readonly approvals: readonly ControlPlaneApprovalItem[]
@@ -187,7 +211,13 @@ interface HarnessConfig {
 
 function dispatchMockQueryRpc(rpcKey: BuiltinRpcKey, config: HarnessConfig): unknown | undefined {
   if (rpcKey === 'llm/listModels') {
-    return { defaultModel: config.defaultModel, items: MOYUU_MODELS }
+    return {
+      defaultModel: config.defaultModel,
+      ...(config.configuredDefaultModel !== undefined
+        ? { configuredDefaultModel: config.configuredDefaultModel }
+        : {}),
+      items: MOYUU_MODELS,
+    }
   }
   if (rpcKey === 'agent/listTools') return { items: SAMPLE_TOOLS }
   if (rpcKey === 'agent/listSkills') return { items: SAMPLE_SKILLS }
@@ -200,6 +230,10 @@ function dispatchMockQueryRpc(rpcKey: BuiltinRpcKey, config: HarnessConfig): unk
     }
   }
   if (rpcKey === 'approvals/list') return { items: config.approvals }
+  if (rpcKey === 'config/getMasked') {
+    return { rev: 1, snapshotHash: 'hash-1', rawJsonc: '{}', data: {}, secretKeys: [] }
+  }
+  if (rpcKey === 'plugins/catalog') return { items: [] }
   return undefined
 }
 
@@ -245,21 +279,27 @@ function dispatchMockMutationRpc(
   return undefined
 }
 
-function createHarness(options?: {
-  readonly defaultModel?: string
-  readonly sessions?: readonly ControlPlaneAgentSessionSummary[]
-  readonly events?: readonly ControlPlaneAgentEventItem[]
-  readonly approvals?: readonly ControlPlaneApprovalItem[]
-}): { readonly rpcClient: ControlPlaneRpcClient; readonly calls: RecordedCalls } {
-  const calls: RecordedCalls = {
+function createEmptyRecordedCalls(): RecordedCalls {
+  return {
     submitMessage: [],
     setDefaultModel: [],
     archiveSession: [],
     forkSession: [],
     resolveApproval: [],
   }
+}
+
+function createHarness(options?: {
+  readonly defaultModel?: string
+  readonly configuredDefaultModel?: string
+  readonly sessions?: readonly ControlPlaneAgentSessionSummary[]
+  readonly events?: readonly ControlPlaneAgentEventItem[]
+  readonly approvals?: readonly ControlPlaneApprovalItem[]
+}): { readonly rpcClient: ControlPlaneRpcClient; readonly calls: RecordedCalls } {
+  const calls = createEmptyRecordedCalls()
   const config: HarnessConfig = {
     defaultModel: options?.defaultModel ?? STALE_DEFAULT_MODEL,
+    configuredDefaultModel: options?.configuredDefaultModel,
     sessions: options?.sessions ?? [],
     events: options?.events ?? [],
     approvals: options?.approvals ?? [],
@@ -289,11 +329,13 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
     await waitFor(() => {
-      const modelButton = screen.getByLabelText('选择对话模型') as HTMLButtonElement
+      const modelButton = screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement
       expect(modelButton.value).toBe(MOYUU_HYDROGEN_MODEL)
     })
 
-    fireEvent.change(screen.getByLabelText('对话输入框'), { target: { value: '你好 Gemini' } })
+    fireEvent.change(screen.getByLabelText(COMPOSER_INPUT_LABEL), {
+      target: { value: '你好 Gemini' },
+    })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
     await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
@@ -308,13 +350,14 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
     await waitFor(() => {
-      expect((screen.getByLabelText('选择对话模型') as HTMLButtonElement).value).toBe(
+      expect((screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement).value).toBe(
         MOYUU_HYDROGEN_MODEL,
       )
     })
 
     fireEvent.click(screen.getByTestId('agent-tuning-open-btn'))
     const drawer = await screen.findByTestId('agent-tuning-drawer')
+    expect(screen.queryByTestId('agent-capabilities-drawer')).toBeNull()
 
     fireEvent.click(within(drawer).getByRole('button', { name: '设为全局默认模型' }))
     await waitFor(() => expect(calls.setDefaultModel).toEqual([{ modelId: MOYUU_HYDROGEN_MODEL }]))
@@ -331,11 +374,19 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     fireEvent.change(within(drawer).getByLabelText('单轮最大工具步数'), {
       target: { value: '12' },
     })
-    fireEvent.click(within(drawer).getByRole('switch', { name: '工具开关 web.fetch' }))
-    fireEvent.click(within(drawer).getByRole('switch', { name: '启用会话长期记忆' }))
     fireEvent.click(within(drawer).getByLabelText('关闭'))
 
-    fireEvent.change(screen.getByLabelText('对话输入框'), { target: { value: '测试调优参数' } })
+    fireEvent.click(screen.getByTestId('agent-capabilities-open-btn'))
+    const capabilitiesDrawer = await screen.findByTestId('agent-capabilities-drawer')
+    expect(screen.queryByTestId('agent-tuning-drawer')).toBeNull()
+    expect(capabilitiesDrawer.textContent).toContain(SAMPLE_SKILL_PATH)
+    fireEvent.click(within(capabilitiesDrawer).getByRole('switch', { name: '工具开关 web.fetch' }))
+    fireEvent.click(within(capabilitiesDrawer).getByRole('switch', { name: '启用会话长期记忆' }))
+    fireEvent.click(within(capabilitiesDrawer).getByLabelText('关闭'))
+
+    fireEvent.change(screen.getByLabelText(COMPOSER_INPUT_LABEL), {
+      target: { value: '测试调优参数' },
+    })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
     await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
@@ -484,13 +535,13 @@ function createPaginatedThreadRpcClient(
           prevCursor: String(TAIL_FIRST_SEQ),
         } as BuiltinRpcContractMap[K]['output']
       }
-      const fallback = dispatchMockQueryRpc(rpcKey, {
+      const queryResult = dispatchMockQueryRpc(rpcKey, {
         defaultModel: MOYUU_HYDROGEN_MODEL,
         sessions: [SAMPLE_SESSION],
         events: [],
         approvals: [],
       })
-      if (fallback !== undefined) return fallback as BuiltinRpcContractMap[K]['output']
+      if (queryResult !== undefined) return queryResult as BuiltinRpcContractMap[K]['output']
       throw new Error(`Unexpected RPC call: ${rpcKey}`)
     },
   } as unknown as ControlPlaneRpcClient
@@ -718,5 +769,260 @@ describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.diagnosticsLogs })
 
     wsClient.disconnect()
+  })
+})
+
+function createCompanionAppRpcClient(
+  calls: RecordedCalls = createEmptyRecordedCalls(),
+): ControlPlaneRpcClient {
+  const qqPlugin = {
+    packageName: SAMPLE_PLUGIN_PACKAGE,
+    version: '1.0.0',
+    description: 'QQ 官方机器人适配器',
+    isInstalled: true,
+    isOfficial: true,
+    isProtected: false,
+    manifest: {
+      manifestVersion: 1,
+      name: SAMPLE_PLUGIN_PACKAGE,
+      version: '1.0.0',
+      kind: 'adapter',
+      category: 'adapter',
+      displayName: 'QQ 官方机器人适配器',
+      description: 'QQ 官方机器人适配器',
+      bootStage: 'business',
+      protected: false,
+      reusable: true,
+      ownedTables: [],
+      services: { provide: ['adapter'], inject: ['runtime'], optional: [] },
+      ui: { mode: 'schema', sandbox: 'inline-esm' },
+    },
+    entries: [
+      {
+        id: 'qq-main',
+        plugin: SAMPLE_PLUGIN_PACKAGE,
+        enabled: true,
+        required: false,
+        status: 'active',
+        config: {},
+      },
+    ],
+  }
+  return {
+    getAuthStatus: async () => ({
+      authMode: 'both',
+      isBootstrapPending: false,
+      isAuthenticated: true,
+      principal: { id: 'owner-1', role: 'owner', label: 'Owner' },
+    }),
+    login: async () => ({ ok: true }),
+    logout: async () => undefined,
+    getManifest: async () => ({
+      version: '1.0.0',
+      capabilities: { hasMemory: true },
+      mcpApps: [],
+      slots: [],
+      navPages: [],
+      plugins: [],
+    }),
+    async call<K extends BuiltinRpcKey>(
+      rpcKey: K,
+      input: BuiltinRpcContractMap[K]['input'],
+    ): Promise<BuiltinRpcContractMap[K]['output']> {
+      if (rpcKey === 'agent/onboardingStatus') {
+        return {
+          needsSetup: false,
+          configuredProviders: [],
+        } as unknown as BuiltinRpcContractMap[K]['output']
+      }
+      if (rpcKey === 'plugins/catalog') {
+        return { items: [qqPlugin] } as unknown as BuiltinRpcContractMap[K]['output']
+      }
+      if (rpcKey === 'plugins/getDetail') {
+        return {
+          rev: 1,
+          packageName: '@elysia-ai/plugin-adapter-qq',
+          version: '0.1.0',
+          description: 'QQ adapter',
+          isInstalled: true,
+          isOfficial: true,
+          isProtected: false,
+          manifest: qqPlugin.manifest,
+          entries: [
+            {
+              id: 'qq-main',
+              plugin: '@elysia-ai/plugin-adapter-qq',
+              enabled: true,
+              required: false,
+              status: 'active',
+              config: {},
+            },
+          ],
+          selectedEntryId: 'qq-main',
+          projectedSchema: null,
+        } as unknown as BuiltinRpcContractMap[K]['output']
+      }
+      if (rpcKey === 'agent/getThread') {
+        return {
+          session: { ...SAMPLE_SESSION, id: COMPANION_SESSION_ID },
+          events: [],
+          nextCursor: null,
+        } as unknown as BuiltinRpcContractMap[K]['output']
+      }
+      const queryResult = dispatchMockQueryRpc(rpcKey, {
+        defaultModel: MOYUU_HYDROGEN_MODEL,
+        configuredDefaultModel: MOYUU_HYDROGEN_MODEL,
+        sessions: [{ ...SAMPLE_SESSION, id: COMPANION_SESSION_ID }],
+        events: [],
+        approvals: [],
+      })
+      if (queryResult !== undefined) return queryResult as BuiltinRpcContractMap[K]['output']
+      const mutationResult = dispatchMockMutationRpc(rpcKey, input, calls)
+      if (mutationResult !== undefined) return mutationResult as BuiltinRpcContractMap[K]['output']
+      return {} as BuiltinRpcContractMap[K]['output']
+    },
+  } as unknown as ControlPlaneRpcClient
+}
+
+describe('Agent companion pane, default model label, attachments, and mention/slash menus', () => {
+  it('disables default model button as 已设为全局默认模型 without badge when matching configuredDefaultModel', async () => {
+    const { rpcClient } = createHarness({
+      defaultModel: MOYUU_HYDROGEN_MODEL,
+      configuredDefaultModel: MOYUU_HYDROGEN_MODEL,
+    })
+    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
+
+    await waitFor(() => {
+      expect((screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement).value).toBe(
+        MOYUU_HYDROGEN_MODEL,
+      )
+    })
+
+    fireEvent.click(screen.getByTestId('agent-tuning-open-btn'))
+    const drawer = await screen.findByTestId('agent-tuning-drawer')
+
+    expect(within(drawer).queryByText('当前已是全局默认')).toBeNull()
+    const defaultButton = within(drawer).getByRole('button', {
+      name: '已设为全局默认模型',
+    }) as HTMLButtonElement
+    expect(defaultButton.disabled).toBe(true)
+  })
+
+  it('pastes an image attachment, sends it with empty text, and renders it in AgentMessageTimeline', async () => {
+    const { rpcClient, calls } = createHarness({
+      defaultModel: MOYUU_HYDROGEN_MODEL,
+      sessions: [SAMPLE_SESSION],
+      events: [
+        {
+          seq: 1,
+          sessionId: ACTIVE_SESSION_ID,
+          turnId: 'turn-img',
+          stepId: null,
+          surface: 'webui',
+          type: 'user.message',
+          payload: {
+            text: '',
+            attachments: [
+              {
+                kind: 'image',
+                name: 'diagram.png',
+                mimeType: 'image/png',
+                sizeBytes: SAMPLE_PNG_BYTES.byteLength,
+                dataBase64: SAMPLE_PNG_BASE64,
+              },
+            ],
+          },
+          createdAt: FIXED_TIME_MS,
+        },
+      ],
+    })
+    renderWorkspace(
+      <AgentWorkspacePage rpcClient={rpcClient} initialSessionId={ACTIVE_SESSION_ID} />,
+    )
+
+    expect(await screen.findByText('diagram.png')).toBeTruthy()
+    expect(document.querySelector('img[src^="data:image/png;base64,"]')).toBeTruthy()
+
+    const textarea = screen.getByLabelText(COMPOSER_INPUT_LABEL)
+    const imageFile = new File([SAMPLE_PNG_BYTES], 'pasted.png', { type: 'image/png' })
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => imageFile }],
+        files: [imageFile],
+      },
+    })
+
+    expect(await screen.findByText('pasted.png')).toBeTruthy()
+    const sendButton = screen.getByTestId('agent-composer-send') as HTMLButtonElement
+    await waitFor(() => expect(sendButton.disabled).toBe(false))
+    fireEvent.click(sendButton)
+
+    await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
+    expect(calls.submitMessage[0]?.attachments?.[0]).toMatchObject({
+      kind: 'image',
+      name: 'pasted.png',
+      mimeType: 'image/png',
+    })
+  })
+
+  it('opens mention menu on @ and slash command menu on /', async () => {
+    const { rpcClient } = createHarness({ defaultModel: MOYUU_HYDROGEN_MODEL })
+    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
+
+    const textarea = await screen.findByLabelText(COMPOSER_INPUT_LABEL)
+    fireEvent.change(textarea, { target: { value: '@' } })
+    expect(await screen.findByTestId('agent-composer-mention-menu')).toBeTruthy()
+
+    fireEvent.change(textarea, { target: { value: '/' } })
+    expect(await screen.findByTestId('agent-composer-slash-menu')).toBeTruthy()
+  })
+
+  it('opens AgentCompanionPane on plugin workbench, attaches @当前页面 chip, subscribes agent.turnDelta, and streams live', async () => {
+    const rpcClient = createCompanionAppRpcClient()
+    const mockWs = createMockWsSocket()
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+
+    window.history.replaceState(null, '', `/plugin/${encodeURIComponent(SAMPLE_PLUGIN_PACKAGE)}`)
+
+    render(
+      <App
+        rpcClient={rpcClient}
+        queryClient={queryClient}
+        wsOptions={{ url: TEST_WS_URL, socketFactory: () => mockWs.socket }}
+      />,
+    )
+
+    const toggleButton = await screen.findByTestId('topbar-agent-companion-btn')
+    await waitFor(() => expect(mockWs.socket.onopen).toBeTruthy())
+    act(() => mockWs.emitOpen())
+
+    fireEvent.click(toggleButton)
+    const companionPane = await screen.findByTestId('agent-companion-pane')
+    await waitFor(() => {
+      expect(companionPane.textContent).toContain('@当前页面')
+      expect(companionPane.textContent).toContain('QQ 官方机器人适配器')
+    })
+
+    const sentFrames = (mockWs.socket.send as ReturnType<typeof vi.fn>).mock.calls.map((call) =>
+      String(call[0]),
+    )
+    expect(sentFrames.some((frame) => frame.includes(AGENT_TURN_DELTA_TOPIC))).toBe(true)
+
+    act(() => {
+      useStudioStore.getState().setAgentCompanionSessionId(COMPANION_SESSION_ID)
+      useStudioStore.getState().appendAgentTurnDeltaBatch([
+        {
+          sessionId: COMPANION_SESSION_ID,
+          turnId: 'turn-companion-live',
+          stepId: 'step-1',
+          textDelta: '侧栏实时流式回复',
+          timestamp: FIXED_TIME_MS + 100,
+        },
+      ])
+    })
+
+    expect(await within(companionPane).findByText('侧栏实时流式回复')).toBeTruthy()
   })
 })

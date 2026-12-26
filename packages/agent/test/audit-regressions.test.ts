@@ -11,6 +11,7 @@ import {
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   AgentErrorCode,
   type AgentEventRecord,
@@ -26,8 +27,12 @@ import {
   type LlmModelInfo,
   LlmService,
   type LlmStreamChunk,
+  type LlmStreamRequest,
   type PrincipalRef,
   seedForkedSessionEvents,
+  ToolApprovalPolicy,
+  ToolErrorCode,
+  ToolRiskLevel,
   TurnPhase,
 } from '../src/index.ts'
 
@@ -48,6 +53,13 @@ const MAX_OUTPUT_TOKENS = 4_096
 const CLEAN_EXIT_CODE = 0
 const POLL_INTERVAL_MS = 10
 const POLL_TIMEOUT_MS = 2_000
+const DISABLED_LLM_RETRIES = 0
+const SINGLE_QUEUED_TURN_LIMIT = 1
+const TAIL_TEST_EVENT_COUNT = 5
+const TAIL_TEST_PAGE_LIMIT = 2
+const ALLOWED_TOOL_NAME = 'tool_a'
+const DISALLOWED_TOOL_NAME = 'tool_b'
+const FORBIDDEN_TOOL_CALL_ID = 'call_forbidden_b'
 
 const ALICE_PRINCIPAL: PrincipalRef = Object.freeze({
   userId: 'alice',
@@ -155,7 +167,7 @@ afterEach(async () => {
 async function createRegressionHarness(options?: {
   readonly maxQueuedTurnsPerSession?: number
   readonly llmTransientMaxRetries?: number
-  readonly streamFn?: () => AsyncIterable<LlmStreamChunk>
+  readonly streamFn?: (req: LlmStreamRequest) => AsyncIterable<LlmStreamChunk>
 }): Promise<{
   readonly kernel: KernelHandle
   readonly appender: EventAppender
@@ -168,23 +180,27 @@ async function createRegressionHarness(options?: {
   })
   activeKernels.push(kernel)
 
+  const maxQueuedTurnsPerSession = options?.maxQueuedTurnsPerSession ?? DEFAULT_MAX_QUEUED_TURNS
+
   await kernel.mountRootChild(
     RootChildGroup.CONTROL_PLANE,
     RegressionConfigService,
-    options?.maxQueuedTurnsPerSession ?? DEFAULT_MAX_QUEUED_TURNS,
+    maxQueuedTurnsPerSession,
   )
   await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-  await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, {
+    defaultMaxRetries: DISABLED_LLM_RETRIES,
+  })
   kernel.root.llm.registerProvider({
     id: TEST_PROVIDER_ID,
     displayName: TEST_PROVIDER_ID,
     listModels: () => [buildModelInfo(PRIMARY_MODEL_ID), buildModelInfo(SECONDARY_MODEL_ID)],
-    stream: () => (options?.streamFn ? options.streamFn() : yieldCompleteText('ok')),
+    stream: (req) => (options?.streamFn ? options.streamFn(req) : yieldCompleteText('ok')),
   })
   await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
     loopConfig: {
-      llmTransientMaxRetries: options?.llmTransientMaxRetries ?? 0,
-      maxQueuedTurnsPerSession: options?.maxQueuedTurnsPerSession ?? DEFAULT_MAX_QUEUED_TURNS,
+      llmTransientMaxRetries: options?.llmTransientMaxRetries ?? DISABLED_LLM_RETRIES,
+      maxQueuedTurnsPerSession,
     },
   })
 
@@ -221,6 +237,34 @@ function createTestEvent(
     surface,
     payload,
     createdAt: BASE_TIMESTAMP_MS + seq,
+  })
+}
+
+function registerReadOnlyTestTool(
+  kernel: KernelHandle,
+  name: string,
+  description: string,
+  text: string,
+  onInvoke?: () => void,
+): void {
+  kernel.root.agent.registerTool({
+    name,
+    description,
+    inputSchema: z.object({}).strict(),
+    readOnly: true,
+    destructive: false,
+    concurrencySafe: true,
+    riskLevel: ToolRiskLevel.LOW,
+    needsApproval: ToolApprovalPolicy.NEVER,
+    requiredCapabilities: [],
+    execute: async () => {
+      onInvoke?.()
+      return {
+        ok: true,
+        isRetryable: false,
+        content: [{ type: ContentBlockType.TEXT, text }],
+      }
+    },
   })
 }
 
@@ -331,7 +375,7 @@ describe('A03 / A04 / A10 / A11 session cancellation, queue capacity, model muta
     const release = createDeferred()
 
     const { kernel } = await createRegressionHarness({
-      maxQueuedTurnsPerSession: 1,
+      maxQueuedTurnsPerSession: SINGLE_QUEUED_TURN_LIMIT,
       streamFn: () => ({
         async *[Symbol.asyncIterator]() {
           started.resolve()
@@ -451,7 +495,7 @@ describe('A05 incomplete/error stream validation', () => {
     ],
   ])('rejects %s without committing partial assistant.message', async (caseLabel, makeStream) => {
     const { kernel, appender } = await createRegressionHarness({
-      llmTransientMaxRetries: 0,
+      llmTransientMaxRetries: DISABLED_LLM_RETRIES,
       streamFn: makeStream,
     })
     const session = await createTestSession(kernel, `conv-a05-${caseLabel}`)
@@ -475,7 +519,7 @@ describe('A06 loadEventsByTypes and W02 tail pagination', () => {
     const { kernel, appender } = await createRegressionHarness()
     const session = await createTestSession(kernel, 'conv-a06-w02')
 
-    for (let index = 1; index <= 5; index += 1) {
+    for (let index = 1; index <= TAIL_TEST_EVENT_COUNT; index += 1) {
       await appender.append({
         sessionId: session.id,
         turnId: `t-${String(index)}`,
@@ -493,14 +537,17 @@ describe('A06 loadEventsByTypes and W02 tail pagination', () => {
     ])
     expect(assistantOnly.map((event) => event.seq)).toEqual([2, 4])
 
-    const tailPage = await kernel.root.agent.getThread(session.id, { isTail: true, limit: 2 })
+    const tailPage = await kernel.root.agent.getThread(session.id, {
+      isTail: true,
+      limit: TAIL_TEST_PAGE_LIMIT,
+    })
     expect(tailPage?.events.map((event) => event.seq)).toEqual([4, 5])
     expect(tailPage?.nextCursor).toBeNull()
     expect(tailPage?.prevCursor).toBe('4')
 
     const prevPage = await kernel.root.agent.listEvents(session.id, {
       beforeSeq: Number(tailPage?.prevCursor),
-      limit: 2,
+      limit: TAIL_TEST_PAGE_LIMIT,
     })
     expect(prevPage.items.map((event) => event.seq)).toEqual([2, 3])
     expect(prevPage.nextCursor).toBeNull()
@@ -508,9 +555,119 @@ describe('A06 loadEventsByTypes and W02 tail pagination', () => {
 
     const oldestPage = await kernel.root.agent.listEvents(session.id, {
       beforeSeq: Number(prevPage.prevCursor),
-      limit: 2,
+      limit: TAIL_TEST_PAGE_LIMIT,
     })
     expect(oldestPage.items.map((event) => event.seq)).toEqual([1])
     expect(oldestPage.prevCursor).toBeNull()
+  })
+})
+
+describe('Round 20 allowedTools whitelist and DurableInbox persistence', () => {
+  it('filters visible tool schemas, rejects hallucinated disallowed calls with GUARD_DENIED, and preserves empty allowedTools: []', async () => {
+    const seenToolNamesPerCall: string[][] = []
+    let callCount = 0
+    const { kernel, appender } = await createRegressionHarness({
+      streamFn: (req) => ({
+        async *[Symbol.asyncIterator]() {
+          seenToolNamesPerCall.push((req.tools ?? []).map((tool) => tool.name))
+          callCount += 1
+          if (callCount === 1) {
+            // Hallucinate a call to toolB even though allowedTools only permits toolA.
+            yield { type: 'message_start', model: PRIMARY_MODEL_ID }
+            yield {
+              type: 'block_start',
+              index: 0,
+              blockType: ContentBlockType.TOOL_USE,
+              toolUseId: FORBIDDEN_TOOL_CALL_ID,
+              toolName: DISALLOWED_TOOL_NAME,
+            }
+            yield { type: 'tool_input_delta', index: 0, partialJson: '{}' }
+            yield { type: 'block_stop', index: 0 }
+            yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+            return
+          }
+          yield* yieldCompleteText('whitelist-done')
+        },
+      }),
+    })
+
+    let hasExecutedToolB = false
+    registerReadOnlyTestTool(kernel, ALLOWED_TOOL_NAME, 'Allowed tool A', 'a-ok')
+    registerReadOnlyTestTool(
+      kernel,
+      DISALLOWED_TOOL_NAME,
+      'Disallowed tool B',
+      'b-should-not-run',
+      () => {
+        hasExecutedToolB = true
+      },
+    )
+
+    const session = await createTestSession(kernel, 'conv-r20-allowed-tools')
+    const whitelistHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'only tool_a' }],
+      principal: ALICE_PRINCIPAL,
+      allowedTools: [ALLOWED_TOOL_NAME],
+    })
+    const whitelistOutcome = await whitelistHandle.done
+    expect(whitelistOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(seenToolNamesPerCall[0]).toEqual([ALLOWED_TOOL_NAME])
+    expect(hasExecutedToolB).toBe(false)
+
+    const events = await appender.loadAllEvents(session.id)
+    const deniedResult = events.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT &&
+        event.payload.toolCallId === FORBIDDEN_TOOL_CALL_ID,
+    )
+    expect(deniedResult?.payload.isError).toBe(true)
+    expect(deniedResult?.payload.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
+
+    // Empty allowedTools: [] explicitly hides ALL tools (pure chat mode).
+    const pureChatHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'pure chat' }],
+      principal: ALICE_PRINCIPAL,
+      allowedTools: [],
+    })
+    const pureChatOutcome = await pureChatHandle.done
+    expect(pureChatOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(seenToolNamesPerCall[2]).toEqual([])
+  })
+
+  it('persists allowedTools (including explicit []) and filterContext in DurableInbox', async () => {
+    const { kernel, inbox } = await createRegressionHarness()
+    const session = await createTestSession(kernel, 'conv-r20-inbox-persist')
+    const filterContext = {
+      platform: 'webui',
+      scene: 'webui',
+      isDirect: true,
+      userId: 'alice',
+    }
+
+    await inbox.enqueue({
+      sessionId: session.id,
+      inboxId: 'inbox-whitelist',
+      principal: ALICE_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'with whitelist' }],
+      allowedTools: [ALLOWED_TOOL_NAME],
+      filterContext,
+    })
+    await inbox.enqueue({
+      sessionId: session.id,
+      inboxId: 'inbox-empty-whitelist',
+      principal: ALICE_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'pure chat queued' }],
+      allowedTools: [],
+      filterContext,
+    })
+
+    const pending = await inbox.listPending(session.id)
+    expect(pending.followup).toHaveLength(2)
+    expect(pending.followup[0]?.allowedTools).toEqual([ALLOWED_TOOL_NAME])
+    expect(pending.followup[0]?.filterContext).toEqual(filterContext)
+    expect(pending.followup[1]?.allowedTools).toEqual([])
+    expect(pending.followup[1]?.filterContext).toEqual(filterContext)
   })
 })

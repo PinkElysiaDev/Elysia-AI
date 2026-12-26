@@ -633,8 +633,19 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId(AGENT_WORKSPACE_TEST_ID)).toBeVisible()
     await expect(page.getByTestId('agent-expand-sidebar-btn')).toBeVisible()
     await expect(page.getByRole('button', { name: '会话历史' })).toHaveCount(1)
+    const composerTextareaBox = requireBoundingBox(
+      await page.getByLabel('对话输入框').boundingBox(),
+      'composer textarea',
+    )
+    const composerSendBox = requireBoundingBox(
+      await page.getByRole('button', { name: '发送' }).boundingBox(),
+      'composer send button',
+    )
+    expect(composerTextareaBox.y + composerTextareaBox.height).toBeLessThanOrEqual(
+      composerSendBox.y + COMPOSER_ALIGN_TOLERANCE_PX,
+    )
     await assertVerticalCenterAligned(
-      page.getByLabel('对话输入框'),
+      page.getByTestId('agent-composer-attach-btn'),
       page.getByRole('button', { name: '发送' }),
       COMPOSER_ALIGN_TOLERANCE_PX,
     )
@@ -663,6 +674,14 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
     await expect(page.getByRole('button', { name: RETURN_TO_HUB_BUTTON_LABEL })).toHaveCount(0)
+
+    await page.getByTestId('topbar-agent-companion-btn').click()
+    const companionPane = page.getByTestId('agent-companion-pane')
+    await expect(companionPane).toBeVisible()
+    await expect(companionPane).toContainText('@当前页面')
+    await expect(companionPane).toContainText('核心运行时与消息总线')
+    await page.getByTestId('agent-companion-close-btn').click()
+    await expect(companionPane).toHaveCount(0)
     const runtimeTabs = page.getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '过滤器规则' })).toBeVisible()

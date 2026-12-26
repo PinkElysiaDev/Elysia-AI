@@ -10,8 +10,10 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/App.tsx'
+import { DynamicComboboxField } from '../src/components/schema-form/DynamicComboboxField.tsx'
 import { buildSchemaDefaultConfig, SchemaForm } from '../src/components/schema-form/index.ts'
 import { StudioToaster } from '../src/components/ui/index.ts'
 import { ENTRY_CONFLICT_REFRESHED_MESSAGE } from '../src/lib/config-conflict-retry.ts'
@@ -36,12 +38,33 @@ const UPDATED_SANDBOX_TIMEOUT_MS = 5_000
 const INITIAL_WS_ENDPOINT = 'ws://initial:3001'
 const TEST_WS_ENDPOINT = 'ws://127.0.0.1:3001'
 const REMOTE_WS_ENDPOINT = 'ws://remote.example:9001'
+const CONFLICTING_REMOTE_WS_ENDPOINT = 'ws://remote:9999'
 const UPDATED_WS_PORT = 9090
 const RUNTIME_TIMEOUT_INITIAL_MS = 10_000
 const RUNTIME_TIMEOUT_EDITED_MS = 25_000
 const HTTP_STATUS_CONFLICT = 409
 const INITIAL_REV = 1
 const SECOND_REV = 2
+const OFFLINE_COMBOBOX_MODEL_ID = 'openai/gpt-4.1'
+const EXPECTED_OFFLINE_HINT_FRAGMENT = `当前配置值 "${OFFLINE_COMBOBOX_MODEL_ID}" 未在线`
+
+const TEST_COMBOBOX_MODEL_ITEMS = [
+  {
+    id: 'moyuu/gemini-4-hydrogen_as',
+    displayName: 'Gemini 4 Hydrogen',
+    providerId: 'moyuu',
+  },
+  {
+    id: 'moyuu/gemini-helium_as',
+    displayName: 'Gemini Helium',
+    providerId: 'moyuu',
+  },
+  {
+    id: 'anthropic/claude-sonnet-4-5',
+    displayName: 'Claude Sonnet 4.5',
+    providerId: 'anthropic',
+  },
+] as const
 
 const TEST_OWNER_PRINCIPAL = {
   id: 'u-owner',
@@ -166,6 +189,26 @@ const FLATTENED_OBJECT_SCHEMA: ControlPlaneProjectedConfigSchema = {
   uiPresets: [],
 }
 
+function ComboboxHarness(props: { readonly rpcClient: ControlPlaneRpcClient }) {
+  const [modelValue, setModelValue] = useState(OFFLINE_COMBOBOX_MODEL_ID)
+  return (
+    <DynamicComboboxField
+      value={modelValue}
+      onChange={setModelValue}
+      optionsSource={{
+        rpc: 'llm/listModels',
+        itemsPath: 'items',
+        valueField: 'id',
+        labelField: 'displayName',
+        groupField: 'providerId',
+      }}
+      rootValues={{}}
+      parentPath={[]}
+      rpcClient={props.rpcClient}
+    />
+  )
+}
+
 function createTestQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
@@ -218,6 +261,36 @@ function createBaseAuthAndManifestRpcMethods(): Omit<ControlPlaneRpcClient, 'cal
   }
 }
 
+function buildPluginCatalogItem(
+  manifest: ControlPlanePluginManifest,
+  entries: readonly ControlPlanePluginEntryView[],
+) {
+  return {
+    packageName: manifest.name,
+    version: manifest.version,
+    description: manifest.description,
+    isInstalled: true,
+    isOfficial: true,
+    isProtected: manifest.protected,
+    manifest,
+    entries,
+  }
+}
+
+function buildPluginDetailResponse(params: {
+  readonly rev: number
+  readonly manifest: ControlPlanePluginManifest
+  readonly entries: readonly ControlPlanePluginEntryView[]
+  readonly projectedSchema: ControlPlaneProjectedConfigSchema | null
+}) {
+  return {
+    rev: params.rev,
+    ...buildPluginCatalogItem(params.manifest, params.entries),
+    selectedEntryId: params.entries[0]?.id,
+    projectedSchema: params.projectedSchema,
+  }
+}
+
 function buildConfigMutationReceipt(
   rev: number,
   affectedEntryId: string,
@@ -261,20 +334,13 @@ function createStubRpcHarness(options: {
       input: BuiltinRpcContractMap[TKey]['input'],
     ): Promise<BuiltinRpcContractMap[TKey]['output']> {
       if (rpcKey === 'plugins/getDetail') {
-        return {
+        return buildPluginDetailResponse({
           rev,
-          packageName: PLUGIN_ONEBOT,
-          version: ONEBOT_MANIFEST.version,
-          description: ONEBOT_MANIFEST.description,
-          isInstalled: true,
-          isOfficial: true,
-          isProtected: false,
           manifest: ONEBOT_MANIFEST,
           entries,
-          selectedEntryId: entries[0]?.id,
           projectedSchema:
             options.projectedSchema !== undefined ? options.projectedSchema : ONEBOT_SCHEMA,
-        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        }) as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'plugins/createEntry') {
         const request = input as BuiltinRpcContractMap['plugins/createEntry']['input']
@@ -405,34 +471,16 @@ function createQqAppRpcHarness() {
     ): Promise<BuiltinRpcContractMap[TKey]['output']> {
       if (rpcKey === 'plugins/catalog') {
         return {
-          items: [
-            {
-              packageName: PLUGIN_QQ,
-              version: QQ_MANIFEST.version,
-              description: QQ_MANIFEST.description,
-              isInstalled: true,
-              isOfficial: true,
-              isProtected: false,
-              manifest: QQ_MANIFEST,
-              entries,
-            },
-          ],
+          items: [buildPluginCatalogItem(QQ_MANIFEST, entries)],
         } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'plugins/getDetail') {
-        return {
+        return buildPluginDetailResponse({
           rev,
-          packageName: PLUGIN_QQ,
-          version: QQ_MANIFEST.version,
-          description: QQ_MANIFEST.description,
-          isInstalled: true,
-          isOfficial: true,
-          isProtected: false,
           manifest: QQ_MANIFEST,
           entries,
-          selectedEntryId: entries[0]?.id,
           projectedSchema: QQ_SCHEMA,
-        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        }) as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'plugins/createEntry') {
         const request = input as BuiltinRpcContractMap['plugins/createEntry']['input']
@@ -544,34 +592,16 @@ function createRuntimeAppRpcClient(): ControlPlaneRpcClient {
         return {
           rev: INITIAL_REV,
           schemaVersion: 2,
-          items: [
-            {
-              packageName: PLUGIN_PACKAGE_RUNTIME,
-              version: RUNTIME_MANIFEST.version,
-              description: RUNTIME_MANIFEST.description,
-              isInstalled: true,
-              isOfficial: true,
-              isProtected: true,
-              manifest: RUNTIME_MANIFEST,
-              entries: [entry],
-            },
-          ],
+          items: [buildPluginCatalogItem(RUNTIME_MANIFEST, [entry])],
         } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'plugins/getDetail') {
-        return {
+        return buildPluginDetailResponse({
           rev: INITIAL_REV,
-          packageName: PLUGIN_PACKAGE_RUNTIME,
-          version: RUNTIME_MANIFEST.version,
-          description: RUNTIME_MANIFEST.description,
-          isInstalled: true,
-          isOfficial: true,
-          isProtected: true,
           manifest: RUNTIME_MANIFEST,
           entries: [entry],
-          selectedEntryId: entry.id,
           projectedSchema: RUNTIME_SCHEMA,
-        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        }) as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'filters/listChannelRules') {
         return { items: [] } as BuiltinRpcContractMap[typeof rpcKey]['output']
@@ -676,11 +706,9 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
 
     renderWorkbenchPage(rpcClient)
 
-    // Disabled entry shows 保存并启用 and 保存草稿.
     const saveAndEnableButton = await screen.findByRole('button', { name: '保存并启用' })
     expect(screen.getByRole('button', { name: '保存草稿' })).toBeTruthy()
 
-    // Clicking + 新增实例 creates a disabled draft with schema defaults.
     fireEvent.click(screen.getByRole('button', { name: '新增实例' }))
     fireEvent.click(screen.getByRole('button', { name: '确认新增' }))
 
@@ -692,7 +720,6 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
       nested: { maxRetries: DEFAULT_MAX_RETRIES },
     })
 
-    // Return to main draft and enable it with 保存并启用.
     fireEvent.click(saveAndEnableButton)
     await waitFor(() => expect(updatedPayloads).toHaveLength(1))
     expect(updatedPayloads[0]?.patch.enabled).toBe(true)
@@ -790,7 +817,11 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
     harness.setServerEntries([
       {
         ...initialEntry,
-        config: { mode: 'forward-ws', endpoint: 'ws://remote:9999', listenPort: DEFAULT_WS_PORT },
+        config: {
+          mode: 'forward-ws',
+          endpoint: CONFLICTING_REMOTE_WS_ENDPOINT,
+          listenPort: DEFAULT_WS_PORT,
+        },
       },
     ])
 
@@ -952,5 +983,44 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
     const restoredInput = (await screen.findByLabelText(/分发超时/)) as HTMLInputElement
     expect(restoredInput.value).toBe(String(RUNTIME_TIMEOUT_INITIAL_MS))
     expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+  })
+
+  it('opens DynamicComboboxField with all provider-grouped models when initial value is offline and filters only while typing', async () => {
+    const rpcClient: ControlPlaneRpcClient = {
+      ...createStubRpcClient({ initialEntries: [] }),
+      callRaw: vi.fn(async () => ({ items: TEST_COMBOBOX_MODEL_ITEMS })),
+    }
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ComboboxHarness rpcClient={rpcClient} />
+      </QueryClientProvider>,
+    )
+
+    const combobox = screen.getByRole('combobox')
+    fireEvent.focus(combobox)
+
+    const listbox = await screen.findByRole('listbox')
+    await waitFor(() => {
+      expect(within(listbox).getByText('Gemini 4 Hydrogen')).toBeTruthy()
+    })
+    expect(within(listbox).getByText('Gemini Helium')).toBeTruthy()
+    expect(within(listbox).getByText('Claude Sonnet 4.5')).toBeTruthy()
+    expect(within(listbox).getByText('moyuu')).toBeTruthy()
+    expect(within(listbox).getByText('anthropic')).toBeTruthy()
+    expect(listbox.textContent).toContain(EXPECTED_OFFLINE_HINT_FRAGMENT)
+
+    // Filtering activates only during active typing and matches provider group names.
+    fireEvent.change(combobox, { target: { value: 'moyuu' } })
+    expect(within(listbox).getByText('Gemini 4 Hydrogen')).toBeTruthy()
+    expect(within(listbox).getByText('Gemini Helium')).toBeTruthy()
+    expect(within(listbox).queryByText('Claude Sonnet 4.5')).toBeNull()
+
+    // Dismissing with Escape and reopening via chevron restores the full list.
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('listbox')).toBeNull()
+    fireEvent.pointerDown(screen.getByRole('button', { name: '展开候选项' }))
+    const reopenedListbox = await screen.findByRole('listbox')
+    expect(within(reopenedListbox).getByText('Claude Sonnet 4.5')).toBeTruthy()
   })
 })

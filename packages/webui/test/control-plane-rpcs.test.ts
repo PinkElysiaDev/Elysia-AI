@@ -52,8 +52,34 @@ const HTTP_NOT_IMPLEMENTED = 501
 const HTTP_SERVICE_UNAVAILABLE = 503
 const DEFAULT_MOCK_PAGE_LIMIT = 50
 const SAMPLE_NOW_MS = 1_760_000_000_000
+const RM_MAX_RETRIES = 5
+const RM_RETRY_DELAY_MS = 50
+const STALE_REV_OFFSET = 99
+const RAW_SAMPLE_TOKEN_USAGE = {
+  input: 120,
+  cacheRead: 30,
+  cacheWrite: 10,
+  output: 45,
+  reasoning: 15,
+} as const
+const EXPECTED_SAMPLE_TOKEN_USAGE = {
+  uncachedInput: 120,
+  cacheRead: 30,
+  cacheWrite: 10,
+  output: 45,
+  reasoning: 15,
+} as const
 const INITIAL_COMMENT = '// keep-this-top-comment: production baseline'
 const INLINE_COMMENT = '// keep-this-port-comment: default listener'
+
+function removeTempDir(dirPath: string): Promise<void> {
+  return rm(dirPath, {
+    recursive: true,
+    force: true,
+    maxRetries: RM_MAX_RETRIES,
+    retryDelay: RM_RETRY_DELAY_MS,
+  })
+}
 
 interface RpcCallResult<T = unknown> {
   readonly status: number
@@ -91,9 +117,9 @@ const activeCleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   while (activeCleanups.length > 0) {
-    const fn = activeCleanups.pop()
+    const cleanupTask = activeCleanups.pop()
     try {
-      await fn?.()
+      await cleanupTask?.()
     } catch {
       // Ensure remaining temp dirs and kernels still tear down cleanly.
     }
@@ -195,7 +221,7 @@ class MockFilterService extends Service {
           : null,
       matchedDynamicRule: channelRule,
       dynamicExplain:
-        channelRule?.filter != null
+        channelRule !== null && channelRule.filter !== null
           ? {
               op: channelRule.filter.op,
               matched: true,
@@ -525,7 +551,7 @@ class MockAgentService extends Service {
     }) => {
       const id = input.id ?? `mem_${String(this.nextMemorySeq++)}`
       const existing = this.memories.get(id)
-      const item: ControlPlaneAgentMemoryItem = {
+      const memoryRecord: ControlPlaneAgentMemoryItem = {
         id,
         namespaceType: input.namespaceType,
         namespaceId: input.namespaceId,
@@ -542,8 +568,8 @@ class MockAgentService extends Service {
         createdAt: existing?.createdAt ?? SAMPLE_NOW_MS,
         updatedAt: SAMPLE_NOW_MS,
       }
-      this.memories.set(id, item)
-      return item
+      this.memories.set(id, memoryRecord)
+      return memoryRecord
     },
     delete: async (id: string) => this.memories.delete(id),
   }
@@ -566,13 +592,7 @@ class MockAgentService extends Service {
       modelId: 'openai/gpt-4o',
       status: 'active',
       lastSeq: 2,
-      tokenUsage: {
-        input: 120,
-        cacheRead: 30,
-        cacheWrite: 10,
-        output: 45,
-        reasoning: 15,
-      },
+      tokenUsage: { ...RAW_SAMPLE_TOKEN_USAGE },
       createdAt: SAMPLE_NOW_MS,
       updatedAt: SAMPLE_NOW_MS,
     }
@@ -674,7 +694,7 @@ class MockAgentService extends Service {
       modelId: String(input.modelId ?? 'openai/gpt-4o'),
       status: 'idle',
       lastSeq: 2,
-      tokenUsage: { input: 120, cacheRead: 30, cacheWrite: 10, output: 45, reasoning: 15 },
+      tokenUsage: { ...RAW_SAMPLE_TOKEN_USAGE },
       createdAt: SAMPLE_NOW_MS,
       updatedAt: SAMPLE_NOW_MS,
     }
@@ -744,13 +764,7 @@ class MockReadOnlyDbService extends Service {
           title: 'Ops Debugging',
           status: 'active',
           turn_count: 3,
-          token_usage_json: JSON.stringify({
-            input: 120,
-            cacheRead: 30,
-            cacheWrite: 10,
-            output: 45,
-            reasoning: 15,
-          }),
+          token_usage_json: JSON.stringify(RAW_SAMPLE_TOKEN_USAGE),
           created_at: SAMPLE_NOW_MS - 2_000,
           updated_at: SAMPLE_NOW_MS - 100,
         },
@@ -884,12 +898,10 @@ async function loginWithPassword(
 }
 
 async function createControlPlaneHarness(options?: {
-  readonly withL2RestartHook?: boolean
+  readonly hasL2RestartHook?: boolean
 }): Promise<ControlPlaneTestHarness> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-cp-rpcs-'))
-  activeCleanups.push(() =>
-    rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-  )
+  activeCleanups.push(() => removeTempDir(rootDir))
   const configPath = path.join(rootDir, 'elysia.config.json')
   const secretsPath = path.join(rootDir, 'data', 'secrets.json')
   const backupDir = path.join(rootDir, 'data', 'backups', 'config')
@@ -971,7 +983,7 @@ async function createControlPlaneHarness(options?: {
       isObserverAllowed: true,
       logBuffer: kernel.logBuffer,
       redactor: kernel.redactor,
-      ...(options?.withL2RestartHook === true
+      ...(options?.hasL2RestartHook === true
         ? {
             onRequestL2Restart: async (reason: string) => {
               restartReasons.push(reason)
@@ -994,7 +1006,7 @@ async function createControlPlaneHarness(options?: {
     if (!kernel.isShuttingDown()) {
       await kernel.shutdown({ reason: ShutdownReason.MANUAL })
     }
-    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    await removeTempDir(rootDir)
   }
 
   return {
@@ -1096,10 +1108,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     ]
 
     for (const [methodPath, payload] of calls) {
-      const res = await harness.callRpc<RpcErrorEnvelope>(methodPath, payload)
-      expect(res.status, `${methodPath} should return 503`).toBe(HTTP_SERVICE_UNAVAILABLE)
-      expect(res.body.error.code).toBe(KernelErrorCode.SERVICE_UNAVAILABLE)
-      expect(res.body.error.retryable).toBe(true)
+      const rpcResponse = await harness.callRpc<RpcErrorEnvelope>(methodPath, payload)
+      expect(rpcResponse.status, `${methodPath} should return 503`).toBe(HTTP_SERVICE_UNAVAILABLE)
+      expect(rpcResponse.body.error.code).toBe(KernelErrorCode.SERVICE_UNAVAILABLE)
+      expect(rpcResponse.body.error.retryable).toBe(true)
     }
   })
 
@@ -1192,7 +1204,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
 
     // 4. Stale expectedRev -> 409 with latestSnapshot
     const staleRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
-      expectedRev: initial.body.rev + 99,
+      expectedRev: initial.body.rev + STALE_REV_OFFSET,
       summary: 'Stale write',
       rawJsonc: editedRawJsonc,
     })
@@ -1239,10 +1251,11 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(revisionsRes.body.items.length).toBeGreaterThanOrEqual(2)
     expect(
       revisionsRes.body.items.some(
-        (item) => item.summary.startsWith('elysia.config.') && item.summary.endsWith('.json'),
+        (revision) =>
+          revision.summary.startsWith('elysia.config.') && revision.summary.endsWith('.json'),
       ),
     ).toBe(true)
-    expect(revisionsRes.body.items.some((item) => item.summary.endsWith('.bak'))).toBe(true)
+    expect(revisionsRes.body.items.some((revision) => revision.summary.endsWith('.bak'))).toBe(true)
   })
 
   it('blocks nested edits mask overwrites and restores untouched inline placeholders on sensitive keys', async () => {
@@ -1554,14 +1567,8 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       }[]
     }>('agent/listSessions', { status: 'active' }, harness.observerCookie)
     expect(sessionsRes.status).toBe(HTTP_OK)
-    expect(sessionsRes.body.items.map((item) => item.id)).toEqual(['ses_01'])
-    expect(sessionsRes.body.items[0]?.tokenUsage).toEqual({
-      uncachedInput: 120,
-      cacheRead: 30,
-      cacheWrite: 10,
-      output: 45,
-      reasoning: 15,
-    })
+    expect(sessionsRes.body.items.map((session) => session.id)).toEqual(['ses_01'])
+    expect(sessionsRes.body.items[0]?.tokenUsage).toEqual(EXPECTED_SAMPLE_TOKEN_USAGE)
 
     const threadRes = await harness.callRpc<{
       readonly session: {
@@ -1579,13 +1586,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     }>('agent/getThread', { sessionId: 'ses_01', limit: 1 }, harness.observerCookie)
     expect(threadRes.status).toBe(HTTP_OK)
     expect(threadRes.body.session.id).toBe('ses_01')
-    expect(threadRes.body.session.tokenUsage).toEqual({
-      uncachedInput: 120,
-      cacheRead: 30,
-      cacheWrite: 10,
-      output: 45,
-      reasoning: 15,
-    })
+    expect(threadRes.body.session.tokenUsage).toEqual(EXPECTED_SAMPLE_TOKEN_USAGE)
     expect(threadRes.body.events).toHaveLength(1)
     expect(threadRes.body.nextCursor).toBe('1')
     const serializedEvent = JSON.stringify(threadRes.body.events[0]?.payload)
@@ -1650,6 +1651,79 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       disabledTools: ['shell.exec'],
       isMemoryEnabled: false,
       inboxMode: 'steer',
+    })
+
+    // Empty message with no attachments/contextBlocks is rejected with 400.
+    const emptySubmitRes = await harness.callRpc<RpcErrorEnvelope>('agent/submitMessage', {
+      sessionId: 'ses_01',
+      text: '   ',
+    })
+    expect(emptySubmitRes.status).toBe(HTTP_BAD_REQUEST)
+
+    // Attachment-only turn maps image/file/contextBlocks and inherits webui.assistant baseline.
+    const currentConfig = await harness.callRpc<{ readonly rev: number }>('config/getMasked', {})
+    const patchAssistantRes = await harness.callRpc('config/patch', {
+      expectedRev: currentConfig.body.rev,
+      summary: 'Configure webui.assistant baseline',
+      edits: [
+        {
+          path: ['webui', 'assistant'],
+          value: {
+            systemPrompt: 'Baseline console assistant prompt.',
+            modelId: 'baseline/model-v1',
+            allowedTools: ['tool.read', 'tool.search'],
+            disabledTools: ['shell.exec'],
+          },
+        },
+      ],
+    })
+    expect(patchAssistantRes.status).toBe(HTTP_OK)
+
+    const multimodalSubmitRes = await harness.callRpc<{
+      readonly sessionId: string
+      readonly turnId: string
+      readonly isQueued: boolean
+    }>('agent/submitMessage', {
+      sessionId: 'ses_01',
+      text: '',
+      contextBlocks: ['  Active page: /plugins  '],
+      attachments: [
+        {
+          kind: 'image',
+          name: 'pixel.png',
+          mimeType: 'image/png',
+          sizeBytes: 68,
+          dataBase64: 'iVBORw0KGgo=',
+        },
+        {
+          kind: 'file',
+          name: 'notes.md',
+          mimeType: 'text/markdown',
+          sizeBytes: 12,
+          textContent: '# Test notes',
+        },
+      ],
+      disabledTools: ['fs.delete'],
+    })
+    expect(multimodalSubmitRes.status).toBe(HTTP_OK)
+    const multimodalTurn = agent.submittedTurns[1]
+    expect(multimodalTurn).toMatchObject({
+      sessionId: 'ses_01',
+      modelId: 'baseline/model-v1',
+      systemSections: ['Baseline console assistant prompt.'],
+      allowedTools: ['tool.read', 'tool.search'],
+      disabledTools: ['shell.exec', 'fs.delete'],
+      content: [
+        { type: 'text', text: '<workspace-context>\nActive page: /plugins\n</workspace-context>' },
+        { type: 'image', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' },
+        {
+          type: 'file',
+          mimeType: 'text/markdown',
+          name: 'notes.md',
+          ref: 'webui-upload:notes.md',
+          textContent: '# Test notes',
+        },
+      ],
     })
 
     const forkRes = await harness.callRpc<{
@@ -1786,7 +1860,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
   })
 
   it('handles system/requestL2Restart with 501 when no CLI host hook exists and 200 when attached', async () => {
-    const standalone = await createControlPlaneHarness({ withL2RestartHook: false })
+    const standalone = await createControlPlaneHarness({ hasL2RestartHook: false })
 
     const blankReasonRes = await standalone.callRpc<RpcErrorEnvelope>('system/requestL2Restart', {
       reason: '   ',
@@ -1799,7 +1873,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(unsupportedRes.status).toBe(HTTP_NOT_IMPLEMENTED)
     expect(unsupportedRes.body.error.code).toBe(WebuiErrorCode.NOT_IMPLEMENTED)
 
-    const supervised = await createControlPlaneHarness({ withL2RestartHook: true })
+    const supervised = await createControlPlaneHarness({ hasL2RestartHook: true })
     const acceptedRes = await supervised.callRpc<{
       readonly accepted: boolean
       readonly reason: string
@@ -1814,7 +1888,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
   })
 
   it('enforces RBAC fail-closed: observer gets 403 on every mutating control-plane RPC', async () => {
-    const harness = await createControlPlaneHarness({ withL2RestartHook: true })
+    const harness = await createControlPlaneHarness({ hasL2RestartHook: true })
     await mountAllMockControlServices(harness.kernel)
 
     const masked = await harness.callRpc<{ readonly rev: number; readonly rawJsonc: string }>(
@@ -1876,13 +1950,13 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     ]
 
     for (const [methodPath, payload] of ownerOnlyCalls) {
-      const res = await harness.callRpc<RpcErrorEnvelope>(
+      const rpcResponse = await harness.callRpc<RpcErrorEnvelope>(
         methodPath,
         payload,
         harness.observerCookie,
       )
-      expect(res.status, `observer must receive 403 for ${methodPath}`).toBe(HTTP_FORBIDDEN)
-      expect(res.body.error.code).toBe(WebuiErrorCode.FORBIDDEN)
+      expect(rpcResponse.status, `observer must receive 403 for ${methodPath}`).toBe(HTTP_FORBIDDEN)
+      expect(rpcResponse.body.error.code).toBe(WebuiErrorCode.FORBIDDEN)
     }
   })
 
@@ -2104,7 +2178,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       readonly missingServiceNames: readonly string[]
     }>('diagnostics/missingDeps', {}, harness.observerCookie)
     expect(missingDepsRes.status).toBe(HTTP_OK)
-    expect(missingDepsRes.body.items.map((item) => item.entryId)).toEqual(
+    expect(missingDepsRes.body.items.map((missingEntry) => missingEntry.entryId)).toEqual(
       expect.arrayContaining(['recoverable-entry', 'pending-dep-entry']),
     )
 

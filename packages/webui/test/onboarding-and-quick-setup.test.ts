@@ -19,6 +19,11 @@ const HTTP_BAD_REQUEST = 400
 const HTTP_NOT_FOUND = 404
 const MOCK_DISCOVERED_MODEL_COUNT = 10
 const EXPECTED_MAX_AUTO_DISCOVERED_MODELS = 8
+const JSON_INDENT_SPACES = 2
+const GEMINI_CONTEXT_WINDOW = 1_048_576
+const GEMINI_MAX_OUTPUT_TOKENS = 65_536
+const TEST_DEEPSEEK_API_KEY = 'sk-deepseek-plain-123456'
+const TEST_GEMINI_API_KEY = 'AIza-test-gemini-key'
 // First llm/quickSetup compiles EAPI v5 presets lazily and can exceed the 5s default under v8 coverage.
 const QUICK_SETUP_TEST_TIMEOUT_MS = 30_000
 
@@ -49,7 +54,9 @@ interface ConfigServiceTestView {
   }
 }
 
-function createMinimalV2Config(): Readonly<Record<string, unknown>> {
+function createMinimalV2Config(
+  extraEntries: readonly Readonly<Record<string, unknown>>[] = [],
+): Readonly<Record<string, unknown>> {
   return {
     schemaVersion: 2,
     strictSecrets: true,
@@ -61,6 +68,7 @@ function createMinimalV2Config(): Readonly<Record<string, unknown>> {
         required: true,
         config: { auth: { mode: 'token', adminToken: `\${secret:webui.admin_token}` } },
       },
+      ...extraEntries,
     ],
   }
 }
@@ -102,7 +110,7 @@ async function createTempWebuiHarness(
     }),
     'utf8',
   )
-  await writeFile(configPath, JSON.stringify(options.configData, null, 2), 'utf8')
+  await writeFile(configPath, JSON.stringify(options.configData, null, JSON_INDENT_SPACES), 'utf8')
 
   let clientDistDir: string | undefined
   if (options.shouldIncludeClientDist) {
@@ -139,11 +147,22 @@ async function createTempWebuiHarness(
   return { rootDir, configPath, secretsPath, boot, webui }
 }
 
+async function startEphemeralHttpServer(
+  cleanups: Array<() => Promise<void>>,
+  handler: http.RequestListener,
+): Promise<number> {
+  const mockServer = http.createServer(handler)
+  await new Promise<void>((resolve) => mockServer.listen(0, TEST_HOST, () => resolve()))
+  cleanups.push(() => new Promise<void>((resolve) => mockServer.close(() => resolve())))
+  const serverAddress = mockServer.address() as { readonly port: number }
+  return serverAddress.port
+}
+
 async function startMockModelsServer(
   cleanups: Array<() => Promise<void>>,
   modelCount: number,
 ): Promise<number> {
-  const mockServer = http.createServer((request, response) => {
+  return startEphemeralHttpServer(cleanups, (request, response) => {
     if (request.url === '/v1/models') {
       response.writeHead(HTTP_OK, { 'Content-Type': 'application/json' })
       response.end(
@@ -158,10 +177,6 @@ async function startMockModelsServer(
     response.writeHead(HTTP_NOT_FOUND)
     response.end('not found')
   })
-  await new Promise<void>((resolve) => mockServer.listen(0, TEST_HOST, () => resolve()))
-  cleanups.push(() => new Promise<void>((resolve) => mockServer.close(() => resolve())))
-  const serverAddress = mockServer.address() as { readonly port: number }
-  return serverAddress.port
 }
 
 describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, and dot-safe SPA routes', () => {
@@ -232,7 +247,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       }>(harness.webui, 'llm/quickSetup', {
         protocol: 'openai-compatible',
         baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
-        apiKey: 'sk-deepseek-plain-123456',
+        apiKey: TEST_DEEPSEEK_API_KEY,
         sourceId: 'deepseek',
         displayName: 'DeepSeek',
       })
@@ -250,12 +265,12 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
 
       // Plaintext secret is stored in vault and referenced by ${secret:...}, never written raw to config.
       const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
-      expect(configService.getSecret('llm_deepseek_api_key')).toBe('sk-deepseek-plain-123456')
-      expect(harness.boot.kernel.redactor.redactString('key=sk-deepseek-plain-123456')).toBe(
+      expect(configService.getSecret('llm_deepseek_api_key')).toBe(TEST_DEEPSEEK_API_KEY)
+      expect(harness.boot.kernel.redactor.redactString(`key=${TEST_DEEPSEEK_API_KEY}`)).toBe(
         'key=***',
       )
       const rawConfigText = await readFile(harness.configPath, 'utf8')
-      expect(rawConfigText).not.toContain('sk-deepseek-plain-123456')
+      expect(rawConfigText).not.toContain(TEST_DEEPSEEK_API_KEY)
       expect(rawConfigText).toContain(`\${secret:llm_deepseek_api_key}`)
 
       const llmEntry = configService
@@ -423,10 +438,10 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
   })
 
   it('discovers and configures google-generate-content (/v1beta/models with x-goog-api-key) and projects llm/listModels capabilities', async () => {
-    const geminiMockServer = http.createServer((request, response) => {
+    const geminiPort = await startEphemeralHttpServer(cleanups, (request, response) => {
       if (
         request.url === '/v1beta/models' &&
-        request.headers['x-goog-api-key'] === 'AIza-test-gemini-key'
+        request.headers['x-goog-api-key'] === TEST_GEMINI_API_KEY
       ) {
         response.writeHead(HTTP_OK, { 'Content-Type': 'application/json' })
         response.end(
@@ -435,12 +450,12 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
               {
                 name: 'models/gemini-2.5-flash',
                 displayName: 'Gemini 2.5 Flash',
-                inputTokenLimit: 1_048_576,
+                inputTokenLimit: GEMINI_CONTEXT_WINDOW,
               },
               {
                 name: 'models/gemini-2.5-pro',
                 displayName: 'Gemini 2.5 Pro',
-                inputTokenLimit: 1_048_576,
+                inputTokenLimit: GEMINI_CONTEXT_WINDOW,
               },
             ],
           }),
@@ -459,9 +474,6 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       response.writeHead(HTTP_NOT_FOUND)
       response.end('not found')
     })
-    await new Promise<void>((resolve) => geminiMockServer.listen(0, TEST_HOST, () => resolve()))
-    cleanups.push(() => new Promise<void>((resolve) => geminiMockServer.close(() => resolve())))
-    const geminiPort = (geminiMockServer.address() as { readonly port: number }).port
 
     const harness = await createTempWebuiHarness(cleanups, {
       configData: createMinimalV2Config(),
@@ -475,19 +487,19 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     expect(missingKey.status).toBe(HTTP_BAD_REQUEST)
 
     // Non-verbatim /v1beta suffix is deduplicated to /v1beta/models with x-goog-api-key header.
-    const discoverRes = await invokeControlPlaneRpc<{
+    const discoverResponse = await invokeControlPlaneRpc<{
       readonly endpoint: string
       readonly items: readonly { readonly id: string }[]
     }>(harness.webui, 'llm/discoverModels', {
       protocol: 'google-generate-content',
       baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/v1beta`,
-      apiKey: 'AIza-test-gemini-key',
+      apiKey: TEST_GEMINI_API_KEY,
     })
-    expect(discoverRes.status).toBe(HTTP_OK)
-    expect(discoverRes.json.result?.endpoint).toBe(
+    expect(discoverResponse.status).toBe(HTTP_OK)
+    expect(discoverResponse.json.result?.endpoint).toBe(
       `${TEST_BASE_URL}:${String(geminiPort)}/v1beta/models`,
     )
-    expect(discoverRes.json.result?.items.map((item) => item.id)).toEqual([
+    expect(discoverResponse.json.result?.items.map((model) => model.id)).toEqual([
       'gemini-2.5-flash',
       'gemini-2.5-pro',
     ])
@@ -499,16 +511,18 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     }>(harness.webui, 'llm/discoverModels', {
       protocol: 'google-generate-content',
       baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/custom/models/`,
-      apiKey: 'AIza-test-gemini-key',
+      apiKey: TEST_GEMINI_API_KEY,
     })
     expect(verbatimDiscover.status).toBe(HTTP_OK)
     expect(verbatimDiscover.json.result?.endpoint).toBe(
       `${TEST_BASE_URL}:${String(geminiPort)}/custom/models`,
     )
-    expect(verbatimDiscover.json.result?.items.map((item) => item.id)).toEqual(['gemini-verbatim'])
+    expect(verbatimDiscover.json.result?.items.map((model) => model.id)).toEqual([
+      'gemini-verbatim',
+    ])
 
     // Quick setup persists @elysia-ai/plugin-llm entry with google-generate-content protocol.
-    const setupRes = await invokeControlPlaneRpc<{
+    const setupResponse = await invokeControlPlaneRpc<{
       readonly packageName: string
       readonly sourceId: string
       readonly defaultModel: string
@@ -516,13 +530,13 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     }>(harness.webui, 'llm/quickSetup', {
       protocol: 'google-generate-content',
       baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/v1beta`,
-      apiKey: 'AIza-test-gemini-key',
+      apiKey: TEST_GEMINI_API_KEY,
     })
-    expect(setupRes.status).toBe(HTTP_OK)
-    expect(setupRes.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
-    expect(setupRes.json.result?.sourceId).toBe('gemini')
-    expect(setupRes.json.result?.entryId).toBe('llm')
-    expect(setupRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
+    expect(setupResponse.status).toBe(HTTP_OK)
+    expect(setupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
+    expect(setupResponse.json.result?.sourceId).toBe('gemini')
+    expect(setupResponse.json.result?.entryId).toBe('llm')
+    expect(setupResponse.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
 
     // llm/listModels projects nested capabilities.* fields and source/protocol metadata.
     const disposeLlm = harness.boot.kernel.root.provide('llm', {
@@ -532,8 +546,8 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
           providerId: 'gemini',
           displayName: 'Gemini 2.5 Flash',
           capabilities: {
-            contextWindow: 1_048_576,
-            maxOutputTokens: 65_536,
+            contextWindow: GEMINI_CONTEXT_WINDOW,
+            maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
             supportsTools: true,
             supportsVision: true,
             supportsThinking: true,
@@ -543,7 +557,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     })
     cleanups.push(async () => disposeLlm())
 
-    const listModelsRes = await invokeControlPlaneRpc<{
+    const listModelsResponse = await invokeControlPlaneRpc<{
       readonly defaultModel: string
       readonly items: readonly {
         readonly id: string
@@ -556,62 +570,55 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
         readonly supportsReasoning?: boolean
       }[]
     }>(harness.webui, 'llm/listModels', {})
-    expect(listModelsRes.status).toBe(HTTP_OK)
+    expect(listModelsResponse.status).toBe(HTTP_OK)
     // Configured default model is offline, so llm/listModels self-heals to the first online model.
-    expect(listModelsRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
-    expect(listModelsRes.json.result?.items[0]).toEqual({
+    expect(listModelsResponse.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
+    expect(listModelsResponse.json.result?.items[0]).toEqual({
       id: 'gemini/gemini-2.5-flash',
       providerId: 'gemini',
       modelName: 'gemini-2.5-flash',
       displayName: 'Gemini 2.5 Flash',
       sourceDisplayName: 'Google Gemini',
       protocolId: 'google-generate-content',
-      contextWindow: 1_048_576,
-      maxOutputTokens: 65_536,
+      contextWindow: GEMINI_CONTEXT_WINDOW,
+      maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
       supportsTools: true,
       supportsVision: true,
       supportsReasoning: true,
     })
 
     // llm/setDefaultModel rejects unknown models with 400 and persists live models.
-    const unknownDefaultRes = await invokeControlPlaneRpc(harness.webui, 'llm/setDefaultModel', {
-      modelId: 'gemini/non-existent-model',
-    })
-    expect(unknownDefaultRes.status).toBe(HTTP_BAD_REQUEST)
-    expect(unknownDefaultRes.json.error?.message).toContain('未在当前可用模型列表中')
+    const unknownDefaultResponse = await invokeControlPlaneRpc(
+      harness.webui,
+      'llm/setDefaultModel',
+      {
+        modelId: 'gemini/non-existent-model',
+      },
+    )
+    expect(unknownDefaultResponse.status).toBe(HTTP_BAD_REQUEST)
+    expect(unknownDefaultResponse.json.error?.message).toContain('未在当前可用模型列表中')
 
-    const validDefaultRes = await invokeControlPlaneRpc<{
+    const validDefaultResponse = await invokeControlPlaneRpc<{
       readonly defaultModel: string
       readonly rev: number
     }>(harness.webui, 'llm/setDefaultModel', {
       modelId: 'gemini/gemini-2.5-flash',
     })
-    expect(validDefaultRes.status).toBe(HTTP_OK)
-    expect(validDefaultRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
-    expect(validDefaultRes.json.result?.rev).toBeGreaterThanOrEqual(1)
+    expect(validDefaultResponse.status).toBe(HTTP_OK)
+    expect(validDefaultResponse.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
+    expect(validDefaultResponse.json.result?.rev).toBeGreaterThanOrEqual(1)
   })
 
   it('migrates legacy plugin-llm config preserving customProtocols on quickSetup and treats empty sources[] as unconfigured', async () => {
     const harness = await createTempWebuiHarness(cleanups, {
-      configData: {
-        schemaVersion: 2,
-        strictSecrets: true,
-        entries: [
-          {
-            id: 'webui',
-            plugin: '@elysia-ai/plugin-webui',
-            enabled: true,
-            required: true,
-            config: { auth: { mode: 'token', adminToken: `\${secret:webui.admin_token}` } },
-          },
-          {
-            id: 'llm',
-            plugin: '@elysia-ai/plugin-llm',
-            enabled: true,
-            config: {},
-          },
-        ],
-      },
+      configData: createMinimalV2Config([
+        {
+          id: 'llm',
+          plugin: '@elysia-ai/plugin-llm',
+          enabled: true,
+          config: {},
+        },
+      ]),
       secrets: { legacy_key: 'sk-legacy-123' },
     })
 
@@ -648,7 +655,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     })
 
     // quickSetup with a second source migrates legacy config to sources[] and preserves customProtocols
-    const setupRes = await invokeControlPlaneRpc<{ readonly entryId: string }>(
+    const setupResponse = await invokeControlPlaneRpc<{ readonly entryId: string }>(
       harness.webui,
       'llm/quickSetup',
       {
@@ -659,12 +666,12 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
         modelId: 'second-model',
       },
     )
-    expect(setupRes.status).toBe(HTTP_OK)
-    expect(setupRes.json.result?.entryId).toBe('llm')
+    expect(setupResponse.status).toBe(HTTP_OK)
+    expect(setupResponse.json.result?.entryId).toBe('llm')
 
     const llmEntry = configService.getSnapshot().data.entries.find((entry) => entry.id === 'llm')
     const sources = llmEntry?.config?.sources as Array<Record<string, unknown>> | undefined
-    expect(sources?.map((item) => item.sourceId)).toEqual(['legacy-src', 'second-src'])
+    expect(sources?.map((source) => source.sourceId)).toEqual(['legacy-src', 'second-src'])
     expect(llmEntry?.config?.customProtocols).toEqual({
       'my-custom': { id: 'my-custom', name: 'My Custom' },
     })
@@ -703,5 +710,105 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       })
       expect(assetResponse.status, assetPath).toBe(HTTP_NOT_FOUND)
     }
+  })
+
+  it('exposes configuredDefaultModel & isConfiguredDefaultOnline on llm/listModels and auto-reconciles offline defaultModel on plugin-llm save', async () => {
+    const harness = await createTempWebuiHarness(cleanups, {
+      configData: createMinimalV2Config([
+        {
+          id: 'core-agent',
+          plugin: '@elysia-ai/plugin-agent',
+          enabled: true,
+          config: { defaultModel: 'stale-provider/offline-model' },
+        },
+        {
+          id: 'llm',
+          plugin: '@elysia-ai/plugin-llm',
+          enabled: true,
+          config: {
+            sources: [
+              {
+                sourceId: 'live-src',
+                baseUrl: 'https://api.example.com',
+                models: ['live-model'],
+              },
+            ],
+          },
+        },
+      ]),
+    })
+
+    const disposeLlm = harness.boot.kernel.root.provide('llm', {
+      listModels: () => [
+        {
+          id: 'live-src/live-model',
+          providerId: 'live-src',
+          displayName: 'Live Model',
+        },
+      ],
+    })
+    cleanups.push(async () => disposeLlm())
+
+    const initialModels = await invokeControlPlaneRpc<{
+      readonly defaultModel: string
+      readonly configuredDefaultModel?: string
+      readonly isConfiguredDefaultOnline?: boolean
+      readonly items: readonly { readonly id: string }[]
+    }>(harness.webui, 'llm/listModels', {})
+    expect(initialModels.status).toBe(HTTP_OK)
+    expect(initialModels.json.result?.configuredDefaultModel).toBe('stale-provider/offline-model')
+    expect(initialModels.json.result?.isConfiguredDefaultOnline).toBe(false)
+    expect(initialModels.json.result?.defaultModel).toBe('live-src/live-model')
+
+    const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
+    const currentRev = (configService.getSnapshot() as unknown as { readonly rev: number }).rev
+
+    // dryRun must NOT reconcile defaultModel.
+    const dryRunResponse = await invokeControlPlaneRpc(harness.webui, 'plugins/updateEntry', {
+      expectedRev: currentRev,
+      entryId: 'llm',
+      dryRun: true,
+      patch: {
+        config: {
+          sources: [
+            {
+              sourceId: 'live-src',
+              baseUrl: 'https://api.example.com',
+              models: ['live-model'],
+            },
+          ],
+        },
+      },
+    })
+    expect(dryRunResponse.status).toBe(HTTP_OK)
+    expect(configService.getSnapshot().data.agent.defaultModel).toBe('stale-provider/offline-model')
+
+    // Real save on @elysia-ai/plugin-llm auto-reconciles offline defaultModel to the live model.
+    const saveResponse = await invokeControlPlaneRpc(harness.webui, 'plugins/updateEntry', {
+      expectedRev: currentRev,
+      entryId: 'llm',
+      patch: {
+        config: {
+          sources: [
+            {
+              sourceId: 'live-src',
+              baseUrl: 'https://api.example.com',
+              models: ['live-model'],
+            },
+          ],
+        },
+      },
+    })
+    expect(saveResponse.status).toBe(HTTP_OK)
+    expect(configService.getSnapshot().data.agent.defaultModel).toBe('live-src/live-model')
+
+    const afterModels = await invokeControlPlaneRpc<{
+      readonly defaultModel: string
+      readonly configuredDefaultModel?: string
+      readonly isConfiguredDefaultOnline?: boolean
+    }>(harness.webui, 'llm/listModels', {})
+    expect(afterModels.json.result?.configuredDefaultModel).toBe('live-src/live-model')
+    expect(afterModels.json.result?.isConfiguredDefaultOnline).toBe(true)
+    expect(afterModels.json.result?.defaultModel).toBe('live-src/live-model')
   })
 })

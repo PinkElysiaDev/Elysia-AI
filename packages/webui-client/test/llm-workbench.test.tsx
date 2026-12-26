@@ -35,6 +35,69 @@ const SECOND_REV = 2
 const DEEPSEEK_VAULT_KEY_PATTERN = /^llm_deepseek-gateway_openai-chat-completions_[0-9a-f]{8}$/
 const ANTHROPIC_VAULT_KEY_PATTERN = /^llm_hub-multi_anthropic-messages_[0-9a-f]{8}$/
 const SHARED_VAULT_REF = 'llm_hub-multi_openai-chat-completions_aaaaaaaa'
+const EXPECTED_OVERVIEW_COLUMN_ALIGNS = ['left', 'center', 'center', 'center', 'right'] as const
+
+const DEFAULT_GATEWAY_CONFIG: Readonly<Record<string, unknown>> = {
+  sources: [
+    {
+      sourceId: 'openai-main',
+      displayName: 'OpenAI 官方',
+      enabled: true,
+      baseUrl: 'https://api.openai.com',
+      protocols: [{ protocolId: 'openai-chat-completions', enabled: true }],
+      apiKey: { masked: true, source: 'secret', ref: 'llm_openai-main_api_key', value: '***' },
+      models: ['gpt-4.1'],
+    },
+  ],
+  customProtocols: {},
+}
+
+const DEFAULT_TEST_MODELS: readonly ControlPlaneLlmModelItem[] = [
+  {
+    id: 'openai-main/gpt-4.1',
+    providerId: 'openai-main',
+    modelName: 'gpt-4.1',
+    displayName: 'GPT-4.1',
+    sourceDisplayName: 'OpenAI 官方',
+    protocolId: 'openai-chat-completions',
+    supportsTools: true,
+    supportsVision: true,
+    supportsReasoning: false,
+  },
+  {
+    id: 'anthropic-main/claude-sonnet-4-5',
+    providerId: 'anthropic-main',
+    modelName: 'claude-sonnet-4-5',
+    displayName: 'Claude Sonnet 4.5',
+    sourceDisplayName: 'Anthropic 官方',
+    protocolId: 'anthropic-messages',
+    supportsTools: true,
+    supportsVision: true,
+    supportsReasoning: true,
+  },
+]
+
+const SAMPLE_BUILTIN_PROTOCOL_PACKAGE = {
+  schemaVersion: 5,
+  spec: {
+    id: 'openai-chat-completions',
+    name: 'OpenAI Chat',
+    version: '1.0.0',
+    family: 'openai_chat',
+    wireVersion: 'v1',
+    documents: {},
+    operations: {},
+  },
+  mapping: {
+    coreVersion: 2,
+    dslVersion: 3,
+    native: { preserve: false },
+    capabilities: {},
+    directions: {},
+    operations: {},
+    samples: [],
+  },
+} as const
 
 const LLM_MANIFEST: ControlPlanePluginManifest = {
   manifestVersion: 1,
@@ -68,52 +131,97 @@ function createTestQueryClient(): QueryClient {
   })
 }
 
+function createBaseAuthAndManifestMethods(): Omit<ControlPlaneRpcClient, 'call' | 'callRaw'> {
+  return {
+    getAuthStatus: async () => ({
+      authMode: 'both' as const,
+      isBootstrapPending: false,
+      isAuthenticated: true,
+      principal: TEST_OWNER_PRINCIPAL,
+    }),
+    login: async () => ({ principal: TEST_OWNER_PRINCIPAL }),
+    logout: async () => undefined,
+    getManifest: async () => ({
+      apiVersion: 1,
+      serverEpoch: 'epoch-1',
+      clientBuildHash: 'hash-1',
+      principalRole: 'owner',
+      methods: [],
+      slots: [],
+      mcpApps: [],
+    }),
+  }
+}
+
+function resolveBuiltinProtocolRawRpc(
+  rpcKey: string,
+  input: Readonly<Record<string, unknown>>,
+  verifyCalls: Record<string, unknown>[],
+): unknown {
+  if (rpcKey === 'llmSource/listBuiltinProtocols') {
+    return {
+      items: [
+        {
+          protocolId: 'openai-chat-completions',
+          displayName: 'OpenAI Chat',
+          family: 'openai_chat',
+          defaultBaseUrl: 'https://api.openai.com',
+          generationPath: '/v1/chat/completions',
+          requiresApiKey: true,
+        },
+        {
+          protocolId: 'anthropic-messages',
+          displayName: 'Anthropic Messages',
+          family: 'anthropic',
+          defaultBaseUrl: 'https://api.anthropic.com',
+          generationPath: '/v1/messages',
+          requiresApiKey: true,
+        },
+      ],
+    }
+  }
+  if (rpcKey === 'llmSource/getBuiltinProtocolPackage') {
+    return {
+      protocolId: input.protocolId,
+      packageJson: JSON.stringify(SAMPLE_BUILTIN_PROTOCOL_PACKAGE),
+    }
+  }
+  if (rpcKey === 'llmSource/verifyCustomProtocol') {
+    verifyCalls.push(input)
+    return {
+      isOk: true,
+      protocolId: 'custom:openai-chat-completions-copy',
+      displayName: 'OpenAI Chat 副本',
+      hash: 'abcdef1234567890',
+      issues: [],
+    }
+  }
+  if (rpcKey === 'llmSource/previewWire') {
+    return {
+      resolvedUrl: 'https://api.example.com/v1/chat/completions',
+      method: 'POST',
+      headers: { Authorization: 'Bearer [REDACTED]' },
+      wireBodyJson: '{\n  "model": "gpt-4.1"\n}',
+      diagnostics: [],
+    }
+  }
+  return {}
+}
+
 function createLlmRpcHarness(options?: {
   readonly initialConfig?: Record<string, unknown>
   readonly initialModels?: readonly ControlPlaneLlmModelItem[]
   readonly defaultModel?: string
+  readonly configuredDefaultModel?: string
   readonly shouldBumpRevOnSetKey?: boolean
 }) {
   let gatewayConfig: Record<string, unknown> = options?.initialConfig ?? {
-    sources: [
-      {
-        sourceId: 'openai-main',
-        displayName: 'OpenAI 官方',
-        enabled: true,
-        baseUrl: 'https://api.openai.com',
-        protocols: [{ protocolId: 'openai-chat-completions', enabled: true }],
-        apiKey: { masked: true, source: 'secret', ref: 'llm_openai-main_api_key', value: '***' },
-        models: ['gpt-4.1'],
-      },
-    ],
-    customProtocols: {},
+    ...DEFAULT_GATEWAY_CONFIG,
   }
   let rev = INITIAL_REV
   let defaultModel = options?.defaultModel ?? 'openai-main/gpt-4.1'
-  const models: readonly ControlPlaneLlmModelItem[] = options?.initialModels ?? [
-    {
-      id: 'openai-main/gpt-4.1',
-      providerId: 'openai-main',
-      modelName: 'gpt-4.1',
-      displayName: 'GPT-4.1',
-      sourceDisplayName: 'OpenAI 官方',
-      protocolId: 'openai-chat-completions',
-      supportsTools: true,
-      supportsVision: true,
-      supportsReasoning: false,
-    },
-    {
-      id: 'anthropic-main/claude-sonnet-4-5',
-      providerId: 'anthropic-main',
-      modelName: 'claude-sonnet-4-5',
-      displayName: 'Claude Sonnet 4.5',
-      sourceDisplayName: 'Anthropic 官方',
-      protocolId: 'anthropic-messages',
-      supportsTools: true,
-      supportsVision: true,
-      supportsReasoning: true,
-    },
-  ]
+  let configuredDefaultModel = options?.configuredDefaultModel
+  const models: readonly ControlPlaneLlmModelItem[] = options?.initialModels ?? DEFAULT_TEST_MODELS
 
   const updateEntryCalls: PluginsUpdateEntryInput[] = []
   const setKeyCalls: SecretsSetKeyInput[] = []
@@ -210,12 +318,14 @@ function createLlmRpcHarness(options?: {
       if (rpcKey === 'llm/listModels') {
         return {
           defaultModel,
+          ...(configuredDefaultModel !== undefined ? { configuredDefaultModel } : {}),
           items: models,
         } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'llm/setDefaultModel') {
         const request = input as BuiltinRpcContractMap['llm/setDefaultModel']['input']
         defaultModel = request.modelId
+        configuredDefaultModel = request.modelId
         setDefaultCalls.push(request.modelId)
         rev += 1
         return { defaultModel, rev } as BuiltinRpcContractMap[typeof rpcKey]['output']
@@ -242,92 +352,9 @@ function createLlmRpcHarness(options?: {
       } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
     },
     async callRaw(rpcKey: string, input: Readonly<Record<string, unknown>>): Promise<unknown> {
-      if (rpcKey === 'llmSource/listBuiltinProtocols') {
-        return {
-          items: [
-            {
-              protocolId: 'openai-chat-completions',
-              displayName: 'OpenAI Chat',
-              family: 'openai_chat',
-              defaultBaseUrl: 'https://api.openai.com',
-              generationPath: '/v1/chat/completions',
-              requiresApiKey: true,
-            },
-            {
-              protocolId: 'anthropic-messages',
-              displayName: 'Anthropic Messages',
-              family: 'anthropic',
-              defaultBaseUrl: 'https://api.anthropic.com',
-              generationPath: '/v1/messages',
-              requiresApiKey: true,
-            },
-          ],
-        }
-      }
-      if (rpcKey === 'llmSource/getBuiltinProtocolPackage') {
-        return {
-          protocolId: input.protocolId,
-          packageJson: JSON.stringify({
-            schemaVersion: 5,
-            spec: {
-              id: 'openai-chat-completions',
-              name: 'OpenAI Chat',
-              version: '1.0.0',
-              family: 'openai_chat',
-              wireVersion: 'v1',
-              documents: {},
-              operations: {},
-            },
-            mapping: {
-              coreVersion: 2,
-              dslVersion: 3,
-              native: { preserve: false },
-              capabilities: {},
-              directions: {},
-              operations: {},
-              samples: [],
-            },
-          }),
-        }
-      }
-      if (rpcKey === 'llmSource/verifyCustomProtocol') {
-        verifyCalls.push(input)
-        return {
-          isOk: true,
-          protocolId: 'custom:openai-chat-completions-copy',
-          displayName: 'OpenAI Chat 副本',
-          hash: 'abcdef1234567890',
-          issues: [],
-        }
-      }
-      if (rpcKey === 'llmSource/previewWire') {
-        return {
-          resolvedUrl: 'https://api.example.com/v1/chat/completions',
-          method: 'POST',
-          headers: { Authorization: 'Bearer [REDACTED]' },
-          wireBodyJson: '{\n  "model": "gpt-4.1"\n}',
-          diagnostics: [],
-        }
-      }
-      return {}
+      return resolveBuiltinProtocolRawRpc(rpcKey, input, verifyCalls)
     },
-    getAuthStatus: async () => ({
-      authMode: 'both' as const,
-      isBootstrapPending: false,
-      isAuthenticated: true,
-      principal: TEST_OWNER_PRINCIPAL,
-    }),
-    login: async () => ({ principal: TEST_OWNER_PRINCIPAL }),
-    logout: async () => undefined,
-    getManifest: async () => ({
-      apiVersion: 1,
-      serverEpoch: 'epoch-1',
-      clientBuildHash: 'hash-1',
-      principalRole: 'owner',
-      methods: [],
-      slots: [],
-      mcpApps: [],
-    }),
+    ...createBaseAuthAndManifestMethods(),
   }
 
   return {
@@ -341,14 +368,36 @@ function createLlmRpcHarness(options?: {
   }
 }
 
-function renderWithProviders(ui: React.ReactElement) {
+function renderWithProviders(element: React.ReactElement) {
   const queryClient = createTestQueryClient()
   return render(
     <QueryClientProvider client={queryClient}>
-      {ui}
+      {element}
       <StudioToaster />
     </QueryClientProvider>,
   )
+}
+
+function addOpenAiKeyAndManualModel(modal: HTMLElement, apiKey: string, modelName: string): void {
+  const openaiCard = within(modal).getByTestId('llm-protocol-card-openai-chat-completions')
+  fireEvent.click(within(openaiCard).getByRole('button', { name: '添加 Key' }))
+  fireEvent.change(within(openaiCard).getByLabelText('OpenAI Chat API Key 1'), {
+    target: { value: apiKey },
+  })
+  const manualModelInput = within(modal).getByLabelText('手动添加模型')
+  fireEvent.change(manualModelInput, { target: { value: modelName } })
+  fireEvent.keyDown(manualModelInput, { key: 'Enter' })
+}
+
+function expectOverviewColumnAlignments(cells: readonly HTMLElement[]): void {
+  expect(cells).toHaveLength(EXPECTED_OVERVIEW_COLUMN_ALIGNS.length)
+  for (const [columnIndex, expectedAlign] of EXPECTED_OVERVIEW_COLUMN_ALIGNS.entries()) {
+    const className = cells[columnIndex]?.className ?? ''
+    expect(className).toContain(`text-${expectedAlign}`)
+    if (expectedAlign === 'center') {
+      expect(className).not.toContain('text-left')
+    }
+  }
 }
 
 afterEach(() => {
@@ -414,7 +463,6 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     const existingRow = await screen.findByTestId('llm-source-row-openai-main')
     expect(existingRow).toBeTruthy()
 
-    // Add a new source via LlmSourceFormModal
     fireEvent.click(screen.getByRole('button', { name: '添加模型源' }))
     const modal = await screen.findByTestId('llm-source-form-modal')
 
@@ -427,14 +475,7 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     fireEvent.change(within(modal).getByLabelText('接口地址'), {
       target: { value: 'https://api.deepseek.com' },
     })
-    const openaiCard = within(modal).getByTestId('llm-protocol-card-openai-chat-completions')
-    fireEvent.click(within(openaiCard).getByRole('button', { name: '添加 Key' }))
-    fireEvent.change(within(openaiCard).getByLabelText('OpenAI Chat API Key 1'), {
-      target: { value: 'sk-test-deepseek' },
-    })
-    const manualModelInput = within(modal).getByLabelText('手动添加模型')
-    fireEvent.change(manualModelInput, { target: { value: 'deepseek-chat' } })
-    fireEvent.keyDown(manualModelInput, { key: 'Enter' })
+    addOpenAiKeyAndManualModel(modal, 'sk-test-deepseek', 'deepseek-chat')
 
     fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
 
@@ -467,14 +508,12 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
       models: ['deepseek-chat'],
     })
 
-    // Toggle enabled on openai-main
     const switchBtn = within(screen.getByTestId('llm-source-row-openai-main')).getByRole('switch')
     fireEvent.click(switchBtn)
     await waitFor(() => {
       expect(harness.updateEntryCalls.length).toBe(2)
     })
 
-    // Delete deepseek-gateway with ConfirmDialog
     const deepseekRow = await screen.findByTestId('llm-source-row-deepseek-gateway')
     fireEvent.click(within(deepseekRow).getByRole('button', { name: '删除 DeepSeek Gateway' }))
     const confirmDialog = await screen.findByTestId('studio-confirm-dialog')
@@ -625,7 +664,6 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     expect(saveButton.disabled).toBe(true)
     expect(within(modal).getByText('内容已修改，请重新校验')).toBeTruthy()
 
-    // Re-verify and save
     fireEvent.click(within(modal).getByTestId('llm-protocol-verify-btn'))
     await waitFor(() => expect(saveButton.disabled).toBe(false))
     fireEvent.click(saveButton)
@@ -707,14 +745,7 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     fireEvent.change(within(modal).getByLabelText('接口地址'), {
       target: { value: 'https://api.moyuu.example.com' },
     })
-    const openaiCard = within(modal).getByTestId('llm-protocol-card-openai-chat-completions')
-    fireEvent.click(within(openaiCard).getByRole('button', { name: '添加 Key' }))
-    fireEvent.change(within(openaiCard).getByLabelText('OpenAI Chat API Key 1'), {
-      target: { value: 'sk-moyuu-test' },
-    })
-    const manualModelInput = within(modal).getByLabelText('手动添加模型')
-    fireEvent.change(manualModelInput, { target: { value: 'gpt-4.1-mini' } })
-    fireEvent.keyDown(manualModelInput, { key: 'Enter' })
+    addOpenAiKeyAndManualModel(modal, 'sk-moyuu-test', 'gpt-4.1-mini')
 
     fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
 
@@ -726,5 +757,46 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
     await waitFor(() => expect(window.location.pathname).toBe('/plugins'))
     expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
+  })
+
+  it('centers 渠道/协议/能力 columns and lets operator persist an online model when configuredDefaultModel is offline', async () => {
+    const harness = createLlmRpcHarness({
+      defaultModel: 'moyuu/gemini-4-hydrogen_as',
+      configuredDefaultModel: 'openai/gpt-4.1',
+      initialModels: [
+        {
+          id: 'moyuu/gemini-4-hydrogen_as',
+          providerId: 'moyuu',
+          modelName: 'gemini-4-hydrogen_as',
+          displayName: 'Gemini 4 Hydrogen',
+          sourceDisplayName: 'moyuu',
+          protocolId: 'openai-chat-completions',
+          supportsTools: true,
+          supportsVision: true,
+          supportsReasoning: true,
+        },
+      ],
+    })
+    renderWithProviders(
+      <LlmModelsOverviewPane
+        rpcClient={harness.rpcClient}
+        onNavigateSources={vi.fn()}
+        onRequestAddSource={vi.fn()}
+      />,
+    )
+
+    const table = await screen.findByRole('table')
+    expectOverviewColumnAlignments(within(table).getAllByRole('columnheader'))
+
+    const modelRow = within(table).getByText('Gemini 4 Hydrogen').closest('tr')
+    if (!modelRow) throw new Error('Expected Gemini 4 Hydrogen row')
+    expectOverviewColumnAlignments(within(modelRow).getAllByRole('cell'))
+
+    // Offline configuredDefaultModel must not badge the fallback model as already persisted default.
+    expect(within(modelRow).queryByText('默认')).toBeNull()
+    fireEvent.click(within(modelRow).getByRole('button', { name: '设为默认' }))
+    await waitFor(() => {
+      expect(harness.setDefaultCalls).toEqual(['moyuu/gemini-4-hydrogen_as'])
+    })
   })
 })
