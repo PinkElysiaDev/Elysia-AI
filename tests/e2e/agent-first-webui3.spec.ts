@@ -649,6 +649,15 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       page.getByRole('button', { name: '发送' }),
       COMPOSER_ALIGN_TOLERANCE_PX,
     )
+    const composerDock = page.getByTestId('agent-composer-dock')
+    await expect(composerDock.locator('.studio-hairline-t')).toHaveCount(0)
+    await expect(page.getByTestId('composer-approval-mode-select')).toContainText('自动审批')
+    const planToggle = page.getByTestId('composer-plan-toggle')
+    await expect(planToggle).toHaveAttribute('aria-pressed', 'false')
+    await planToggle.click()
+    await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+    await planToggle.click()
+    await expect(planToggle).toHaveAttribute('aria-pressed', 'false')
 
     await assertPersistedLlmQuickSetup(server.workspace, mockOpenAi.baseUrl)
   })

@@ -47,6 +47,15 @@ const SAMPLE_PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
 const SAMPLE_PNG_BASE64 = 'iVBORw0KGgo='
 const MODEL_SELECT_LABEL = '选择对话模型'
 const COMPOSER_INPUT_LABEL = '对话输入框'
+const SEND_BUTTON_LABEL = '发送'
+const TUNING_OPEN_BTN_TEST_ID = 'agent-tuning-open-btn'
+const TUNING_DRAWER_TEST_ID = 'agent-tuning-drawer'
+const CAPABILITIES_OPEN_BTN_TEST_ID = 'agent-capabilities-open-btn'
+const CAPABILITIES_DRAWER_TEST_ID = 'agent-capabilities-drawer'
+const COMPOSER_PLAN_TOGGLE_TEST_ID = 'composer-plan-toggle'
+const COMPOSER_APPROVAL_SELECT_TEST_ID = 'composer-approval-mode-select'
+const COMPOSER_SEND_TEST_ID = 'agent-composer-send'
+const EXECUTE_PLAN_BTN_TEST_ID = 'agent-execute-plan-btn'
 
 const SAMPLE_TOOLS = [
   { name: 'read_file', description: '读取文件', riskLevel: 'low' },
@@ -193,6 +202,21 @@ function renderWorkspace(element: JSX.Element): void {
   )
 }
 
+function submitComposerText(text: string): void {
+  fireEvent.change(screen.getByLabelText(COMPOSER_INPUT_LABEL), {
+    target: { value: text },
+  })
+  fireEvent.click(screen.getByRole('button', { name: SEND_BUTTON_LABEL }))
+}
+
+function selectStudioOption(trigger: HTMLElement, optionNamePattern: RegExp): void {
+  fireEvent.click(trigger)
+  const listboxId = trigger.getAttribute('aria-controls')
+  expect(listboxId).toBeTruthy()
+  const listbox = document.getElementById(listboxId as string) as HTMLElement
+  fireEvent.click(within(listbox).getByRole('option', { name: optionNamePattern }))
+}
+
 interface RecordedCalls {
   readonly submitMessage: BuiltinRpcContractMap['agent/submitMessage']['input'][]
   readonly setDefaultModel: BuiltinRpcContractMap['llm/setDefaultModel']['input'][]
@@ -333,10 +357,7 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
       expect(modelButton.value).toBe(MOYUU_HYDROGEN_MODEL)
     })
 
-    fireEvent.change(screen.getByLabelText(COMPOSER_INPUT_LABEL), {
-      target: { value: '你好 Gemini' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    submitComposerText('你好 Gemini')
 
     await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
     expect(calls.submitMessage[0]).toEqual({
@@ -355,9 +376,9 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
       )
     })
 
-    fireEvent.click(screen.getByTestId('agent-tuning-open-btn'))
-    const drawer = await screen.findByTestId('agent-tuning-drawer')
-    expect(screen.queryByTestId('agent-capabilities-drawer')).toBeNull()
+    fireEvent.click(screen.getByTestId(TUNING_OPEN_BTN_TEST_ID))
+    const drawer = await screen.findByTestId(TUNING_DRAWER_TEST_ID)
+    expect(screen.queryByTestId(CAPABILITIES_DRAWER_TEST_ID)).toBeNull()
 
     fireEvent.click(within(drawer).getByRole('button', { name: '设为全局默认模型' }))
     await waitFor(() => expect(calls.setDefaultModel).toEqual([{ modelId: MOYUU_HYDROGEN_MODEL }]))
@@ -376,18 +397,15 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     })
     fireEvent.click(within(drawer).getByLabelText('关闭'))
 
-    fireEvent.click(screen.getByTestId('agent-capabilities-open-btn'))
-    const capabilitiesDrawer = await screen.findByTestId('agent-capabilities-drawer')
-    expect(screen.queryByTestId('agent-tuning-drawer')).toBeNull()
+    fireEvent.click(screen.getByTestId(CAPABILITIES_OPEN_BTN_TEST_ID))
+    const capabilitiesDrawer = await screen.findByTestId(CAPABILITIES_DRAWER_TEST_ID)
+    expect(screen.queryByTestId(TUNING_DRAWER_TEST_ID)).toBeNull()
     expect(capabilitiesDrawer.textContent).toContain(SAMPLE_SKILL_PATH)
     fireEvent.click(within(capabilitiesDrawer).getByRole('switch', { name: '工具开关 web.fetch' }))
     fireEvent.click(within(capabilitiesDrawer).getByRole('switch', { name: '启用会话长期记忆' }))
     fireEvent.click(within(capabilitiesDrawer).getByLabelText('关闭'))
 
-    fireEvent.change(screen.getByLabelText(COMPOSER_INPUT_LABEL), {
-      target: { value: '测试调优参数' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    submitComposerText('测试调优参数')
 
     await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
     expect(calls.submitMessage[0]).toEqual({
@@ -898,8 +916,8 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
       )
     })
 
-    fireEvent.click(screen.getByTestId('agent-tuning-open-btn'))
-    const drawer = await screen.findByTestId('agent-tuning-drawer')
+    fireEvent.click(screen.getByTestId(TUNING_OPEN_BTN_TEST_ID))
+    const drawer = await screen.findByTestId(TUNING_DRAWER_TEST_ID)
 
     expect(within(drawer).queryByText('当前已是全局默认')).toBeNull()
     const defaultButton = within(drawer).getByRole('button', {
@@ -953,7 +971,7 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
     })
 
     expect(await screen.findByText('pasted.png')).toBeTruthy()
-    const sendButton = screen.getByTestId('agent-composer-send') as HTMLButtonElement
+    const sendButton = screen.getByTestId(COMPOSER_SEND_TEST_ID) as HTMLButtonElement
     await waitFor(() => expect(sendButton.disabled).toBe(false))
     fireEvent.click(sendButton)
 
@@ -1024,5 +1042,123 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
     })
 
     expect(await within(companionPane).findByText('侧栏实时流式回复')).toBeTruthy()
+  })
+})
+
+describe('AgentComposerDock seamless capsule & execution/approval modes', () => {
+  it('renders agent-composer-dock without any .studio-hairline-t horizontal divider', async () => {
+    const { rpcClient } = createHarness({ defaultModel: MOYUU_HYDROGEN_MODEL })
+    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
+
+    const dock = await screen.findByTestId('agent-composer-dock')
+    expect(dock.querySelector('.studio-hairline-t')).toBeNull()
+    expect(screen.getByTestId('agent-composer-attach-btn')).toBeTruthy()
+    expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID)).toBeTruthy()
+    expect(screen.getByTestId(COMPOSER_APPROVAL_SELECT_TEST_ID)).toBeTruthy()
+    expect(screen.getByTestId(COMPOSER_SEND_TEST_ID)).toBeTruthy()
+  })
+
+  it('forwards approvalMode overrides when switching 工具审批模式 to ask-before-edits and full-control', async () => {
+    const { rpcClient, calls } = createHarness({ defaultModel: MOYUU_HYDROGEN_MODEL })
+    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
+
+    selectStudioOption(await screen.findByTestId(COMPOSER_APPROVAL_SELECT_TEST_ID), /修改前提问/)
+    submitComposerText('检查并修改配置')
+
+    await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
+    expect(calls.submitMessage[0]).toMatchObject({
+      text: '检查并修改配置',
+      approvalMode: 'ask-before-edits',
+    })
+
+    selectStudioOption(screen.getByTestId(COMPOSER_APPROVAL_SELECT_TEST_ID), /完全控制/)
+    submitComposerText('直接执行修复')
+
+    await waitFor(() => expect(calls.submitMessage).toHaveLength(2))
+    expect(calls.submitMessage[1]).toMatchObject({
+      text: '直接执行修复',
+      approvalMode: 'full-control',
+    })
+  })
+
+  it('submits plan mode via toggle or /plan prefix, renders 规划 badge and 批准并执行计划, and executes back in default mode', async () => {
+    const planEvents: readonly ControlPlaneAgentEventItem[] = [
+      {
+        seq: 1,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-plan-1',
+        stepId: null,
+        surface: 'webui',
+        type: 'user.message',
+        payload: { text: '设计迁移方案', executionMode: 'plan' },
+        createdAt: FIXED_TIME_MS,
+      },
+      {
+        seq: 2,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-plan-1',
+        stepId: 'step-1',
+        surface: 'webui',
+        type: 'assistant.message',
+        payload: { text: '1. 备份现有数据\n2. 运行迁移脚本' },
+        createdAt: FIXED_TIME_MS + 100,
+      },
+    ]
+
+    const { rpcClient, calls } = createHarness({
+      defaultModel: MOYUU_HYDROGEN_MODEL,
+      sessions: [SAMPLE_SESSION],
+      events: planEvents,
+    })
+
+    renderWorkspace(
+      <AgentWorkspacePage rpcClient={rpcClient} initialSessionId={ACTIVE_SESSION_ID} />,
+    )
+
+    // Existing plan turn shows 规划 badge and one-click execute action button.
+    const executeButton = await screen.findByTestId(EXECUTE_PLAN_BTN_TEST_ID)
+    expect(executeButton.textContent).toContain('批准并执行计划')
+    expect(screen.getAllByText('规划').length).toBeGreaterThanOrEqual(2)
+
+    // Toggle button activates plan mode and submits executionMode: 'plan'.
+    const planToggle = screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID)
+    fireEvent.click(planToggle)
+    expect(planToggle.getAttribute('aria-pressed')).toBe('true')
+    submitComposerText('先调研依赖关系')
+    await waitFor(() => expect(calls.submitMessage).toHaveLength(1))
+    expect(calls.submitMessage[0]).toMatchObject({
+      sessionId: ACTIVE_SESSION_ID,
+      text: '先调研依赖关系',
+      executionMode: 'plan',
+    })
+
+    // Toggle back to default, then inline /plan <task> strips the prefix and sends executionMode: 'plan'.
+    fireEvent.click(planToggle)
+    expect(planToggle.getAttribute('aria-pressed')).toBe('false')
+    submitComposerText('/plan 设计迁移方案')
+
+    await waitFor(() => expect(calls.submitMessage).toHaveLength(2))
+    expect(calls.submitMessage[1]).toMatchObject({
+      sessionId: ACTIVE_SESSION_ID,
+      text: '设计迁移方案',
+      executionMode: 'plan',
+    })
+    expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID).getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+
+    // Clicking 批准并执行计划 restores default mode and sends execution prompt without executionMode: 'plan'.
+    fireEvent.click(screen.getByTestId(EXECUTE_PLAN_BTN_TEST_ID))
+    await waitFor(() => expect(calls.submitMessage).toHaveLength(3))
+    expect(calls.submitMessage[2]).toMatchObject({
+      sessionId: ACTIVE_SESSION_ID,
+      text: '请按照上述计划逐步执行。',
+    })
+    expect(
+      (calls.submitMessage[2] as { readonly executionMode?: string }).executionMode,
+    ).toBeUndefined()
+    expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID).getAttribute('aria-pressed')).toBe(
+      'false',
+    )
   })
 })

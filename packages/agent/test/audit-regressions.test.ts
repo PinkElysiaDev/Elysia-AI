@@ -30,9 +30,12 @@ import {
   type LlmStreamRequest,
   type PrincipalRef,
   seedForkedSessionEvents,
+  ToolApprovalMode,
   ToolApprovalPolicy,
   ToolErrorCode,
+  ToolGuardAction,
   ToolRiskLevel,
+  TurnExecutionMode,
   TurnPhase,
 } from '../src/index.ts'
 
@@ -60,6 +63,17 @@ const TAIL_TEST_PAGE_LIMIT = 2
 const ALLOWED_TOOL_NAME = 'tool_a'
 const DISALLOWED_TOOL_NAME = 'tool_b'
 const FORBIDDEN_TOOL_CALL_ID = 'call_forbidden_b'
+const LOW_RISK_WRITE_TOOL_NAME = 'workspace_write_low'
+const DESTRUCTIVE_TOOL_NAME = 'workspace_wipe_high'
+const RBAC_DENIED_TOOL_NAME = 'rbac_forbidden_tool'
+const PLAN_MODE_READ_TOOL_NAME = 'plan_read'
+const PLAN_MODE_WRITE_TOOL_NAME = 'plan_write'
+const PLAN_MODE_WRITE_CALL_ID = 'call_plan_write_blocked'
+const READ_CALL_ID = 'call_read_1'
+const WRITE_CALL_ID = 'call_write_1'
+const WIPE_CALL_ID = 'call_wipe_1'
+const RBAC_DENIED_CALL_ID = 'call_rbac_1'
+const APPROVER_USER_ID = 'admin-approver'
 
 const ALICE_PRINCIPAL: PrincipalRef = Object.freeze({
   userId: 'alice',
@@ -148,6 +162,43 @@ async function* yieldCompleteText(text: string): AsyncIterable<LlmStreamChunk> {
   yield { type: 'text_delta', index: 0, text }
   yield { type: 'block_stop', index: 0 }
   yield { type: 'message_stop', finishReason: FinishReason.STOP }
+}
+
+async function* yieldToolCallChunk(
+  toolUseId: string,
+  toolName: string,
+): AsyncIterable<LlmStreamChunk> {
+  yield { type: 'message_start', model: PRIMARY_MODEL_ID }
+  yield {
+    type: 'block_start',
+    index: 0,
+    blockType: ContentBlockType.TOOL_USE,
+    toolUseId,
+    toolName,
+  }
+  yield { type: 'tool_input_delta', index: 0, partialJson: '{}' }
+  yield { type: 'block_stop', index: 0 }
+  yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+}
+
+function createScriptedToolStream(
+  steps: readonly { readonly toolCallId: string; readonly toolName: string }[],
+  finalText: string,
+  onRequest?: (req: LlmStreamRequest) => void,
+): (req: LlmStreamRequest) => AsyncIterable<LlmStreamChunk> {
+  let stepIndex = 0
+  return (req) => ({
+    async *[Symbol.asyncIterator]() {
+      onRequest?.(req)
+      const currentStep = steps[stepIndex]
+      stepIndex += 1
+      if (currentStep) {
+        yield* yieldToolCallChunk(currentStep.toolCallId, currentStep.toolName)
+        return
+      }
+      yield* yieldCompleteText(finalText)
+    },
+  })
 }
 
 const activeKernels: KernelHandle[] = []
@@ -263,6 +314,37 @@ function registerReadOnlyTestTool(
         ok: true,
         isRetryable: false,
         content: [{ type: ContentBlockType.TEXT, text }],
+      }
+    },
+  })
+}
+
+function registerMutatingTestTool(
+  kernel: KernelHandle,
+  params: {
+    readonly name: string
+    readonly isDestructive: boolean
+    readonly riskLevel: ToolRiskLevel
+    readonly needsApproval: ToolApprovalPolicy
+    readonly onInvoke?: () => void
+  },
+): void {
+  kernel.root.agent.registerTool({
+    name: params.name,
+    description: `Mutating test tool ${params.name}`,
+    inputSchema: z.object({}).strict(),
+    readOnly: false,
+    destructive: params.isDestructive,
+    concurrencySafe: false,
+    riskLevel: params.riskLevel,
+    needsApproval: params.needsApproval,
+    requiredCapabilities: [],
+    execute: async () => {
+      params.onInvoke?.()
+      return {
+        ok: true,
+        isRetryable: false,
+        content: [{ type: ContentBlockType.TEXT, text: `${params.name}:ok` }],
       }
     },
   })
@@ -565,30 +647,14 @@ describe('A06 loadEventsByTypes and W02 tail pagination', () => {
 describe('Round 20 allowedTools whitelist and DurableInbox persistence', () => {
   it('filters visible tool schemas, rejects hallucinated disallowed calls with GUARD_DENIED, and preserves empty allowedTools: []', async () => {
     const seenToolNamesPerCall: string[][] = []
-    let callCount = 0
     const { kernel, appender } = await createRegressionHarness({
-      streamFn: (req) => ({
-        async *[Symbol.asyncIterator]() {
+      streamFn: createScriptedToolStream(
+        [{ toolCallId: FORBIDDEN_TOOL_CALL_ID, toolName: DISALLOWED_TOOL_NAME }],
+        'whitelist-done',
+        (req) => {
           seenToolNamesPerCall.push((req.tools ?? []).map((tool) => tool.name))
-          callCount += 1
-          if (callCount === 1) {
-            // Hallucinate a call to toolB even though allowedTools only permits toolA.
-            yield { type: 'message_start', model: PRIMARY_MODEL_ID }
-            yield {
-              type: 'block_start',
-              index: 0,
-              blockType: ContentBlockType.TOOL_USE,
-              toolUseId: FORBIDDEN_TOOL_CALL_ID,
-              toolName: DISALLOWED_TOOL_NAME,
-            }
-            yield { type: 'tool_input_delta', index: 0, partialJson: '{}' }
-            yield { type: 'block_stop', index: 0 }
-            yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
-            return
-          }
-          yield* yieldCompleteText('whitelist-done')
         },
-      }),
+      ),
     })
 
     let hasExecutedToolB = false
@@ -669,5 +735,204 @@ describe('Round 20 allowedTools whitelist and DurableInbox persistence', () => {
     expect(pending.followup[0]?.filterContext).toEqual(filterContext)
     expect(pending.followup[1]?.allowedTools).toEqual([])
     expect(pending.followup[1]?.filterContext).toEqual(filterContext)
+  })
+})
+
+describe('ToolApprovalMode and TurnExecutionMode enforcement', () => {
+  it('ask-before-edits auto-executes read-only tools and pauses low-risk write tools for approval', async () => {
+    let readCount = 0
+    let writeCount = 0
+    const requestedApprovals: string[] = []
+
+    const { kernel, appender } = await createRegressionHarness({
+      streamFn: createScriptedToolStream(
+        [
+          { toolCallId: READ_CALL_ID, toolName: PLAN_MODE_READ_TOOL_NAME },
+          { toolCallId: WRITE_CALL_ID, toolName: LOW_RISK_WRITE_TOOL_NAME },
+        ],
+        'ask-before-edits-done',
+      ),
+    })
+
+    registerReadOnlyTestTool(kernel, PLAN_MODE_READ_TOOL_NAME, 'Read tool', 'read-ok', () => {
+      readCount += 1
+    })
+    registerMutatingTestTool(kernel, {
+      name: LOW_RISK_WRITE_TOOL_NAME,
+      isDestructive: false,
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.AUTO,
+      onInvoke: () => {
+        writeCount += 1
+      },
+    })
+
+    kernel.root.on('agent/approval-requested', (event) => {
+      requestedApprovals.push(event.toolName)
+      void kernel.root.agent.resolveApproval({
+        approvalId: event.approvalId,
+        decision: 'approved',
+        resolvedByUserId: APPROVER_USER_ID,
+      })
+    })
+
+    const session = await createTestSession(kernel, 'conv-ask-before-edits')
+    const handle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'read then write' }],
+      principal: ALICE_PRINCIPAL,
+      approvalMode: ToolApprovalMode.ASK_BEFORE_EDITS,
+    })
+    const outcome = await handle.done
+
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(readCount).toBe(1)
+    expect(writeCount).toBe(1)
+    expect(requestedApprovals).toEqual([LOW_RISK_WRITE_TOOL_NAME])
+
+    const events = await appender.loadAllEvents(session.id)
+    const userEvent = events.find((event) => event.type === AgentEventType.USER_MESSAGE)
+    expect(userEvent?.payload.approvalMode).toBe(ToolApprovalMode.ASK_BEFORE_EDITS)
+  })
+
+  it('full-control skips approval prompts for high-risk destructive tools while preserving outer RBAC DENY hooks', async () => {
+    let destructiveCount = 0
+    let rbacDeniedCount = 0
+    const requestedApprovals: string[] = []
+
+    const { kernel, appender } = await createRegressionHarness({
+      streamFn: createScriptedToolStream(
+        [
+          { toolCallId: WIPE_CALL_ID, toolName: DESTRUCTIVE_TOOL_NAME },
+          { toolCallId: RBAC_DENIED_CALL_ID, toolName: RBAC_DENIED_TOOL_NAME },
+        ],
+        'full-control-done',
+      ),
+    })
+
+    registerMutatingTestTool(kernel, {
+      name: DESTRUCTIVE_TOOL_NAME,
+      isDestructive: true,
+      riskLevel: ToolRiskLevel.HIGH,
+      needsApproval: ToolApprovalPolicy.ALWAYS,
+      onInvoke: () => {
+        destructiveCount += 1
+      },
+    })
+    registerMutatingTestTool(kernel, {
+      name: RBAC_DENIED_TOOL_NAME,
+      isDestructive: false,
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.AUTO,
+      onInvoke: () => {
+        rbacDeniedCount += 1
+      },
+    })
+
+    kernel.root.on('agent/approval-requested', (event) => {
+      requestedApprovals.push(event.toolName)
+    })
+    kernel.root.on('tools/pre-execute', async (toolCtx, next) => {
+      if (toolCtx.toolName === RBAC_DENIED_TOOL_NAME) {
+        return { action: ToolGuardAction.DENY, reason: 'Blocked by RBAC policy' }
+      }
+      return next()
+    })
+
+    const session = await createTestSession(kernel, 'conv-full-control')
+    const handle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'execute full control' }],
+      principal: ALICE_PRINCIPAL,
+      approvalMode: ToolApprovalMode.FULL_CONTROL,
+    })
+    const outcome = await handle.done
+
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(requestedApprovals).toEqual([])
+    expect(destructiveCount).toBe(1)
+    expect(rbacDeniedCount).toBe(0)
+
+    const events = await appender.loadAllEvents(session.id)
+    const deniedResult = events.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT &&
+        event.payload.toolCallId === RBAC_DENIED_CALL_ID,
+    )
+    expect(deniedResult?.payload.isError).toBe(true)
+    expect(deniedResult?.payload.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
+  })
+
+  it('plan mode hides mutating tools, injects plan-mode-directive, persists executionMode, and denies hallucinated writes', async () => {
+    const seenToolNames: string[][] = []
+    const seenSystems: string[] = []
+    let writeCount = 0
+
+    const { kernel, appender } = await createRegressionHarness({
+      streamFn: createScriptedToolStream(
+        [{ toolCallId: PLAN_MODE_WRITE_CALL_ID, toolName: PLAN_MODE_WRITE_TOOL_NAME }],
+        'structured-plan',
+        (req) => {
+          seenToolNames.push((req.tools ?? []).map((tool) => tool.name))
+          seenSystems.push((req.system ?? []).join('\n'))
+        },
+      ),
+    })
+
+    registerReadOnlyTestTool(kernel, PLAN_MODE_READ_TOOL_NAME, 'Inspect state', 'inspect-ok')
+    registerMutatingTestTool(kernel, {
+      name: PLAN_MODE_WRITE_TOOL_NAME,
+      isDestructive: false,
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.AUTO,
+      onInvoke: () => {
+        writeCount += 1
+      },
+    })
+
+    const session = await createTestSession(kernel, 'conv-plan-mode')
+    const handle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'plan this change' }],
+      principal: ALICE_PRINCIPAL,
+      executionMode: TurnExecutionMode.PLAN,
+    })
+    const outcome = await handle.done
+
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(seenToolNames[0]).toContain(PLAN_MODE_READ_TOOL_NAME)
+    expect(seenToolNames[0]).not.toContain(PLAN_MODE_WRITE_TOOL_NAME)
+    expect(seenSystems[0]).toContain('<plan-mode-directive>')
+    expect(writeCount).toBe(0)
+
+    const events = await appender.loadAllEvents(session.id)
+    const userEvent = events.find((event) => event.type === AgentEventType.USER_MESSAGE)
+    expect(userEvent?.payload.executionMode).toBe(TurnExecutionMode.PLAN)
+    const deniedResult = events.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT &&
+        event.payload.toolCallId === PLAN_MODE_WRITE_CALL_ID,
+    )
+    expect(deniedResult?.payload.isError).toBe(true)
+    expect(deniedResult?.payload.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
+  })
+
+  it('persists approvalMode and executionMode in DurableInbox', async () => {
+    const { kernel, inbox } = await createRegressionHarness()
+    const session = await createTestSession(kernel, 'conv-modes-inbox-persist')
+
+    await inbox.enqueue({
+      sessionId: session.id,
+      inboxId: 'inbox-modes-1',
+      principal: ALICE_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'plan queued' }],
+      approvalMode: ToolApprovalMode.ASK_BEFORE_EDITS,
+      executionMode: TurnExecutionMode.PLAN,
+    })
+
+    const pending = await inbox.listPending(session.id)
+    expect(pending.followup).toHaveLength(1)
+    expect(pending.followup[0]?.approvalMode).toBe(ToolApprovalMode.ASK_BEFORE_EDITS)
+    expect(pending.followup[0]?.executionMode).toBe(TurnExecutionMode.PLAN)
   })
 })

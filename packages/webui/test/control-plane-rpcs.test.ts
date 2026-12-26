@@ -1633,6 +1633,8 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       disabledTools: ['shell.exec'],
       isMemoryEnabled: false,
       inboxMode: 'steer',
+      approvalMode: 'ask-before-edits',
+      executionMode: 'plan',
     })
     expect(submitRes.status).toBe(HTTP_OK)
     expect(submitRes.body).toEqual({
@@ -1651,6 +1653,8 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       disabledTools: ['shell.exec'],
       isMemoryEnabled: false,
       inboxMode: 'steer',
+      approvalMode: 'ask-before-edits',
+      executionMode: 'plan',
     })
 
     // Empty message with no attachments/contextBlocks is rejected with 400.
