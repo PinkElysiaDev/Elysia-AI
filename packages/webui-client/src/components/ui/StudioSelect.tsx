@@ -22,10 +22,14 @@ import {
 import { createPortal } from 'react-dom'
 import { pickTransition, TRANSITION_FEATHER_SETTLE } from '../../lib/motion.ts'
 import { STUDIO_PORTAL_MENU_PROPS } from './StudioOverlay.tsx'
+import type { StudioIconComponent } from './ui-helpers.ts'
 import { hasExplicitWrapperSizing, joinClassNames } from './ui-helpers.ts'
 
 /** Height/padding scale of a {@link StudioSelect}. */
 export type StudioSelectSize = 'xs' | 'sm' | 'md'
+
+/** Visual trigger style of a {@link StudioSelect}. */
+export type StudioSelectVariant = 'default' | 'ghost'
 
 /** Structured option descriptor accepted by {@link StudioSelect}. */
 export interface StudioSelectOptionItem {
@@ -64,8 +68,11 @@ const SEARCH_INPUT_ARIA_LABEL = '筛选下拉选项'
 const SEARCH_INPUT_PLACEHOLDER = '搜索选项…'
 const EMPTY_SEARCH_MESSAGE = '无匹配选项'
 const NO_HIGHLIGHTED_INDEX = -1
+const DEFAULT_SELECT_SIZE: StudioSelectSize = 'md'
+const DEFAULT_SELECT_VARIANT: StudioSelectVariant = 'default'
 const DEFAULT_MENU_OFFSET_PX = 6
 const DEFAULT_VIEWPORT_MARGIN_PX = 8
+const VIEWPORT_MARGIN_SIDES = 2
 const DEFAULT_MAX_MENU_WIDTH_PX = 420
 const DEFAULT_FLIP_THRESHOLD_PX = 180
 const DEFAULT_MAX_MENU_HEIGHT_PX = 280
@@ -74,6 +81,21 @@ const POPOVER_TRAVEL_PX = 4
 const POPOVER_EXIT_TRAVEL_PX = 3
 const POPOVER_INITIAL_SCALE = 0.985
 const OPTION_ID_SEGMENT = '-opt-'
+const OPTGROUP_TAG = 'optgroup'
+const OPTION_TAG = 'option'
+const KEY_ARROW_DOWN = 'ArrowDown'
+const KEY_ARROW_UP = 'ArrowUp'
+const KEY_HOME = 'Home'
+const KEY_END = 'End'
+const KEY_ENTER = 'Enter'
+const KEY_SPACE = ' '
+const KEY_ESCAPE = 'Escape'
+const KEY_TAB = 'Tab'
+
+const DEFAULT_TRIGGER_BASE_CLASS =
+  'studio-select flex items-center text-left focus-visible:outline-none focus-visible:border-[var(--studio-accent)] focus-visible:shadow-none'
+const GHOST_CHEVRON_CLASS = 'h-3 w-3 right-1.5'
+const DEFAULT_CHEVRON_SIZE_CLASS = 'h-3.5 w-3.5'
 
 const SELECT_SIZE_CLASS: Readonly<Record<StudioSelectSize, string>> = {
   xs: 'h-7 pl-2.5 pr-7 text-xs',
@@ -86,6 +108,28 @@ const SELECT_CHEVRON_OFFSET_CLASS: Readonly<Record<StudioSelectSize, string>> = 
   sm: 'right-2',
   md: 'right-2.5',
 }
+
+const GHOST_SELECT_SIZE_CLASS: Readonly<Record<StudioSelectSize, string>> = {
+  xs: 'h-7 pl-2.5 pr-6 text-xs',
+  sm: 'h-8 pl-2.5 pr-6 text-xs',
+  md: 'h-9 pl-3 pr-7 text-[13px]',
+}
+
+const GHOST_SELECT_ICON_SIZE_CLASS: Readonly<Record<StudioSelectSize, string>> = {
+  xs: 'h-7 pl-2 pr-6 text-xs',
+  sm: 'h-8 pl-2 pr-6 text-xs',
+  md: 'h-9 pl-2.5 pr-7 text-[13px]',
+}
+
+const GHOST_TRIGGER_BASE_CLASS =
+  'inline-flex items-center gap-1.5 rounded-full border border-transparent text-left font-medium transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed max-w-full focus-visible:outline-none focus-visible:bg-[var(--studio-surface-hover)]'
+const GHOST_TRIGGER_IDLE_TEXT_CLASS =
+  'text-[var(--studio-ink-secondary)] hover:text-[var(--studio-ink-primary)]'
+const GHOST_TRIGGER_IDLE_BG_CLASS = 'bg-transparent hover:bg-[var(--studio-surface-hover)]'
+const GHOST_TRIGGER_OPEN_CLASS =
+  'bg-[var(--studio-surface-active)] text-[var(--studio-ink-primary)]'
+const EXPLICIT_TEXT_COLOR_PATTERN = /\btext-\[/
+const EXPLICIT_BG_COLOR_PATTERN = /\bbg-\[/
 
 interface ParsedOptionEntry {
   readonly option: StudioSelectOptionItem
@@ -101,6 +145,8 @@ export interface StudioSelectProps
     'onChange' | 'value' | 'defaultValue' | 'children' | 'type'
   > {
   readonly size?: StudioSelectSize
+  readonly variant?: StudioSelectVariant
+  readonly leadingIcon?: StudioIconComponent
   readonly isMono?: boolean
   readonly testId?: string
   readonly wrapperClassName?: string
@@ -147,7 +193,7 @@ function collectOptionsFromNode(
     return
   }
 
-  if (node.type === 'optgroup') {
+  if (node.type === OPTGROUP_TAG) {
     const optgroupProps = node.props as {
       readonly label?: string
       readonly children?: ReactNode
@@ -160,7 +206,7 @@ function collectOptionsFromNode(
     return
   }
 
-  if (node.type === 'option') {
+  if (node.type === OPTION_TAG) {
     const optionElement = node as ReactElement<{
       readonly value?: string | number
       readonly disabled?: boolean
@@ -193,6 +239,15 @@ function matchesSearchQuery(option: StudioSelectOptionItem, normalizedQuery: str
     (option.group?.toLowerCase().includes(normalizedQuery) ?? false) ||
     (option.description?.toLowerCase().includes(normalizedQuery) ?? false)
   )
+}
+
+function filterOptionsByQuery(
+  options: readonly StudioSelectOptionItem[],
+  query: string,
+): readonly StudioSelectOptionItem[] {
+  const normalizedQuery = query.trim().toLowerCase()
+  if (normalizedQuery.length === 0) return options
+  return options.filter((option) => matchesSearchQuery(option, normalizedQuery))
 }
 
 function formatOptionElementId(listboxId: string, index: number): string {
@@ -257,7 +312,10 @@ export function computeFloatingDropdownPosition(
 
   const viewportWidth = window.innerWidth
   const viewportHeight = window.innerHeight
-  const maxWidth = Math.max(0, Math.min(maxMenuWidthPx, viewportWidth - viewportMarginPx * 2))
+  const maxWidth = Math.max(
+    0,
+    Math.min(maxMenuWidthPx, viewportWidth - viewportMarginPx * VIEWPORT_MARGIN_SIDES),
+  )
   const minWidth = Math.min(Math.max(0, anchorRect.width), maxWidth)
   const effectiveWidth = Math.min(Math.max(options?.measuredWidth ?? minWidth, minWidth), maxWidth)
   const maxLeft = Math.max(viewportMarginPx, viewportWidth - effectiveWidth - viewportMarginPx)
@@ -266,27 +324,19 @@ export function computeFloatingDropdownPosition(
   const spaceBelow = viewportHeight - anchorRect.bottom - offsetPx - viewportMarginPx
   const spaceAbove = anchorRect.top - offsetPx - viewportMarginPx
   const isFlipped = spaceBelow < flipThresholdPx && spaceAbove > spaceBelow
-
-  if (isFlipped) {
-    return {
-      bottom: viewportHeight - anchorRect.top + offsetPx,
-      left,
-      width: anchorRect.width,
-      minWidth,
-      maxWidth,
-      maxHeight: Math.min(maxMenuHeightPx, Math.max(minMenuHeightPx, spaceAbove)),
-      isFlipped: true,
-    }
-  }
-  return {
-    top: anchorRect.bottom + offsetPx,
+  const availableHeight = isFlipped ? spaceAbove : spaceBelow
+  const sharedPosition = {
     left,
     width: anchorRect.width,
     minWidth,
     maxWidth,
-    maxHeight: Math.min(maxMenuHeightPx, Math.max(minMenuHeightPx, spaceBelow)),
-    isFlipped: false,
+    maxHeight: Math.min(maxMenuHeightPx, Math.max(minMenuHeightPx, availableHeight)),
+    isFlipped,
   }
+
+  return isFlipped
+    ? { ...sharedPosition, bottom: viewportHeight - anchorRect.top + offsetPx }
+    : { ...sharedPosition, top: anchorRect.bottom + offsetPx }
 }
 
 /**
@@ -375,14 +425,94 @@ function createSyntheticChangeEvent(nextValue: string): ChangeEvent<HTMLSelectEl
 
 function assignTriggerRef(
   targetRef: Ref<HTMLButtonElement> | undefined,
-  node: HTMLButtonElement | null,
+  triggerElement: HTMLButtonElement | null,
 ): void {
   if (typeof targetRef === 'function') {
-    targetRef(node)
+    targetRef(triggerElement)
     return
   }
-  if (targetRef !== undefined && targetRef !== null) {
-    ;(targetRef as { current: HTMLButtonElement | null }).current = node
+  if (targetRef) {
+    ;(targetRef as { current: HTMLButtonElement | null }).current = triggerElement
+  }
+}
+
+function buildSelectTriggerClassName(params: {
+  readonly isGhost: boolean
+  readonly isOpen: boolean
+  readonly hasLeadingIcon: boolean
+  readonly size: StudioSelectSize
+  readonly isMono: boolean
+  readonly className?: string
+}): string {
+  const { isGhost, isOpen, hasLeadingIcon, size, isMono, className } = params
+  if (!isGhost) {
+    return joinClassNames(
+      DEFAULT_TRIGGER_BASE_CLASS,
+      isOpen && 'border-[var(--studio-accent)]',
+      SELECT_SIZE_CLASS[size],
+      isMono && 'studio-mono',
+      className,
+    )
+  }
+  const hasCustomGhostText = className !== undefined && EXPLICIT_TEXT_COLOR_PATTERN.test(className)
+  const hasCustomGhostBg = className !== undefined && EXPLICIT_BG_COLOR_PATTERN.test(className)
+  return joinClassNames(
+    GHOST_TRIGGER_BASE_CLASS,
+    isOpen
+      ? GHOST_TRIGGER_OPEN_CLASS
+      : joinClassNames(
+          !hasCustomGhostBg && GHOST_TRIGGER_IDLE_BG_CLASS,
+          !hasCustomGhostText && GHOST_TRIGGER_IDLE_TEXT_CLASS,
+        ),
+    hasLeadingIcon ? GHOST_SELECT_ICON_SIZE_CLASS[size] : GHOST_SELECT_SIZE_CLASS[size],
+    isMono && 'studio-mono',
+    className,
+  )
+}
+
+function handleSelectOpenKeyDown(params: {
+  readonly event: KeyboardEvent<HTMLElement>
+  readonly isSearchInputFocused: boolean
+  readonly filteredOptions: readonly StudioSelectOptionItem[]
+  readonly highlightedIndex: number
+  readonly onHighlight: (index: number) => void
+  readonly onCommitSelection: (nextValue: string) => void
+  readonly onCloseMenu: (shouldRestoreFocus: boolean) => void
+}): void {
+  const { event, isSearchInputFocused, filteredOptions, highlightedIndex } = params
+  if (event.key === KEY_ARROW_DOWN || event.key === KEY_ARROW_UP) {
+    event.preventDefault()
+    const direction: 1 | -1 = event.key === KEY_ARROW_DOWN ? 1 : -1
+    const baseIndex =
+      highlightedIndex >= 0
+        ? highlightedIndex
+        : direction === 1
+          ? NO_HIGHLIGHTED_INDEX
+          : filteredOptions.length
+    params.onHighlight(findNextEnabledIndex(filteredOptions, baseIndex, direction))
+    return
+  }
+  if (event.key === KEY_HOME || event.key === KEY_END) {
+    event.preventDefault()
+    params.onHighlight(findBoundaryEnabledIndex(filteredOptions, event.key === KEY_HOME))
+    return
+  }
+  if (event.key === KEY_ENTER || (event.key === KEY_SPACE && !isSearchInputFocused)) {
+    event.preventDefault()
+    const activeOption = filteredOptions[highlightedIndex]
+    if (activeOption !== undefined && !activeOption.disabled) {
+      params.onCommitSelection(activeOption.value)
+    }
+    return
+  }
+  if (event.key === KEY_ESCAPE) {
+    event.preventDefault()
+    event.stopPropagation()
+    params.onCloseMenu(true)
+    return
+  }
+  if (event.key === KEY_TAB) {
+    params.onCloseMenu(false)
   }
 }
 
@@ -476,12 +606,17 @@ function useStudioSelectDismissEffects(params: {
     if (!isOpen) return
     const handlePointerDown = (event: PointerEvent): void => {
       const target = event.target as Node | null
-      if (target === null) return
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return
+      if (
+        target === null ||
+        triggerRef.current?.contains(target) ||
+        menuRef.current?.contains(target)
+      ) {
+        return
+      }
       closeMenu(false)
     }
     const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
+      if (event.key !== KEY_ESCAPE) return
       event.preventDefault()
       closeMenu(true)
     }
@@ -609,7 +744,9 @@ function StudioSelectPopover(props: {
  */
 export function StudioSelect(props: StudioSelectProps): JSX.Element {
   const {
-    size = 'md',
+    size = DEFAULT_SELECT_SIZE,
+    variant = DEFAULT_SELECT_VARIANT,
+    leadingIcon: LeadingIcon,
     isMono = false,
     testId,
     wrapperClassName,
@@ -669,11 +806,10 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
   })
 
   const shouldShowSearch = parsedOptions.length > SEARCH_THRESHOLD
-  const filteredOptions = useMemo(() => {
-    const normalizedQuery = searchQuery.trim().toLowerCase()
-    if (normalizedQuery.length === 0) return parsedOptions
-    return parsedOptions.filter((option) => matchesSearchQuery(option, normalizedQuery))
-  }, [parsedOptions, searchQuery])
+  const filteredOptions = useMemo(
+    () => filterOptionsByQuery(parsedOptions, searchQuery),
+    [parsedOptions, searchQuery],
+  )
   const groupedEntries = useMemo(() => groupFilteredOptions(filteredOptions), [filteredOptions])
 
   const closeMenu = useCallback((shouldRestoreFocus: boolean): void => {
@@ -723,36 +859,15 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
     event: KeyboardEvent<HTMLElement>,
     isSearchInputFocused: boolean,
   ): void => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault()
-      const direction: 1 | -1 = event.key === 'ArrowDown' ? 1 : -1
-      const baseIndex =
-        highlightedIndex >= 0 ? highlightedIndex : direction === 1 ? -1 : filteredOptions.length
-      setHighlightedIndex(findNextEnabledIndex(filteredOptions, baseIndex, direction))
-      return
-    }
-    if (event.key === 'Home' || event.key === 'End') {
-      event.preventDefault()
-      setHighlightedIndex(findBoundaryEnabledIndex(filteredOptions, event.key === 'Home'))
-      return
-    }
-    if (event.key === 'Enter' || (event.key === ' ' && !isSearchInputFocused)) {
-      event.preventDefault()
-      const activeOption = filteredOptions[highlightedIndex]
-      if (activeOption !== undefined && !activeOption.disabled) {
-        commitSelection(activeOption.value)
-      }
-      return
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      event.stopPropagation()
-      closeMenu(true)
-      return
-    }
-    if (event.key === 'Tab') {
-      closeMenu(false)
-    }
+    handleSelectOpenKeyDown({
+      event,
+      isSearchInputFocused,
+      filteredOptions,
+      highlightedIndex,
+      onHighlight: setHighlightedIndex,
+      onCommitSelection: commitSelection,
+      onCloseMenu: closeMenu,
+    })
   }
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
@@ -760,10 +875,10 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
     if (event.defaultPrevented || disabled) return
     if (!isOpen) {
       if (
-        event.key === 'ArrowDown' ||
-        event.key === 'ArrowUp' ||
-        event.key === 'Enter' ||
-        event.key === ' '
+        event.key === KEY_ARROW_DOWN ||
+        event.key === KEY_ARROW_UP ||
+        event.key === KEY_ENTER ||
+        event.key === KEY_SPACE
       ) {
         event.preventDefault()
         openMenu()
@@ -776,18 +891,25 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
   const handleSearchChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const nextQuery = event.target.value
     setSearchQuery(nextQuery)
-    const normalizedQuery = nextQuery.trim().toLowerCase()
-    const nextFiltered =
-      normalizedQuery.length === 0
-        ? parsedOptions
-        : parsedOptions.filter((option) => matchesSearchQuery(option, normalizedQuery))
-    setHighlightedIndex(findBoundaryEnabledIndex(nextFiltered, true))
+    setHighlightedIndex(
+      findBoundaryEnabledIndex(filterOptionsByQuery(parsedOptions, nextQuery), true),
+    )
   }
 
   const activeOptionId =
     isOpen && highlightedIndex >= 0 && highlightedIndex < filteredOptions.length
       ? formatOptionElementId(listboxId, highlightedIndex)
       : undefined
+
+  const isGhost = variant === 'ghost'
+  const triggerClassName = buildSelectTriggerClassName({
+    isGhost,
+    isOpen,
+    hasLeadingIcon: LeadingIcon !== undefined,
+    size,
+    isMono,
+    className,
+  })
 
   return (
     <div
@@ -823,22 +945,19 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
           }
         }}
         onKeyDown={handleTriggerKeyDown}
-        className={joinClassNames(
-          'studio-select flex items-center text-left focus-visible:outline-none focus-visible:border-[var(--studio-accent)] focus-visible:shadow-none',
-          isOpen && 'border-[var(--studio-accent)]',
-          SELECT_SIZE_CLASS[size],
-          isMono && 'studio-mono',
-          className,
-        )}
+        className={triggerClassName}
       >
+        {LeadingIcon && <LeadingIcon aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-80" />}
         <span className="truncate">{displayLabel}</span>
       </button>
       <ChevronDown
         aria-hidden
         className={joinClassNames(
-          'pointer-events-none absolute h-3.5 w-3.5 text-[var(--studio-ink-muted)] transition-transform duration-150',
+          'pointer-events-none absolute text-[var(--studio-ink-muted)] transition-transform duration-150',
           isOpen && 'rotate-180 text-[var(--studio-accent)]',
-          SELECT_CHEVRON_OFFSET_CLASS[size],
+          isGhost
+            ? GHOST_CHEVRON_CLASS
+            : joinClassNames(DEFAULT_CHEVRON_SIZE_CLASS, SELECT_CHEVRON_OFFSET_CLASS[size]),
         )}
       />
       {name !== undefined && (

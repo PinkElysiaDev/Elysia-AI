@@ -73,6 +73,7 @@ export {
   type StudioSelectOptionItem,
   type StudioSelectProps,
   type StudioSelectSize,
+  type StudioSelectVariant,
   useFloatingAnchorPosition,
 } from './StudioSelect.tsx'
 export {
