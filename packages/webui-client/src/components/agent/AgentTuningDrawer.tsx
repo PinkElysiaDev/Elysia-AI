@@ -6,8 +6,8 @@ import type {
   ControlPlaneReasoningEffort,
   ControlPlaneTokenUsage,
 } from '@elysia-ai/webui/contracts'
-import { RotateCcw, Search, SlidersHorizontal, Star } from 'lucide-react'
-import { type JSX, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Check, RotateCcw, SlidersHorizontal, Star } from 'lucide-react'
+import { type JSX, useId, useMemo } from 'react'
 import {
   StudioBadge,
   StudioButton,
@@ -16,9 +16,9 @@ import {
   StudioSelect,
   type StudioSelectOptionItem,
   StudioSlideOver,
-  StudioSwitch,
   StudioTextarea,
 } from '../ui/index.ts'
+import { AGENT_PERSONA_PRESETS } from './AgentComposerMenus.tsx'
 import {
   type AgentSessionTuningState,
   countActiveTuningOverrides,
@@ -31,13 +31,13 @@ import {
 
 const DRAWER_WIDTH_PX = 480
 const DRAWER_TEST_ID = 'agent-tuning-drawer'
-const DRAWER_TITLE = '对话参数与能力调优'
-const DRAWER_DESCRIPTION = '配置当前会话的模型、系统提示词、采样参数与可用工具范围'
+const DRAWER_TITLE = '对话参数'
+const DRAWER_DESCRIPTION = '配置当前会话的模型、系统提示词与推理采样参数'
 const MODEL_SECTION_HEADING = '模型与全局默认'
 const DRAWER_MODEL_SELECT_ARIA_LABEL = '抽屉内选择对话模型'
 const EMPTY_MODELS_MESSAGE = '当前暂无已注册的在线模型。'
 const SET_DEFAULT_MODEL_LABEL = '设为全局默认模型'
-const ALREADY_DEFAULT_LABEL = '当前已是全局默认'
+const ALREADY_DEFAULT_MODEL_LABEL = '已设为全局默认模型'
 const SYSTEM_PROMPT_HEADING = '系统提示词 (System Prompt)'
 const SYSTEM_PROMPT_ARIA_LABEL = '会话系统提示词'
 const SYSTEM_PROMPT_PLACEHOLDER = '输入当前会话的附加系统指令（留空则遵循默认人设）'
@@ -58,42 +58,21 @@ const MAX_STEPS_ARIA_LABEL = '单轮最大工具步数'
 const INBOX_MODE_HEADING = '生成中发消息策略'
 const INBOX_MODE_ARIA_LABEL = '流式并发策略'
 const INBOX_MODE_LAYOUT_GROUP_ID = 'tuning-inbox-mode'
-const TOOLS_AND_SKILLS_HEADING = '工具、记忆与已加载技能'
-const MEMORY_TITLE = '长期记忆检索与注入'
-const MEMORY_DESCRIPTION = '关闭后本会话不自动检索跨会话记忆'
-const MEMORY_SWITCH_ARIA_LABEL = '启用会话长期记忆'
-const ENABLE_ALL_TOOLS_LABEL = '全部启用'
-const DISABLE_ALL_TOOLS_LABEL = '全部禁用'
-const TOOL_FILTER_PLACEHOLDER = '筛选工具名称或描述…'
-const EMPTY_TOOLS_MESSAGE = '暂无可用工具'
-const TOOL_SWITCH_ARIA_PREFIX = '工具开关 '
-const LOADED_SKILLS_PREFIX = '已加载技能'
-const EMPTY_SKILLS_MESSAGE = '暂无已加载技能'
 const DEFAULT_TUNING_STATUS_LABEL = '当前使用默认参数'
 const RESET_TUNING_LABEL = '恢复默认参数'
+const TOKEN_INPUT_LABEL = '输入'
+const TOKEN_CACHE_READ_LABEL = '缓存命中'
+const TOKEN_REASONING_LABEL = '思考'
+const TOKEN_OUTPUT_LABEL = '输出'
+const CUSTOM_OVERRIDE_PREFIX = '已自定义 '
+const CUSTOM_OVERRIDE_SUFFIX = ' 项参数'
+const DECIMAL_RADIX = 10
 const DEFAULT_TEMPERATURE = 0.7
 const MIN_TEMPERATURE = 0
 const MAX_TEMPERATURE = 2
 const TEMPERATURE_STEP = 0.1
 const TEMPERATURE_DECIMAL_PLACES = 1
 const MIN_POSITIVE_INTEGER = 1
-const TOOL_FILTER_THRESHOLD = 6
-
-const PERSONA_PRESETS: readonly { readonly label: string; readonly prompt: string }[] = [
-  {
-    label: '严谨工程助手',
-    prompt:
-      '你是一名严谨的软件工程助手。先核实事实与约束，给出结构清晰、可直接执行的最小改动方案。',
-  },
-  {
-    label: '精炼直答',
-    prompt: '请直接给出结论与关键步骤，避免寒暄、重复背景和不必要的铺垫。',
-  },
-  {
-    label: '深度推理分析',
-    prompt: '请分步分析问题、边界条件与潜在权衡，在给出最终建议前验证核心假设。',
-  },
-]
 
 const REASONING_OPTIONS: readonly {
   readonly value: '' | ControlPlaneReasoningEffort
@@ -117,7 +96,7 @@ const INBOX_MODE_OPTIONS: readonly {
 const SECTION_CARD_CLASS =
   'rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]/80 p-3.5 space-y-3'
 
-/** Optional section focus target when opening {@link AgentTuningDrawer}. */
+/** Optional section focus target kept for backward compatibility with existing callers. */
 export type AgentTuningDrawerFocusSection = 'model' | 'tools'
 
 /** Props accepted by {@link AgentTuningDrawer}. */
@@ -137,16 +116,21 @@ export interface AgentTuningDrawerProps {
     updater: (current: AgentSessionTuningState) => AgentSessionTuningState,
   ) => void
   readonly onResetTuning: () => void
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
+  readonly defaultSystemPromptPlaceholder?: string
+  readonly tools?: readonly ControlPlaneAgentToolItem[]
+  readonly skills?: readonly ControlPlaneAgentSkillItem[]
   readonly tokenUsage?: ControlPlaneTokenUsage
 }
 
-function parsePositiveIntegerOrNull(rawValue: string): number | null {
-  const trimmed = rawValue.trim()
-  if (trimmed.length === 0) return null
-  const parsed = Number.parseInt(trimmed, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+function parsePositiveIntegerOrNull(rawInput: string): number | null {
+  const trimmedInput = rawInput.trim()
+  if (trimmedInput.length === 0) return null
+  const parsedValue = Number.parseInt(trimmedInput, DECIMAL_RADIX)
+  return Number.isFinite(parsedValue) && parsedValue >= MIN_POSITIVE_INTEGER ? parsedValue : null
+}
+
+function formatCustomOverrideCountLabel(overrideCount: number): string {
+  return `${CUSTOM_OVERRIDE_PREFIX}${String(overrideCount)}${CUSTOM_OVERRIDE_SUFFIX}`
 }
 
 function ModelSection(props: {
@@ -163,12 +147,12 @@ function ModelSection(props: {
   const modelOptions: readonly StudioSelectOptionItem[] = useMemo(
     () =>
       props.models.map((model) => {
-        const badge = formatModelCapabilityBadge(model)
+        const capabilityBadge = formatModelCapabilityBadge(model)
         return {
           value: model.id,
           label: model.displayName,
           description: model.sourceDisplayName ?? model.providerId,
-          ...(badge.length > 0 ? { badge } : {}),
+          ...(capabilityBadge.length > 0 ? { badge: capabilityBadge } : {}),
         }
       }),
     [props.models],
@@ -178,11 +162,6 @@ function ModelSection(props: {
     <section className={SECTION_CARD_CLASS}>
       <div className="flex items-center justify-between gap-2">
         <span className="studio-overline">{MODEL_SECTION_HEADING}</span>
-        {isCurrentDefault && (
-          <StudioBadge tone="gilt" hasStar>
-            {ALREADY_DEFAULT_LABEL}
-          </StudioBadge>
-        )}
       </div>
       {props.models.length > 0 ? (
         <StudioSelect
@@ -200,12 +179,12 @@ function ModelSection(props: {
         <StudioButton
           variant="secondary"
           size="xs"
-          icon={Star}
+          icon={isCurrentDefault ? Check : Star}
           isLoading={props.isSettingDefaultModel}
           disabled={props.isReadOnly || !props.effectiveModelId || isCurrentDefault}
           onClick={() => props.onSetDefaultModel(props.effectiveModelId)}
         >
-          {SET_DEFAULT_MODEL_LABEL}
+          {isCurrentDefault ? ALREADY_DEFAULT_MODEL_LABEL : SET_DEFAULT_MODEL_LABEL}
         </StudioButton>
       </div>
     </section>
@@ -215,6 +194,7 @@ function ModelSection(props: {
 function SystemPromptSection(props: {
   readonly isReadOnly: boolean
   readonly systemPrompt: string
+  readonly placeholder: string
   readonly onUpdateTuning: AgentTuningDrawerProps['onUpdateTuning']
 }): JSX.Element {
   return (
@@ -233,7 +213,7 @@ function SystemPromptSection(props: {
         )}
       </div>
       <div className="flex flex-wrap gap-1.5">
-        {PERSONA_PRESETS.map((preset) => (
+        {AGENT_PERSONA_PRESETS.map((preset) => (
           <StudioButton
             key={preset.label}
             variant="secondary"
@@ -252,7 +232,7 @@ function SystemPromptSection(props: {
         rows={SYSTEM_PROMPT_ROWS}
         disabled={props.isReadOnly}
         value={props.systemPrompt}
-        placeholder={SYSTEM_PROMPT_PLACEHOLDER}
+        placeholder={props.placeholder}
         onChange={(event) =>
           props.onUpdateTuning((current) => ({ ...current, systemPrompt: event.target.value }))
         }
@@ -422,227 +402,32 @@ function SamplingSection(props: {
   )
 }
 
-function MemoryToggleCard(props: {
-  readonly isReadOnly: boolean
-  readonly isMemoryEnabled: boolean
-  readonly onChange: (isNextEnabled: boolean) => void
-}): JSX.Element {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/70 px-3 py-2">
-      <div>
-        <div className="text-xs font-medium text-[var(--studio-ink-primary)]">{MEMORY_TITLE}</div>
-        <div className="text-[11px] text-[var(--studio-ink-muted)]">{MEMORY_DESCRIPTION}</div>
-      </div>
-      <StudioSwitch
-        size="sm"
-        ariaLabel={MEMORY_SWITCH_ARIA_LABEL}
-        isChecked={props.isMemoryEnabled}
-        disabled={props.isReadOnly}
-        onCheckedChange={props.onChange}
-      />
-    </div>
-  )
-}
-
-function ToolToggleList(props: {
-  readonly isReadOnly: boolean
-  readonly disabledTools: readonly string[]
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly onUpdateTuning: AgentTuningDrawerProps['onUpdateTuning']
-}): JSX.Element {
-  const [toolFilter, setToolFilter] = useState('')
-  const disabledSet = useMemo(() => new Set(props.disabledTools), [props.disabledTools])
-  const filteredTools = useMemo(() => {
-    const query = toolFilter.trim().toLowerCase()
-    if (query.length === 0) return props.tools
-    return props.tools.filter(
-      (tool) =>
-        tool.name.toLowerCase().includes(query) || tool.description.toLowerCase().includes(query),
-    )
-  }, [props.tools, toolFilter])
-  const enabledCount = props.tools.filter((tool) => !disabledSet.has(tool.name)).length
-
-  const handleToggleTool = (toolName: string, shouldEnable: boolean): void => {
-    props.onUpdateTuning((current) => {
-      const nextDisabled = new Set(current.disabledTools)
-      if (shouldEnable) nextDisabled.delete(toolName)
-      else nextDisabled.add(toolName)
-      return { ...current, disabledTools: Array.from(nextDisabled) }
-    })
-  }
-
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-[var(--studio-ink-secondary)]">
-          可用工具 ({enabledCount}/{props.tools.length})
-        </span>
-        {props.tools.length > 0 && (
-          <div className="flex items-center gap-1">
-            <StudioButton
-              variant="ghost"
-              size="xs"
-              disabled={props.isReadOnly || enabledCount === props.tools.length}
-              onClick={() => props.onUpdateTuning((current) => ({ ...current, disabledTools: [] }))}
-            >
-              {ENABLE_ALL_TOOLS_LABEL}
-            </StudioButton>
-            <StudioButton
-              variant="ghost"
-              size="xs"
-              disabled={props.isReadOnly || enabledCount === 0}
-              onClick={() =>
-                props.onUpdateTuning((current) => ({
-                  ...current,
-                  disabledTools: props.tools.map((tool) => tool.name),
-                }))
-              }
-            >
-              {DISABLE_ALL_TOOLS_LABEL}
-            </StudioButton>
-          </div>
-        )}
-      </div>
-
-      {props.tools.length > TOOL_FILTER_THRESHOLD && (
-        <StudioInput
-          size="sm"
-          icon={Search}
-          value={toolFilter}
-          placeholder={TOOL_FILTER_PLACEHOLDER}
-          onChange={(event) => setToolFilter(event.target.value)}
-        />
-      )}
-
-      {props.tools.length === 0 ? (
-        <p className="text-xs text-[var(--studio-ink-muted)]">{EMPTY_TOOLS_MESSAGE}</p>
-      ) : (
-        <div className="space-y-1.5">
-          {filteredTools.map((tool) => {
-            const isEnabled = !disabledSet.has(tool.name)
-            return (
-              <div
-                key={tool.name}
-                className="flex items-start justify-between gap-3 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)] px-3 py-2"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="studio-mono text-xs font-medium text-[var(--studio-ink-primary)] truncate">
-                    {tool.name}
-                  </div>
-                  {tool.description && (
-                    <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--studio-ink-muted)]">
-                      {tool.description}
-                    </div>
-                  )}
-                </div>
-                <StudioSwitch
-                  size="sm"
-                  ariaLabel={`${TOOL_SWITCH_ARIA_PREFIX}${tool.name}`}
-                  isChecked={isEnabled}
-                  disabled={props.isReadOnly}
-                  onCheckedChange={(shouldEnable) => handleToggleTool(tool.name, shouldEnable)}
-                />
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function LoadedSkillsList(props: {
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
-}): JSX.Element {
-  return (
-    <div className="space-y-2 pt-1 studio-hairline-t">
-      <div className="text-xs font-medium text-[var(--studio-ink-secondary)]">
-        {LOADED_SKILLS_PREFIX} ({props.skills.length})
-      </div>
-      {props.skills.length === 0 ? (
-        <p className="text-xs text-[var(--studio-ink-muted)]">{EMPTY_SKILLS_MESSAGE}</p>
-      ) : (
-        <div className="space-y-1.5">
-          {props.skills.map((skill) => (
-            <div
-              key={skill.name}
-              className="rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/65 px-3 py-2"
-            >
-              <div className="text-xs font-medium text-[var(--studio-ink-primary)]">
-                {skill.name}
-              </div>
-              {skill.description && (
-                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--studio-ink-muted)]">
-                  {skill.description}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function ToolsAndSkillsSection(props: {
-  readonly isReadOnly: boolean
-  readonly tuning: AgentSessionTuningState
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
-  readonly onUpdateTuning: AgentTuningDrawerProps['onUpdateTuning']
-}): JSX.Element {
-  return (
-    <section className={SECTION_CARD_CLASS}>
-      <div className="flex items-center justify-between gap-2">
-        <span className="studio-overline">{TOOLS_AND_SKILLS_HEADING}</span>
-      </div>
-      <MemoryToggleCard
-        isReadOnly={props.isReadOnly}
-        isMemoryEnabled={props.tuning.isMemoryEnabled}
-        onChange={(isNextEnabled) =>
-          props.onUpdateTuning((current) => ({ ...current, isMemoryEnabled: isNextEnabled }))
-        }
-      />
-      <ToolToggleList
-        isReadOnly={props.isReadOnly}
-        disabledTools={props.tuning.disabledTools}
-        tools={props.tools}
-        onUpdateTuning={props.onUpdateTuning}
-      />
-      <LoadedSkillsList skills={props.skills} />
-    </section>
-  )
-}
-
 function TokenUsageSummary(props: { readonly usage: ControlPlaneTokenUsage }): JSX.Element {
   const { usage } = props
   const totalInput = usage.uncachedInput + usage.cacheWrite
   return (
     <div className="min-w-0 flex-1 text-[11px] text-[var(--studio-ink-muted)] studio-mono truncate">
-      输入 {formatCompactTokenCount(totalInput)} · 缓存命中{' '}
-      {formatCompactTokenCount(usage.cacheRead)} · 思考 {formatCompactTokenCount(usage.reasoning)} ·
-      输出 {formatCompactTokenCount(usage.output)}
+      {TOKEN_INPUT_LABEL} {formatCompactTokenCount(totalInput)} · {TOKEN_CACHE_READ_LABEL}{' '}
+      {formatCompactTokenCount(usage.cacheRead)} · {TOKEN_REASONING_LABEL}{' '}
+      {formatCompactTokenCount(usage.reasoning)} · {TOKEN_OUTPUT_LABEL}{' '}
+      {formatCompactTokenCount(usage.output)}
     </div>
   )
 }
 
 /**
  * Slide-over workbench for per-session model selection, global default assignment, system prompt
- * presets, reasoning/sampling controls, durable inbox strategy, memory toggle, and tool switches.
+ * presets, reasoning/sampling controls, and durable inbox strategy.
  */
 export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
-  const toolsAnchorRef = useRef<HTMLDivElement | null>(null)
   const availableToolNames = useMemo(
-    () => new Set(props.tools.map((tool) => tool.name)),
+    () => (props.tools ? new Set(props.tools.map((tool) => tool.name)) : undefined),
     [props.tools],
   )
   const overrideCount = countActiveTuningOverrides(props.tuning, availableToolNames)
   const totalTokens = sumTokenUsage(props.tokenUsage)
-
-  useEffect(() => {
-    if (!props.isOpen || props.focusSection !== 'tools') return
-    toolsAnchorRef.current?.scrollIntoView?.({ block: 'start' })
-  }, [props.focusSection, props.isOpen])
+  const promptPlaceholder =
+    props.defaultSystemPromptPlaceholder?.trim() || SYSTEM_PROMPT_PLACEHOLDER
 
   const footer = (
     <div className="w-full flex items-center justify-between gap-3">
@@ -651,7 +436,7 @@ export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
       ) : (
         <span className="text-[11px] text-[var(--studio-ink-muted)]">
           {overrideCount > 0
-            ? `已自定义 ${String(overrideCount)} 项参数`
+            ? formatCustomOverrideCountLabel(overrideCount)
             : DEFAULT_TUNING_STATUS_LABEL}
         </span>
       )}
@@ -691,6 +476,7 @@ export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
         <SystemPromptSection
           isReadOnly={props.isReadOnly}
           systemPrompt={props.tuning.systemPrompt}
+          placeholder={promptPlaceholder}
           onUpdateTuning={props.onUpdateTuning}
         />
         <SamplingSection
@@ -698,15 +484,6 @@ export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
           tuning={props.tuning}
           onUpdateTuning={props.onUpdateTuning}
         />
-        <div ref={toolsAnchorRef}>
-          <ToolsAndSkillsSection
-            isReadOnly={props.isReadOnly}
-            tuning={props.tuning}
-            tools={props.tools}
-            skills={props.skills}
-            onUpdateTuning={props.onUpdateTuning}
-          />
-        </div>
       </div>
     </StudioSlideOver>
   )
