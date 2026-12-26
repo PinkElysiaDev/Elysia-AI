@@ -7,6 +7,8 @@ import {
   Copy,
   FileText,
   GitFork,
+  ListTodo,
+  Play,
   RotateCcw,
   Sparkles,
 } from 'lucide-react'
@@ -20,7 +22,7 @@ import {
   StudioModal,
 } from '../ui/index.ts'
 import { AgentMarkdownContent, useClipboardCopyFeedback } from './AgentMarkdownContent.tsx'
-import { isPlainRecord } from './agent-session-tuning.ts'
+import { isPlainRecord, PLAN_EXECUTION_MODE } from './agent-session-tuning.ts'
 
 const JSON_INDENT_SPACES = 2
 const SNIPPET_MAX_CHARS = 28
@@ -47,6 +49,8 @@ const CONTENT_BLOCK_TYPE_FILE = 'file'
 const DEFAULT_IMAGE_MIME = 'image/png'
 const DEFAULT_FILE_MIME = 'application/octet-stream'
 const DEFAULT_FILE_NAME = '附件文件'
+const DATA_URL_PREFIX = 'data:'
+const DATA_URL_BASE64_INFIX = ';base64,'
 const IMAGE_SNIPPET_FALLBACK = '[图片]'
 const FILE_SNIPPET_PREFIX = '[文件: '
 const FILE_SNIPPET_SUFFIX = ']'
@@ -61,6 +65,7 @@ const STREAMING_KEY_PREFIX = 'streaming-'
 const LIVE_EVENT_TEST_ID_PREFIX = 'agent-live-event-'
 const STREAMING_DRAFT_TEST_ID_PREFIX = 'agent-streaming-draft-'
 const LOAD_EARLIER_BTN_TEST_ID = 'agent-load-earlier-btn'
+const EXECUTE_PLAN_BTN_TEST_ID = 'agent-execute-plan-btn'
 
 const TEXT_PAYLOAD_KEYS = ['text', 'preview'] as const
 const THINKING_PAYLOAD_KEYS = ['thinking'] as const
@@ -85,6 +90,8 @@ const COPIED_REPLY_LABEL = '已复制'
 const REGENERATE_LABEL = '重新生成'
 const FORK_HERE_LABEL = '分叉会话'
 const FORK_HERE_ARIA_LABEL = '从此分叉会话'
+const PLAN_BADGE_LABEL = '规划'
+const EXECUTE_PLAN_LABEL = '批准并执行计划'
 const RETRY_LABEL = '重试'
 const RETRY_TURN_ARIA_LABEL = '重试本轮提问'
 const LOAD_EARLIER_LABEL = '加载更早消息'
@@ -95,6 +102,10 @@ const DEFAULT_IMAGE_PREVIEW_TITLE = '图片预览'
 const ASSISTANT_INDENT_CLASS = 'pl-9'
 const ACTION_BUTTON_CLASS =
   'inline-flex items-center gap-1 rounded-[var(--studio-radius-xs)] px-1.5 py-0.5 text-[11px] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] transition-colors cursor-pointer'
+const PLAN_BADGE_CLASS =
+  'inline-flex items-center gap-1 rounded-full border border-[var(--studio-selenite-border)] bg-[var(--studio-selenite-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--studio-selenite)]'
+const EXECUTE_PLAN_BUTTON_CLASS =
+  'inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-selenite-border)] bg-[var(--studio-selenite-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--studio-selenite)] hover:opacity-90 transition-opacity cursor-pointer'
 const CREST_AVATAR_CLASS =
   'mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rotate-45 rounded-[var(--studio-radius-xs)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent)]'
 const TURN_NOTICE_BASE_CLASS =
@@ -105,6 +116,8 @@ const TURN_NOTICE_IDLE_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]'
 const LOAD_EARLIER_BUTTON_CLASS =
   'inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-hairline)] bg-[var(--studio-surface)] px-3.5 py-1 text-xs text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer'
+const TIMELINE_COMPACT_CLASS = 'max-w-full space-y-3.5'
+const TIMELINE_REGULAR_CLASS = 'max-w-3xl mx-auto space-y-5'
 
 const COMPACT_WELCOME_LAYOUT = {
   outer: 'min-h-full flex flex-col items-center justify-center text-center py-8 px-3',
@@ -180,6 +193,7 @@ interface ExtractedEventDetails {
   readonly toolResult?: unknown
   readonly isToolError: boolean
   readonly errorMessage?: string
+  readonly isPlanMode: boolean
 }
 
 interface PairedToolOutcome {
@@ -195,6 +209,7 @@ interface TimelineEntry {
   readonly testId?: string
   readonly seq?: number
   readonly precedingUserText?: string
+  readonly isPrecedingTurnPlan?: boolean
 }
 
 function readNonEmptyString(
@@ -232,7 +247,9 @@ function extractImageFromRecord(
   const mimeType = readNonEmptyString(record, 'mimeType') ?? DEFAULT_IMAGE_MIME
   const url = readNonEmptyString(record, 'url')
   const dataBase64 = readNonEmptyString(record, 'dataBase64')
-  const src = url ?? (dataBase64 ? `data:${mimeType};base64,${dataBase64}` : undefined)
+  const src =
+    url ??
+    (dataBase64 ? `${DATA_URL_PREFIX}${mimeType}${DATA_URL_BASE64_INFIX}${dataBase64}` : undefined)
   if (!src) return null
   const name = readNonEmptyString(record, 'name')
   return { mimeType, src, ...(name ? { name } : {}) }
@@ -375,6 +392,7 @@ function extractDetailsFromRecord(
   const toolResult = readFirstDefined(payload, TOOL_RESULT_PAYLOAD_KEYS)
   const isToolError = payload.isError === true || payload.ok === false
   const errorMessage = readOptionalText(payload, ERROR_MESSAGE_PAYLOAD_KEYS)
+  const isPlanMode = payload.executionMode === PLAN_EXECUTION_MODE
 
   return {
     ...(parsedContext.text !== undefined ? { text: parsedContext.text } : {}),
@@ -388,6 +406,7 @@ function extractDetailsFromRecord(
     ...(isToolResult && toolResult !== undefined ? { toolResult } : {}),
     isToolError,
     ...(errorMessage !== undefined ? { errorMessage } : {}),
+    isPlanMode,
   }
 }
 
@@ -593,12 +612,21 @@ function buildTimelineEntries(
   ]
 
   let lastUserText: string | undefined
+  let isLastUserPlan = false
   return rawEntries.map((entry) => {
-    if (entry.eventType === USER_MESSAGE_EVENT_TYPE && entry.details.text) {
-      lastUserText = entry.details.text
+    if (entry.eventType === USER_MESSAGE_EVENT_TYPE) {
+      isLastUserPlan = entry.details.isPlanMode
+      if (entry.details.text) {
+        lastUserText = entry.details.text
+      }
       return entry
     }
-    return lastUserText ? { ...entry, precedingUserText: lastUserText } : entry
+    if (!lastUserText && !isLastUserPlan) return entry
+    return {
+      ...entry,
+      ...(lastUserText ? { precedingUserText: lastUserText } : {}),
+      ...(isLastUserPlan ? { isPrecedingTurnPlan: true } : {}),
+    }
   })
 }
 
@@ -755,14 +783,21 @@ function UserMessageBubble(props: {
   readonly images: readonly TimelineImageAttachment[]
   readonly files: readonly TimelineFileAttachment[]
   readonly contextTags: readonly string[]
+  readonly isPlanMode?: boolean
   readonly testId?: string
   readonly onPreviewImage: (image: TimelineImageAttachment) => void
 }): JSX.Element {
   return (
     <div data-testid={props.testId} className="flex justify-end">
       <div className="max-w-[82%] space-y-2 rounded-[var(--studio-radius-md)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] px-4 py-2.5 text-sm leading-relaxed text-[var(--studio-ink-primary)]">
-        {props.contextTags.length > 0 && (
+        {(props.isPlanMode || props.contextTags.length > 0) && (
           <div className="flex flex-wrap gap-1">
+            {props.isPlanMode && (
+              <span className={PLAN_BADGE_CLASS}>
+                <ListTodo className="h-2.5 w-2.5 shrink-0" />
+                <span>{PLAN_BADGE_LABEL}</span>
+              </span>
+            )}
             {props.contextTags.map((tag, index) => (
               <span
                 key={`${tag}-${String(index)}`}
@@ -837,13 +872,15 @@ function AssistantActionBar(props: {
   readonly text?: string
   readonly seq?: number
   readonly precedingUserText?: string
+  readonly isPlanReply?: boolean
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
+  readonly onExecutePlan?: () => void
 }): JSX.Element | null {
   const { isCopied, copyText } = useClipboardCopyFeedback()
-  const { text, seq, precedingUserText, onRetryPrompt, onForkFromSeq } = props
+  const { text, seq, precedingUserText, onRetryPrompt, onForkFromSeq, onExecutePlan } = props
 
   const handleCopy = text ? () => copyText(text) : undefined
   const handleRetry = createRetryHandler(
@@ -856,11 +893,27 @@ function AssistantActionBar(props: {
     !props.isReadOnly && onForkFromSeq && seq !== undefined && seq > 0
       ? () => onForkFromSeq(seq)
       : undefined
+  const handleExecutePlan =
+    props.isPlanReply && !props.isReadOnly && !props.isSubmitting && onExecutePlan
+      ? onExecutePlan
+      : undefined
 
-  if (!handleCopy && !handleRetry && !handleFork) return null
+  if (!handleCopy && !handleRetry && !handleFork && !handleExecutePlan) return null
 
   return (
-    <div className="flex items-center gap-1 pt-0.5">
+    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+      {handleExecutePlan && (
+        <button
+          type="button"
+          data-testid={EXECUTE_PLAN_BTN_TEST_ID}
+          aria-label={EXECUTE_PLAN_LABEL}
+          onClick={handleExecutePlan}
+          className={EXECUTE_PLAN_BUTTON_CLASS}
+        >
+          <Play className="h-3 w-3 fill-current shrink-0" />
+          <span>{EXECUTE_PLAN_LABEL}</span>
+        </button>
+      )}
       {handleCopy && (
         <button
           type="button"
@@ -911,10 +964,12 @@ function AssistantMessageBlock(props: {
   readonly shouldShowCaret?: boolean
   readonly seq?: number
   readonly precedingUserText?: string
+  readonly isPlanReply?: boolean
   readonly isReadOnly?: boolean
   readonly isSubmitting?: boolean
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
+  readonly onExecutePlan?: () => void
 }): JSX.Element {
   const shouldRenderText = Boolean(props.text) || Boolean(props.shouldShowCaret)
   const caretElement = props.shouldShowCaret ? (
@@ -942,10 +997,12 @@ function AssistantMessageBlock(props: {
             text={props.text}
             seq={props.seq}
             precedingUserText={props.precedingUserText}
+            isPlanReply={props.isPlanReply}
             isReadOnly={props.isReadOnly ?? false}
             isSubmitting={props.isSubmitting ?? false}
             onRetryPrompt={props.onRetryPrompt}
             onForkFromSeq={props.onForkFromSeq}
+            onExecutePlan={props.onExecutePlan}
           />
         )}
       </div>
@@ -1041,6 +1098,15 @@ function renderTurnStatusEntry(
   )
 }
 
+function hasVisibleUserMessageContent(details: ExtractedEventDetails): boolean {
+  return Boolean(
+    details.text ||
+      details.images.length > 0 ||
+      details.files.length > 0 ||
+      details.contextTags.length > 0,
+  )
+}
+
 function renderExtractedEvent(params: {
   readonly entry: TimelineEntry
   readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
@@ -1050,6 +1116,7 @@ function renderExtractedEvent(params: {
   readonly onPreviewImage: (image: TimelineImageAttachment) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
+  readonly onExecutePlan?: () => void
 }): JSX.Element | null {
   const {
     entry,
@@ -1060,19 +1127,13 @@ function renderExtractedEvent(params: {
     onPreviewImage,
     onRetryPrompt,
     onForkFromSeq,
+    onExecutePlan,
   } = params
   const { eventType, details } = entry
   if (SILENT_EVENT_TYPES.has(eventType)) return null
 
   if (eventType === USER_MESSAGE_EVENT_TYPE) {
-    if (
-      !details.text &&
-      details.images.length === 0 &&
-      details.files.length === 0 &&
-      details.contextTags.length === 0
-    ) {
-      return null
-    }
+    if (!hasVisibleUserMessageContent(details)) return null
     return (
       <UserMessageBubble
         key={entry.key}
@@ -1081,6 +1142,7 @@ function renderExtractedEvent(params: {
         images={details.images}
         files={details.files}
         contextTags={details.contextTags}
+        isPlanMode={details.isPlanMode}
         onPreviewImage={onPreviewImage}
       />
     )
@@ -1108,10 +1170,12 @@ function renderExtractedEvent(params: {
       toolName={details.toolName}
       seq={entry.seq}
       precedingUserText={entry.precedingUserText}
+      isPlanReply={entry.isPrecedingTurnPlan}
       isReadOnly={isReadOnly}
       isSubmitting={isSubmitting}
       onRetryPrompt={onRetryPrompt}
       onForkFromSeq={onForkFromSeq}
+      onExecutePlan={onExecutePlan}
     />
   )
 }
@@ -1179,6 +1243,7 @@ export interface AgentMessageTimelineProps {
   readonly onSendPrompt: (prompt: string) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
+  readonly onExecutePlan?: () => void
 }
 
 /**
@@ -1213,6 +1278,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
           onPreviewImage: setPreviewImage,
           onRetryPrompt: props.onRetryPrompt ?? props.onSendPrompt,
           onForkFromSeq: props.onForkFromSeq,
+          onExecutePlan: props.onExecutePlan,
         }),
       )
       .filter((renderedElement): renderedElement is JSX.Element => renderedElement !== null)
@@ -1220,6 +1286,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
     dedupedLiveEvents,
     props.isReadOnly,
     props.isSubmitting,
+    props.onExecutePlan,
     props.onForkFromSeq,
     props.onRetryPrompt,
     props.onSendPrompt,
@@ -1238,7 +1305,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
   }
 
   return (
-    <div className={isCompact ? 'max-w-full space-y-3.5' : 'max-w-3xl mx-auto space-y-5'}>
+    <div className={isCompact ? TIMELINE_COMPACT_CLASS : TIMELINE_REGULAR_CLASS}>
       {props.hasEarlierMessages && (
         <LoadEarlierButton
           isLoadingEarlier={props.isLoadingEarlier}

@@ -19,7 +19,12 @@ import {
   DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
 } from '../components/agent/AgentSessionRail.tsx'
 import { AgentTuningDrawer } from '../components/agent/AgentTuningDrawer.tsx'
-import { formatModelCapabilityBadge } from '../components/agent/agent-session-tuning.ts'
+import {
+  buildModelSelectOption,
+  buildTuningComposerCallbacks,
+  type ControlPlaneApprovalMode,
+  type ControlPlaneExecutionMode,
+} from '../components/agent/agent-session-tuning.ts'
 import {
   type AgentConversationController,
   useAgentConversationController,
@@ -106,6 +111,11 @@ interface ComposerSlotPayload {
   readonly onChangeReasoningEffort: (next: '' | ControlPlaneReasoningEffort) => void
   readonly inboxMode: ControlPlaneInboxMode
   readonly onChangeInboxMode: (next: ControlPlaneInboxMode) => void
+  readonly approvalMode: ControlPlaneApprovalMode
+  readonly onChangeApprovalMode: (next: ControlPlaneApprovalMode) => void
+  readonly executionMode: ControlPlaneExecutionMode
+  readonly onChangeExecutionMode: (next: ControlPlaneExecutionMode) => void
+  readonly onTogglePlanMode: () => void
   readonly tuningSummary: string | null
   readonly activeOverrideCount: number
   readonly onOpenTuning: () => void
@@ -132,6 +142,11 @@ function BuiltinWorkspaceComposer(props: SlotRenderProps<ComposerSlotPayload>): 
       onChangeReasoningEffort={props.payload.onChangeReasoningEffort}
       inboxMode={props.payload.inboxMode}
       onChangeInboxMode={props.payload.onChangeInboxMode}
+      approvalMode={props.payload.approvalMode}
+      onChangeApprovalMode={props.payload.onChangeApprovalMode}
+      executionMode={props.payload.executionMode}
+      onChangeExecutionMode={props.payload.onChangeExecutionMode}
+      onTogglePlanMode={props.payload.onTogglePlanMode}
       tuningSummary={props.payload.tuningSummary}
       activeOverrideCount={props.payload.activeOverrideCount}
       onOpenTuning={props.payload.onOpenTuning}
@@ -166,14 +181,9 @@ function ModelSelectorControl(props: {
 }): JSX.Element {
   const options: readonly StudioSelectOptionItem[] = useMemo(
     () =>
-      props.models.map((model) => {
-        const badge = formatModelCapabilityBadge(model)
-        return {
-          value: model.id,
-          label: `${model.displayName} (${model.providerId})`,
-          ...(badge.length > 0 ? { badge } : {}),
-        }
-      }),
+      props.models.map((model) =>
+        buildModelSelectOption(model, `${model.displayName} (${model.providerId})`, false),
+      ),
     [props.models],
   )
 
@@ -324,11 +334,10 @@ function buildComposerSlotPayload(params: {
     effectiveModelId: controller.effectiveModelId,
     onSelectModelId: controller.selectModelId,
     reasoningEffort: controller.activeTuning.reasoningEffort,
-    onChangeReasoningEffort: (nextEffort) =>
-      controller.updateTuning((current) => ({ ...current, reasoningEffort: nextEffort })),
     inboxMode: controller.activeTuning.inboxMode,
-    onChangeInboxMode: (nextMode) =>
-      controller.updateTuning((current) => ({ ...current, inboxMode: nextMode })),
+    approvalMode: controller.activeTuning.approvalMode,
+    executionMode: controller.activeTuning.executionMode,
+    ...buildTuningComposerCallbacks(controller.updateTuning),
     tuningSummary: controller.tuningSummary,
     activeOverrideCount: controller.activeOverrideCount,
     onOpenTuning: params.onOpenTuning,
@@ -363,7 +372,6 @@ function WorkspaceDrawers(props: {
         onUpdateTuning={controller.updateTuning}
         onResetTuning={controller.resetTuning}
         tools={controller.tools}
-        skills={controller.skills}
         tokenUsage={controller.activeSession?.tokenUsage}
         defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
       />
@@ -525,6 +533,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
             onLoadEarlier={controller.loadEarlier}
             onSendPrompt={controller.submitMessage}
             onRetryPrompt={controller.submitMessage}
+            onExecutePlan={controller.executeApprovedPlan}
             onForkFromSeq={
               activeSessionId !== null
                 ? (seq) => controller.forkSession(activeSessionId, seq)

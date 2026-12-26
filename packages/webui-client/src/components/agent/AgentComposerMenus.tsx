@@ -9,14 +9,19 @@ import {
   Compass,
   Eraser,
   GitFork,
+  ListTodo,
   Minimize2,
   PlusCircle,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Wrench,
+  Zap,
 } from 'lucide-react'
 import type { JSX } from 'react'
 import type { StudioIconComponent } from '../ui/ui-helpers.ts'
+import type { ControlPlaneApprovalMode } from './agent-session-tuning.ts'
 
 const MENTION_MENU_TEST_ID = 'agent-composer-mention-menu'
 const SLASH_MENU_TEST_ID = 'agent-composer-slash-menu'
@@ -43,6 +48,9 @@ const TRIGGER_AT_CHAR = '@'
 const TRIGGER_SLASH_CHAR = '/'
 const TRIGGER_PREFIX_LENGTH = 1
 const NEWLINE_CHAR = '\n'
+const CHIP_LABEL_SEPARATOR = ': '
+const TOOL_RISK_LEVEL_PREFIX = '风险级别: '
+const SKILL_SOURCE_PREFIX = '来源: '
 const WHITESPACE_PATTERN = /\s/
 
 /** Default prompt dispatched when a user executes the `/compact` slash command. */
@@ -103,6 +111,8 @@ export interface AgentComposerSlashHandlers {
   readonly onOpenTuning?: () => void
   readonly onOpenCapabilities?: () => void
   readonly onApplyPersonaPrompt?: (prompt: string) => void
+  readonly onTogglePlanMode?: () => void
+  readonly onChangeApprovalMode?: (mode: ControlPlaneApprovalMode) => void
 }
 
 /** Active `@<query>` token span within the composer textarea. */
@@ -129,6 +139,10 @@ export interface ComposerMentionOption {
 
 /** Action identifiers supported by the `/` slash quick action menu. */
 export type ComposerSlashActionId =
+  | 'plan'
+  | 'mode-ask'
+  | 'mode-auto'
+  | 'mode-full'
   | 'new'
   | 'fork'
   | 'clear'
@@ -160,6 +174,38 @@ const MENU_OPTION_IDLE_CLASS =
   'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)]'
 
 const STATIC_SLASH_OPTIONS: readonly ComposerSlashOption[] = [
+  {
+    id: 'plan',
+    action: 'plan',
+    command: '/plan',
+    label: '切换规划任务模式 (Plan)',
+    description: '仅调用只读工具调研并输出分步执行计划',
+    icon: ListTodo,
+  },
+  {
+    id: 'mode-ask',
+    action: 'mode-ask',
+    command: '/mode:ask',
+    label: '切换为修改前提问',
+    description: '任何修改或写入操作前先请求确认',
+    icon: ShieldAlert,
+  },
+  {
+    id: 'mode-auto',
+    action: 'mode-auto',
+    command: '/mode:auto',
+    label: '切换为自动审批',
+    description: '常规操作自动放行，高危操作需确认',
+    icon: ShieldCheck,
+  },
+  {
+    id: 'mode-full',
+    action: 'mode-full',
+    command: '/mode:full',
+    label: '切换为完全控制',
+    description: '当前会话工具全程自动执行，免审批打断',
+    icon: Zap,
+  },
   {
     id: 'new',
     action: 'new',
@@ -292,7 +338,7 @@ export function buildMentionOptions(
       id: CURRENT_PAGE_CHIP_ID,
       category: CURRENT_PAGE_CATEGORY,
       label: sources.currentPage.label,
-      chipLabel: `${CURRENT_PAGE_CATEGORY}: ${sources.currentPage.label}`,
+      chipLabel: `${CURRENT_PAGE_CATEGORY}${CHIP_LABEL_SEPARATOR}${sources.currentPage.label}`,
       summary: sources.currentPage.summary,
       icon: Compass,
     })
@@ -303,7 +349,7 @@ export function buildMentionOptions(
       id: `${PLUGIN_CHIP_ID_PREFIX}${plugin.id}`,
       category: PLUGIN_CATEGORY,
       label: plugin.label,
-      chipLabel: `${PLUGIN_CATEGORY}: ${plugin.label}`,
+      chipLabel: `${PLUGIN_CATEGORY}${CHIP_LABEL_SEPARATOR}${plugin.label}`,
       summary: plugin.summary,
       icon: Blocks,
     })
@@ -314,19 +360,21 @@ export function buildMentionOptions(
       id: `${TOOL_CHIP_ID_PREFIX}${tool.name}`,
       category: TOOL_CATEGORY,
       label: tool.name,
-      chipLabel: `${TOOL_CATEGORY}: ${tool.name}`,
-      summary: tool.description || `风险级别: ${tool.riskLevel}`,
+      chipLabel: `${TOOL_CATEGORY}${CHIP_LABEL_SEPARATOR}${tool.name}`,
+      summary: tool.description || `${TOOL_RISK_LEVEL_PREFIX}${tool.riskLevel}`,
       icon: Wrench,
     })
   }
 
   for (const skill of sources.skills ?? []) {
-    const sourceSuffix = skill.sourcePath ? `${NEWLINE_CHAR}来源: ${skill.sourcePath}` : ''
+    const sourceSuffix = skill.sourcePath
+      ? `${NEWLINE_CHAR}${SKILL_SOURCE_PREFIX}${skill.sourcePath}`
+      : ''
     options.push({
       id: `${SKILL_CHIP_ID_PREFIX}${skill.name}`,
       category: SKILL_CATEGORY,
       label: skill.name,
-      chipLabel: `${SKILL_CATEGORY}: ${skill.name}`,
+      chipLabel: `${SKILL_CATEGORY}${CHIP_LABEL_SEPARATOR}${skill.name}`,
       summary: `${skill.description || skill.name}${sourceSuffix}`,
       icon: Sparkles,
     })

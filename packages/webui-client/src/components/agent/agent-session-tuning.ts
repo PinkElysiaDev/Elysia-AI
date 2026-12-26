@@ -6,13 +6,34 @@ import type {
   ControlPlaneTokenUsage,
 } from '@elysia-ai/webui/contracts'
 import { useCallback, useState } from 'react'
+import type { StudioSelectOptionItem } from '../ui/index.ts'
+
+/** Per-session tool approval mode controlling confirmation prompts for tool calls. */
+export type ControlPlaneApprovalMode = 'ask-before-edits' | 'auto-approve' | 'full-control'
+
+/** Per-session execution mode switching between normal turns and read-only plan turns. */
+export type ControlPlaneExecutionMode = 'default' | 'plan'
 
 /** Key used to store tuning overrides before a draft conversation receives a server session ID. */
 export const DRAFT_TUNING_SESSION_KEY = '__draft__'
+/** Default reasoning effort indicating no per-session override. */
+export const DEFAULT_REASONING_EFFORT: '' | ControlPlaneReasoningEffort = ''
 /** Default durable inbox strategy that queues messages until the active turn finishes. */
 export const DEFAULT_INBOX_MODE: ControlPlaneInboxMode = 'followup'
 /** Steer durable inbox strategy that injects messages into the active turn immediately. */
 export const STEER_INBOX_MODE: ControlPlaneInboxMode = 'steer'
+/** Default tool approval strategy allowing routine tools and confirming destructive ones. */
+export const DEFAULT_APPROVAL_MODE: ControlPlaneApprovalMode = 'auto-approve'
+/** Approval mode that prompts before any edit or write tool execution. */
+export const ASK_BEFORE_EDITS_APPROVAL_MODE: ControlPlaneApprovalMode = 'ask-before-edits'
+/** Approval mode granting automatic execution for all session tool calls. */
+export const FULL_CONTROL_APPROVAL_MODE: ControlPlaneApprovalMode = 'full-control'
+/** Standard execution mode allowing full configured tool access. */
+export const DEFAULT_EXECUTION_MODE: ControlPlaneExecutionMode = 'default'
+/** Read-only planning mode that produces a step-by-step plan before modifying anything. */
+export const PLAN_EXECUTION_MODE: ControlPlaneExecutionMode = 'plan'
+/** Prompt submitted automatically when the user approves a plan reply for execution. */
+export const PLAN_EXECUTION_PROMPT = '请按照上述计划逐步执行。'
 
 const STORAGE_KEY = 'elysia.studio.chatTuning.v1'
 const MAX_STORED_SESSIONS = 24
@@ -22,6 +43,9 @@ const THOUSAND_BINARY = 1_024
 const MILLION_BINARY = 1_048_576
 const COMPACT_DECIMAL_PLACES = 1
 const CONTEXT_WINDOW_DECIMAL_SCALE = 10
+const MILLION_SUFFIX = 'M'
+const THOUSAND_UPPER_SUFFIX = 'K'
+const THOUSAND_LOWER_SUFFIX = 'k'
 const REASONING_LABELS: Readonly<Record<ControlPlaneReasoningEffort, string>> = {
   off: '无思考',
   low: '低思考',
@@ -40,9 +64,27 @@ const DISABLED_TOOLS_SUMMARY_PREFIX = '禁用 '
 const DISABLED_TOOLS_SUMMARY_SUFFIX = ' 工具'
 const MEMORY_OFF_LABEL = '无记忆'
 const STEER_LABEL = '即时插话'
+const PLAN_MODE_SUMMARY_LABEL = '规划模式'
+const APPROVAL_MODE_SUMMARY_LABELS: Readonly<Record<ControlPlaneApprovalMode, string>> = {
+  'ask-before-edits': '修改前提问',
+  'auto-approve': '自动审批',
+  'full-control': '完全控制',
+}
 
-const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set(['', ...Object.keys(REASONING_LABELS)])
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set([
+  DEFAULT_REASONING_EFFORT,
+  ...Object.keys(REASONING_LABELS),
+])
 const VALID_INBOX_MODES: ReadonlySet<string> = new Set([DEFAULT_INBOX_MODE, STEER_INBOX_MODE])
+const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
+  ASK_BEFORE_EDITS_APPROVAL_MODE,
+  DEFAULT_APPROVAL_MODE,
+  FULL_CONTROL_APPROVAL_MODE,
+])
+const VALID_EXECUTION_MODES: ReadonlySet<string> = new Set([
+  DEFAULT_EXECUTION_MODE,
+  PLAN_EXECUTION_MODE,
+])
 
 /** Per-session conversational tuning configuration persisted in Studio local storage. */
 export interface AgentSessionTuningState {
@@ -54,6 +96,8 @@ export interface AgentSessionTuningState {
   readonly disabledTools: readonly string[]
   readonly isMemoryEnabled: boolean
   readonly inboxMode: ControlPlaneInboxMode
+  readonly approvalMode: ControlPlaneApprovalMode
+  readonly executionMode: ControlPlaneExecutionMode
 }
 
 /** Optional tuning fields merged into `agent/submitMessage` only when overridden from defaults. */
@@ -67,18 +111,32 @@ export type SubmitMessageTuningPayload = Pick<
   | 'disabledTools'
   | 'isMemoryEnabled'
   | 'inboxMode'
->
+> & {
+  readonly approvalMode?: ControlPlaneApprovalMode
+  readonly executionMode?: ControlPlaneExecutionMode
+}
 
 /** Baseline tuning state where every optional RPC override is omitted. */
 export const DEFAULT_SESSION_TUNING: AgentSessionTuningState = {
   systemPrompt: '',
-  reasoningEffort: '',
+  reasoningEffort: DEFAULT_REASONING_EFFORT,
   temperature: null,
   maxOutputTokens: null,
   maxSteps: null,
   disabledTools: [],
   isMemoryEnabled: true,
   inboxMode: DEFAULT_INBOX_MODE,
+  approvalMode: DEFAULT_APPROVAL_MODE,
+  executionMode: DEFAULT_EXECUTION_MODE,
+}
+
+/** Shared composer callback bundle updating per-session tuning controls. */
+export interface TuningComposerCallbacks {
+  readonly onChangeReasoningEffort: (nextEffort: '' | ControlPlaneReasoningEffort) => void
+  readonly onChangeInboxMode: (nextMode: ControlPlaneInboxMode) => void
+  readonly onChangeApprovalMode: (nextMode: ControlPlaneApprovalMode) => void
+  readonly onChangeExecutionMode: (nextMode: ControlPlaneExecutionMode) => void
+  readonly onTogglePlanMode: () => void
 }
 
 interface StoredTuningMap {
@@ -111,27 +169,43 @@ function parseDisabledTools(value: unknown): readonly string[] {
   return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
 }
 
+function parseAllowedString<TValue extends string>(
+  value: unknown,
+  allowedValues: ReadonlySet<string>,
+  fallback: TValue,
+): TValue {
+  return typeof value === 'string' && allowedValues.has(value) ? (value as TValue) : fallback
+}
+
+function resolveTuningSessionKey(sessionId: string | null): string {
+  return sessionId ?? DRAFT_TUNING_SESSION_KEY
+}
+
 function sanitizeTuningState(rawValue: unknown): AgentSessionTuningState | null {
   if (!isPlainRecord(rawValue)) return null
-  const systemPrompt = typeof rawValue.systemPrompt === 'string' ? rawValue.systemPrompt : ''
-  const reasoningEffort =
-    typeof rawValue.reasoningEffort === 'string' &&
-    VALID_REASONING_EFFORTS.has(rawValue.reasoningEffort)
-      ? (rawValue.reasoningEffort as '' | ControlPlaneReasoningEffort)
-      : ''
-  const inboxMode =
-    typeof rawValue.inboxMode === 'string' && VALID_INBOX_MODES.has(rawValue.inboxMode)
-      ? (rawValue.inboxMode as ControlPlaneInboxMode)
-      : DEFAULT_INBOX_MODE
   return {
-    systemPrompt,
-    reasoningEffort,
+    systemPrompt: typeof rawValue.systemPrompt === 'string' ? rawValue.systemPrompt : '',
+    reasoningEffort: parseAllowedString(
+      rawValue.reasoningEffort,
+      VALID_REASONING_EFFORTS,
+      DEFAULT_REASONING_EFFORT,
+    ),
     temperature: parseFiniteOrNull(rawValue.temperature),
     maxOutputTokens: parseFiniteOrNull(rawValue.maxOutputTokens),
     maxSteps: parseFiniteOrNull(rawValue.maxSteps),
     disabledTools: parseDisabledTools(rawValue.disabledTools),
     isMemoryEnabled: rawValue.isMemoryEnabled !== false,
-    inboxMode,
+    inboxMode: parseAllowedString(rawValue.inboxMode, VALID_INBOX_MODES, DEFAULT_INBOX_MODE),
+    approvalMode: parseAllowedString(
+      rawValue.approvalMode,
+      VALID_APPROVAL_MODES,
+      DEFAULT_APPROVAL_MODE,
+    ),
+    executionMode: parseAllowedString(
+      rawValue.executionMode,
+      VALID_EXECUTION_MODES,
+      DEFAULT_EXECUTION_MODE,
+    ),
   }
 }
 
@@ -248,6 +322,8 @@ export function countActiveTuningOverrides(
   if (filterDisabledTools(tuning.disabledTools, availableToolNames).length > 0) count += 1
   if (!tuning.isMemoryEnabled) count += 1
   if (tuning.inboxMode !== DEFAULT_INBOX_MODE) count += 1
+  if (tuning.approvalMode !== DEFAULT_APPROVAL_MODE) count += 1
+  if (tuning.executionMode !== DEFAULT_EXECUTION_MODE) count += 1
   return count
 }
 
@@ -263,6 +339,10 @@ export function formatTuningSummaryLabel(
   availableToolNames?: ReadonlySet<string>,
 ): string | null {
   const summaryParts: string[] = []
+  if (tuning.executionMode === PLAN_EXECUTION_MODE) summaryParts.push(PLAN_MODE_SUMMARY_LABEL)
+  if (tuning.approvalMode !== DEFAULT_APPROVAL_MODE) {
+    summaryParts.push(APPROVAL_MODE_SUMMARY_LABELS[tuning.approvalMode])
+  }
   if (tuning.systemPrompt.trim().length > 0) summaryParts.push(CUSTOM_PROMPT_SUMMARY_LABEL)
   if (tuning.reasoningEffort !== '') summaryParts.push(REASONING_LABELS[tuning.reasoningEffort])
   if (tuning.temperature !== null) {
@@ -310,24 +390,85 @@ export function buildSubmitTuningPayload(
     ...(activeDisabledTools.length > 0 ? { disabledTools: activeDisabledTools } : {}),
     ...(!tuning.isMemoryEnabled ? { isMemoryEnabled: false } : {}),
     ...(tuning.inboxMode === STEER_INBOX_MODE ? { inboxMode: STEER_INBOX_MODE } : {}),
+    ...(tuning.approvalMode !== DEFAULT_APPROVAL_MODE ? { approvalMode: tuning.approvalMode } : {}),
+    ...(tuning.executionMode !== DEFAULT_EXECUTION_MODE
+      ? { executionMode: tuning.executionMode }
+      : {}),
   }
 }
 
 /**
- * Format a context window token count into a concise badge string (e.g. `128K`, `1M`).
+ * Flip between standard execution mode and read-only plan mode.
  *
- * @param contextWindow - Reported context window token limit.
- * @returns Formatted badge label.
+ * @param currentMode - Active session execution mode.
+ * @returns The opposite execution mode.
  */
+export function toggleSessionExecutionMode(
+  currentMode: ControlPlaneExecutionMode,
+): ControlPlaneExecutionMode {
+  return currentMode === PLAN_EXECUTION_MODE ? DEFAULT_EXECUTION_MODE : PLAN_EXECUTION_MODE
+}
+
+/**
+ * Create the standard composer tuning change callbacks backed by a session tuning updater.
+ *
+ * @param updateTuning - Session tuning updater from the conversation controller.
+ * @returns Callback handlers for reasoning effort, inbox, approval, and execution modes.
+ */
+export function buildTuningComposerCallbacks(
+  updateTuning: (updater: (current: AgentSessionTuningState) => AgentSessionTuningState) => void,
+): TuningComposerCallbacks {
+  return {
+    onChangeReasoningEffort: (nextEffort) =>
+      updateTuning((current) => ({ ...current, reasoningEffort: nextEffort })),
+    onChangeInboxMode: (nextMode) =>
+      updateTuning((current) => ({ ...current, inboxMode: nextMode })),
+    onChangeApprovalMode: (nextMode) =>
+      updateTuning((current) => ({ ...current, approvalMode: nextMode })),
+    onChangeExecutionMode: (nextMode) =>
+      updateTuning((current) => ({ ...current, executionMode: nextMode })),
+    onTogglePlanMode: () =>
+      updateTuning((current) => ({
+        ...current,
+        executionMode: toggleSessionExecutionMode(current.executionMode),
+      })),
+  }
+}
+
+/**
+ * Build a {@link StudioSelectOptionItem} for an LLM model with optional source description
+ * and capability badge metadata.
+ *
+ * @param model - Registered LLM model item.
+ * @param label - Formatted option label for the target selector.
+ * @param shouldIncludeDescription - Whether to include provider/source description below the label.
+ * @returns Select option item ready for {@link StudioSelect}.
+ */
+export function buildModelSelectOption(
+  model: ControlPlaneLlmModelItem,
+  label: string,
+  shouldIncludeDescription = true,
+): StudioSelectOptionItem {
+  const capabilityBadge = formatModelCapabilityBadge(model)
+  return {
+    value: model.id,
+    label,
+    ...(shouldIncludeDescription
+      ? { description: model.sourceDisplayName ?? model.providerId }
+      : {}),
+    ...(capabilityBadge.length > 0 ? { badge: capabilityBadge } : {}),
+  }
+}
+
 function formatContextWindow(contextWindow: number): string {
   if (contextWindow >= MILLION_BINARY) {
     const millions =
       Math.round((contextWindow / MILLION_BINARY) * CONTEXT_WINDOW_DECIMAL_SCALE) /
       CONTEXT_WINDOW_DECIMAL_SCALE
-    return `${String(millions)}M`
+    return `${String(millions)}${MILLION_SUFFIX}`
   }
   if (contextWindow >= THOUSAND_BINARY) {
-    return `${String(Math.round(contextWindow / THOUSAND_BINARY))}K`
+    return `${String(Math.round(contextWindow / THOUSAND_BINARY))}${THOUSAND_UPPER_SUFFIX}`
   }
   return String(contextWindow)
 }
@@ -367,10 +508,10 @@ export function sumTokenUsage(usage: ControlPlaneTokenUsage | undefined): number
  */
 export function formatCompactTokenCount(total: number): string {
   if (total >= MILLION) {
-    return `${(total / MILLION).toFixed(COMPACT_DECIMAL_PLACES)}M`
+    return `${(total / MILLION).toFixed(COMPACT_DECIMAL_PLACES)}${MILLION_SUFFIX}`
   }
   if (total >= THOUSAND) {
-    return `${(total / THOUSAND).toFixed(COMPACT_DECIMAL_PLACES)}k`
+    return `${(total / THOUSAND).toFixed(COMPACT_DECIMAL_PLACES)}${THOUSAND_LOWER_SUFFIX}`
   }
   return String(total)
 }
@@ -392,7 +533,7 @@ export function useSessionTuningMap() {
 
   const getTuning = useCallback(
     (sessionId: string | null): AgentSessionTuningState => {
-      const key = sessionId ?? DRAFT_TUNING_SESSION_KEY
+      const key = resolveTuningSessionKey(sessionId)
       return storedMap.entries[key] ?? DEFAULT_SESSION_TUNING
     },
     [storedMap.entries],
@@ -403,7 +544,7 @@ export function useSessionTuningMap() {
       sessionId: string | null,
       updater: (current: AgentSessionTuningState) => AgentSessionTuningState,
     ): void => {
-      const key = sessionId ?? DRAFT_TUNING_SESSION_KEY
+      const key = resolveTuningSessionKey(sessionId)
       commitMap((previous) => {
         const current = previous.entries[key] ?? DEFAULT_SESSION_TUNING
         const nextTuning = updater(current)
@@ -419,7 +560,7 @@ export function useSessionTuningMap() {
 
   const resetTuning = useCallback(
     (sessionId: string | null): void => {
-      const key = sessionId ?? DRAFT_TUNING_SESSION_KEY
+      const key = resolveTuningSessionKey(sessionId)
       commitMap((previous) => removeTuningEntry(previous, key))
     },
     [commitMap],

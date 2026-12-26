@@ -1,5 +1,4 @@
 import type {
-  ControlPlaneAgentSkillItem,
   ControlPlaneAgentToolItem,
   ControlPlaneInboxMode,
   ControlPlaneLlmModelItem,
@@ -21,10 +20,17 @@ import {
 import { AGENT_PERSONA_PRESETS } from './AgentComposerMenus.tsx'
 import {
   type AgentSessionTuningState,
+  ASK_BEFORE_EDITS_APPROVAL_MODE,
+  buildModelSelectOption,
+  type ControlPlaneApprovalMode,
+  type ControlPlaneExecutionMode,
   countActiveTuningOverrides,
+  DEFAULT_APPROVAL_MODE,
+  DEFAULT_EXECUTION_MODE,
   DEFAULT_INBOX_MODE,
+  FULL_CONTROL_APPROVAL_MODE,
   formatCompactTokenCount,
-  formatModelCapabilityBadge,
+  PLAN_EXECUTION_MODE,
   STEER_INBOX_MODE,
   sumTokenUsage,
 } from './agent-session-tuning.ts'
@@ -58,12 +64,20 @@ const MAX_STEPS_ARIA_LABEL = '单轮最大工具步数'
 const INBOX_MODE_HEADING = '生成中发消息策略'
 const INBOX_MODE_ARIA_LABEL = '流式并发策略'
 const INBOX_MODE_LAYOUT_GROUP_ID = 'tuning-inbox-mode'
+const EXECUTION_POLICY_HEADING = '执行与工具审批策略'
+const EXECUTION_MODE_LABEL = '执行模式'
+const EXECUTION_MODE_ARIA_LABEL = '会话执行模式'
+const EXECUTION_MODE_LAYOUT_GROUP_ID = 'tuning-execution-mode'
+const APPROVAL_MODE_LABEL = '工具审批模式'
+const APPROVAL_MODE_ARIA_LABEL = '抽屉内工具审批模式'
+const APPROVAL_MODE_LAYOUT_GROUP_ID = 'tuning-approval-mode'
 const DEFAULT_TUNING_STATUS_LABEL = '当前使用默认参数'
 const RESET_TUNING_LABEL = '恢复默认参数'
 const TOKEN_INPUT_LABEL = '输入'
 const TOKEN_CACHE_READ_LABEL = '缓存命中'
 const TOKEN_REASONING_LABEL = '思考'
 const TOKEN_OUTPUT_LABEL = '输出'
+const TOKEN_SUMMARY_SEPARATOR = ' · '
 const CUSTOM_OVERRIDE_PREFIX = '已自定义 '
 const CUSTOM_OVERRIDE_SUFFIX = ' 项参数'
 const DECIMAL_RADIX = 10
@@ -93,17 +107,36 @@ const INBOX_MODE_OPTIONS: readonly {
   { value: STEER_INBOX_MODE, label: '即时插话' },
 ]
 
+const EXECUTION_MODE_OPTIONS: readonly {
+  readonly value: ControlPlaneExecutionMode
+  readonly label: string
+}[] = [
+  { value: DEFAULT_EXECUTION_MODE, label: '常规执行' },
+  { value: PLAN_EXECUTION_MODE, label: '规划任务 (Plan)' },
+]
+
+const APPROVAL_MODE_OPTIONS: readonly {
+  readonly value: ControlPlaneApprovalMode
+  readonly label: string
+}[] = [
+  { value: ASK_BEFORE_EDITS_APPROVAL_MODE, label: '修改前提问' },
+  { value: DEFAULT_APPROVAL_MODE, label: '自动审批' },
+  { value: FULL_CONTROL_APPROVAL_MODE, label: '完全控制' },
+]
+
+const APPROVAL_MODE_DESCRIPTIONS: Readonly<Record<ControlPlaneApprovalMode, string>> = {
+  'ask-before-edits': '只读工具自动运行，任何修改或写入操作前先弹窗询问。',
+  'auto-approve': '常规操作自动放行，高危或破坏性操作需人工确认。',
+  'full-control': '当前会话授权工具全程自动执行，无需人工审批打断。',
+}
+
 const SECTION_CARD_CLASS =
   'rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]/80 p-3.5 space-y-3'
-
-/** Optional section focus target kept for backward compatibility with existing callers. */
-export type AgentTuningDrawerFocusSection = 'model' | 'tools'
 
 /** Props accepted by {@link AgentTuningDrawer}. */
 export interface AgentTuningDrawerProps {
   readonly isOpen: boolean
   readonly onClose: () => void
-  readonly focusSection?: AgentTuningDrawerFocusSection
   readonly isReadOnly: boolean
   readonly models: readonly ControlPlaneLlmModelItem[]
   readonly effectiveModelId: string
@@ -118,7 +151,6 @@ export interface AgentTuningDrawerProps {
   readonly onResetTuning: () => void
   readonly defaultSystemPromptPlaceholder?: string
   readonly tools?: readonly ControlPlaneAgentToolItem[]
-  readonly skills?: readonly ControlPlaneAgentSkillItem[]
   readonly tokenUsage?: ControlPlaneTokenUsage
 }
 
@@ -145,16 +177,7 @@ function ModelSection(props: {
   const isCurrentDefault =
     props.effectiveModelId.length > 0 && props.effectiveModelId === props.configuredDefaultModel
   const modelOptions: readonly StudioSelectOptionItem[] = useMemo(
-    () =>
-      props.models.map((model) => {
-        const capabilityBadge = formatModelCapabilityBadge(model)
-        return {
-          value: model.id,
-          label: model.displayName,
-          description: model.sourceDisplayName ?? model.providerId,
-          ...(capabilityBadge.length > 0 ? { badge: capabilityBadge } : {}),
-        }
-      }),
+    () => props.models.map((model) => buildModelSelectOption(model, model.displayName)),
     [props.models],
   )
 
@@ -325,6 +348,40 @@ function PositiveIntegerTuningField(props: {
   )
 }
 
+function SegmentedTuningField<TValue extends string>(props: {
+  readonly label: string
+  readonly layoutGroupId: string
+  readonly ariaLabel: string
+  readonly options: readonly { readonly value: TValue; readonly label: string }[]
+  readonly value: TValue
+  readonly isReadOnly: boolean
+  readonly description?: string
+  readonly onChange: (nextValue: TValue) => void
+}): JSX.Element {
+  return (
+    <div className="space-y-1.5">
+      <div className="text-xs font-medium text-[var(--studio-ink-secondary)]">{props.label}</div>
+      <StudioSegmentedControl
+        layoutGroupId={props.layoutGroupId}
+        ariaLabel={props.ariaLabel}
+        size="xs"
+        isFullWidth
+        options={props.options}
+        value={props.value}
+        onChange={(nextValue) => {
+          if (props.isReadOnly) return
+          props.onChange(nextValue)
+        }}
+      />
+      {props.description !== undefined && (
+        <p className="text-[11px] leading-relaxed text-[var(--studio-ink-muted)]">
+          {props.description}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function SamplingSection(props: {
   readonly isReadOnly: boolean
   readonly tuning: AgentSessionTuningState
@@ -336,23 +393,17 @@ function SamplingSection(props: {
     <section className={SECTION_CARD_CLASS}>
       <span className="studio-overline block">{SAMPLING_SECTION_HEADING}</span>
 
-      <div className="space-y-1.5">
-        <div className="text-xs font-medium text-[var(--studio-ink-secondary)]">
-          {REASONING_EFFORT_LABEL}
-        </div>
-        <StudioSegmentedControl
-          layoutGroupId={REASONING_LAYOUT_GROUP_ID}
-          ariaLabel={REASONING_EFFORT_ARIA_LABEL}
-          size="xs"
-          isFullWidth
-          options={REASONING_OPTIONS}
-          value={tuning.reasoningEffort}
-          onChange={(nextEffort) => {
-            if (props.isReadOnly) return
-            props.onUpdateTuning((current) => ({ ...current, reasoningEffort: nextEffort }))
-          }}
-        />
-      </div>
+      <SegmentedTuningField
+        label={REASONING_EFFORT_LABEL}
+        layoutGroupId={REASONING_LAYOUT_GROUP_ID}
+        ariaLabel={REASONING_EFFORT_ARIA_LABEL}
+        options={REASONING_OPTIONS}
+        value={tuning.reasoningEffort}
+        isReadOnly={props.isReadOnly}
+        onChange={(nextEffort) =>
+          props.onUpdateTuning((current) => ({ ...current, reasoningEffort: nextEffort }))
+        }
+      />
 
       <TemperatureControl
         isReadOnly={props.isReadOnly}
@@ -381,23 +432,56 @@ function SamplingSection(props: {
         />
       </div>
 
-      <div className="space-y-1.5">
-        <div className="text-xs font-medium text-[var(--studio-ink-secondary)]">
-          {INBOX_MODE_HEADING}
-        </div>
-        <StudioSegmentedControl
-          layoutGroupId={INBOX_MODE_LAYOUT_GROUP_ID}
-          ariaLabel={INBOX_MODE_ARIA_LABEL}
-          size="xs"
-          isFullWidth
-          options={INBOX_MODE_OPTIONS}
-          value={tuning.inboxMode}
-          onChange={(nextMode) => {
-            if (props.isReadOnly) return
-            props.onUpdateTuning((current) => ({ ...current, inboxMode: nextMode }))
-          }}
-        />
-      </div>
+      <SegmentedTuningField
+        label={INBOX_MODE_HEADING}
+        layoutGroupId={INBOX_MODE_LAYOUT_GROUP_ID}
+        ariaLabel={INBOX_MODE_ARIA_LABEL}
+        options={INBOX_MODE_OPTIONS}
+        value={tuning.inboxMode}
+        isReadOnly={props.isReadOnly}
+        onChange={(nextMode) =>
+          props.onUpdateTuning((current) => ({ ...current, inboxMode: nextMode }))
+        }
+      />
+    </section>
+  )
+}
+
+function ExecutionPolicySection(props: {
+  readonly isReadOnly: boolean
+  readonly tuning: AgentSessionTuningState
+  readonly onUpdateTuning: AgentTuningDrawerProps['onUpdateTuning']
+}): JSX.Element {
+  const { tuning } = props
+
+  return (
+    <section className={SECTION_CARD_CLASS}>
+      <span className="studio-overline block">{EXECUTION_POLICY_HEADING}</span>
+
+      <SegmentedTuningField
+        label={EXECUTION_MODE_LABEL}
+        layoutGroupId={EXECUTION_MODE_LAYOUT_GROUP_ID}
+        ariaLabel={EXECUTION_MODE_ARIA_LABEL}
+        options={EXECUTION_MODE_OPTIONS}
+        value={tuning.executionMode}
+        isReadOnly={props.isReadOnly}
+        onChange={(nextMode) =>
+          props.onUpdateTuning((current) => ({ ...current, executionMode: nextMode }))
+        }
+      />
+
+      <SegmentedTuningField
+        label={APPROVAL_MODE_LABEL}
+        layoutGroupId={APPROVAL_MODE_LAYOUT_GROUP_ID}
+        ariaLabel={APPROVAL_MODE_ARIA_LABEL}
+        options={APPROVAL_MODE_OPTIONS}
+        value={tuning.approvalMode}
+        isReadOnly={props.isReadOnly}
+        description={APPROVAL_MODE_DESCRIPTIONS[tuning.approvalMode]}
+        onChange={(nextMode) =>
+          props.onUpdateTuning((current) => ({ ...current, approvalMode: nextMode }))
+        }
+      />
     </section>
   )
 }
@@ -405,12 +489,15 @@ function SamplingSection(props: {
 function TokenUsageSummary(props: { readonly usage: ControlPlaneTokenUsage }): JSX.Element {
   const { usage } = props
   const totalInput = usage.uncachedInput + usage.cacheWrite
+  const summarySegments = [
+    `${TOKEN_INPUT_LABEL} ${formatCompactTokenCount(totalInput)}`,
+    `${TOKEN_CACHE_READ_LABEL} ${formatCompactTokenCount(usage.cacheRead)}`,
+    `${TOKEN_REASONING_LABEL} ${formatCompactTokenCount(usage.reasoning)}`,
+    `${TOKEN_OUTPUT_LABEL} ${formatCompactTokenCount(usage.output)}`,
+  ]
   return (
     <div className="min-w-0 flex-1 text-[11px] text-[var(--studio-ink-muted)] studio-mono truncate">
-      {TOKEN_INPUT_LABEL} {formatCompactTokenCount(totalInput)} · {TOKEN_CACHE_READ_LABEL}{' '}
-      {formatCompactTokenCount(usage.cacheRead)} · {TOKEN_REASONING_LABEL}{' '}
-      {formatCompactTokenCount(usage.reasoning)} · {TOKEN_OUTPUT_LABEL}{' '}
-      {formatCompactTokenCount(usage.output)}
+      {summarySegments.join(TOKEN_SUMMARY_SEPARATOR)}
     </div>
   )
 }
@@ -472,6 +559,11 @@ export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
           isSettingDefaultModel={props.isSettingDefaultModel}
           onSelectModelId={props.onSelectModelId}
           onSetDefaultModel={props.onSetDefaultModel}
+        />
+        <ExecutionPolicySection
+          isReadOnly={props.isReadOnly}
+          tuning={props.tuning}
+          onUpdateTuning={props.onUpdateTuning}
         />
         <SystemPromptSection
           isReadOnly={props.isReadOnly}

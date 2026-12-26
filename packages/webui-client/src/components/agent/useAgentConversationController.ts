@@ -1,4 +1,5 @@
 import type {
+  AgentSubmitMessageInput,
   ControlPlaneAgentEventItem,
   ControlPlaneAgentSessionSummary,
   ControlPlaneAgentSkillItem,
@@ -44,9 +45,13 @@ import {
   type AgentSessionTuningState,
   buildSubmitTuningPayload,
   countActiveTuningOverrides,
+  DEFAULT_EXECUTION_MODE,
   formatTuningSummaryLabel,
   isPlainRecord,
+  PLAN_EXECUTION_MODE,
+  PLAN_EXECUTION_PROMPT,
   resolveEffectiveChatModelId,
+  toggleSessionExecutionMode,
   useSessionTuningMap,
 } from './agent-session-tuning.ts'
 
@@ -138,6 +143,7 @@ export interface AgentConversationController {
   readonly startNewSession: () => void
   readonly loadEarlier: () => void
   readonly submitMessage: (input: string | AgentComposerSubmission) => void
+  readonly executeApprovedPlan: () => void
   readonly stopStreaming: () => void
   readonly resolveApproval: (
     approvalId: string,
@@ -446,19 +452,23 @@ function buildSubmitMessagePayload(
     | 'availableToolNames'
   >,
   submission: AgentComposerSubmission,
-) {
+): AgentSubmitMessageInput {
   const tuningPayload = buildSubmitTuningPayload(params.activeTuning, params.availableToolNames)
-  const hasAttachments = Array.isArray(submission.attachments) && submission.attachments.length > 0
-  const hasContextBlocks =
-    Array.isArray(submission.contextBlocks) && submission.contextBlocks.length > 0
+  const { executionMode: tuningExecutionMode, ...restTuningPayload } = tuningPayload
+  const effectiveExecutionMode = submission.executionModeOverride ?? tuningExecutionMode
+  const hasAttachments = (submission.attachments?.length ?? 0) > 0
+  const hasContextBlocks = (submission.contextBlocks?.length ?? 0) > 0
   return {
     ...(params.activeSessionId !== null ? { sessionId: params.activeSessionId } : {}),
     text: submission.text,
     ...(params.shouldIncludeModelId ? { modelId: params.effectiveModelId } : {}),
-    ...tuningPayload,
+    ...restTuningPayload,
+    ...(effectiveExecutionMode === PLAN_EXECUTION_MODE
+      ? { executionMode: PLAN_EXECUTION_MODE }
+      : {}),
     ...(hasAttachments ? { attachments: submission.attachments } : {}),
     ...(hasContextBlocks ? { contextBlocks: submission.contextBlocks } : {}),
-  }
+  } as AgentSubmitMessageInput
 }
 
 function useTurnExecutionMutations(
@@ -779,6 +789,13 @@ export function useAgentConversationController(
     },
     [mutations.sendMutation],
   )
+  const executeApprovedPlan = useCallback(() => {
+    updateTuning((current) => ({ ...current, executionMode: DEFAULT_EXECUTION_MODE }))
+    mutations.sendMutation.mutate({
+      text: PLAN_EXECUTION_PROMPT,
+      executionModeOverride: DEFAULT_EXECUTION_MODE,
+    })
+  }, [mutations.sendMutation, updateTuning])
   const stopStreaming = useCallback(() => {
     if (activeStreamingTurnId !== null) {
       mutations.cancelMutation.mutate({ turnId: activeStreamingTurnId })
@@ -821,6 +838,13 @@ export function useAgentConversationController(
       onOpenCapabilities: callbacks.onOpenCapabilities,
       onApplyPersonaPrompt: (prompt: string) =>
         updateTuning((current) => ({ ...current, systemPrompt: prompt })),
+      onTogglePlanMode: () =>
+        updateTuning((current) => ({
+          ...current,
+          executionMode: toggleSessionExecutionMode(current.executionMode),
+        })),
+      onChangeApprovalMode: (mode) =>
+        updateTuning((current) => ({ ...current, approvalMode: mode })),
     }),
     [activeSessionId, forkSession, startNewSession, updateTuning],
   )
@@ -866,6 +890,7 @@ export function useAgentConversationController(
     startNewSession,
     loadEarlier: earlierPagination.handleLoadEarlier,
     submitMessage,
+    executeApprovedPlan,
     stopStreaming,
     resolveApproval,
     setDefaultModel: (modelId) => mutations.setDefaultModelMutation.mutate(modelId),

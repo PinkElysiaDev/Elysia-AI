@@ -3,6 +3,7 @@ import {
   type CSSProperties,
   type JSX,
   type PointerEvent as ReactPointerEvent,
+  useCallback,
   useMemo,
   useRef,
   useState,
@@ -19,7 +20,11 @@ import { AgentCapabilitiesDrawer } from './AgentCapabilitiesDrawer.tsx'
 import { AgentComposerDock, type AgentPageContextChip } from './AgentComposerDock.tsx'
 import { AgentMessageTimeline } from './AgentMessageTimeline.tsx'
 import { AgentTuningDrawer } from './AgentTuningDrawer.tsx'
-import { useAgentConversationController } from './useAgentConversationController.ts'
+import { buildTuningComposerCallbacks } from './agent-session-tuning.ts'
+import {
+  type AgentConversationController,
+  useAgentConversationController,
+} from './useAgentConversationController.ts'
 
 const COMPANION_PANE_TEST_ID = 'agent-companion-pane'
 const COMPANION_RESIZE_HANDLE_TEST_ID = 'agent-companion-resize-handle'
@@ -218,6 +223,48 @@ function useCompanionResizeHandle(widthPx: number, onResizeWidthPx: (nextWidthPx
   return { handlePointerDown, handlePointerMove, handlePointerUp }
 }
 
+function CompanionDrawers(props: {
+  readonly controller: AgentConversationController
+  readonly isReadOnly: boolean
+  readonly isTuningOpen: boolean
+  readonly isCapabilitiesOpen: boolean
+  readonly onCloseTuning: () => void
+  readonly onCloseCapabilities: () => void
+}): JSX.Element {
+  const { controller } = props
+  return (
+    <>
+      <AgentTuningDrawer
+        isOpen={props.isTuningOpen}
+        onClose={props.onCloseTuning}
+        isReadOnly={props.isReadOnly}
+        models={controller.models}
+        effectiveModelId={controller.effectiveModelId}
+        configuredDefaultModel={controller.configuredDefaultModel}
+        isSettingDefaultModel={controller.isSettingDefaultModel}
+        onSelectModelId={controller.selectModelId}
+        onSetDefaultModel={controller.setDefaultModel}
+        tuning={controller.activeTuning}
+        onUpdateTuning={controller.updateTuning}
+        onResetTuning={controller.resetTuning}
+        tools={controller.tools}
+        tokenUsage={controller.activeSession?.tokenUsage}
+        defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
+      />
+
+      <AgentCapabilitiesDrawer
+        isOpen={props.isCapabilitiesOpen}
+        onClose={props.onCloseCapabilities}
+        isReadOnly={props.isReadOnly}
+        tuning={controller.activeTuning}
+        onUpdateTuning={controller.updateTuning}
+        tools={controller.tools}
+        skills={controller.skills}
+      />
+    </>
+  )
+}
+
 /**
  * Resizable split-pane Agent companion docked alongside `<main>` on desktop (`lg+`)
  * and presented as a compact overlay drawer on narrower viewports.
@@ -231,6 +278,9 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
   const [isTuningOpen, setIsTuningOpen] = useState(false)
   const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
   const currentPageChip = props.currentPageChip ?? null
+
+  const handleOpenTuning = useCallback(() => setIsTuningOpen(true), [])
+  const handleOpenCapabilities = useCallback(() => setIsCapabilitiesOpen(true), [])
 
   const controller = useAgentConversationController({
     rpcClient: props.rpcClient,
@@ -253,10 +303,15 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
   const slashHandlers = useMemo(
     () =>
       controller.createSlashHandlers({
-        onOpenTuning: () => setIsTuningOpen(true),
-        onOpenCapabilities: () => setIsCapabilitiesOpen(true),
+        onOpenTuning: handleOpenTuning,
+        onOpenCapabilities: handleOpenCapabilities,
       }),
-    [controller.createSlashHandlers],
+    [controller.createSlashHandlers, handleOpenCapabilities, handleOpenTuning],
+  )
+
+  const tuningCallbacks = useMemo(
+    () => buildTuningComposerCallbacks(controller.updateTuning),
+    [controller.updateTuning],
   )
 
   const activeSessionId = controller.activeSessionId
@@ -290,8 +345,8 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
         activeSessionId={activeSessionId}
         onSelectSession={controller.selectSession}
         onStartNewSession={controller.startNewSession}
-        onOpenCapabilities={() => setIsCapabilitiesOpen(true)}
-        onOpenTuning={() => setIsTuningOpen(true)}
+        onOpenCapabilities={handleOpenCapabilities}
+        onOpenTuning={handleOpenTuning}
         onOpenInMainWorkspace={() => props.onOpenInMainWorkspace(activeSessionId)}
         onClose={props.onClose}
       />
@@ -320,6 +375,7 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
           onLoadEarlier={controller.loadEarlier}
           onSendPrompt={controller.submitMessage}
           onRetryPrompt={controller.submitMessage}
+          onExecutePlan={controller.executeApprovedPlan}
           onForkFromSeq={
             activeSessionId !== null
               ? (seq) => controller.forkSession(activeSessionId, seq)
@@ -343,49 +399,26 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
         effectiveModelId={controller.effectiveModelId}
         onSelectModelId={controller.selectModelId}
         reasoningEffort={controller.activeTuning.reasoningEffort}
-        onChangeReasoningEffort={(nextEffort) =>
-          controller.updateTuning((current) => ({ ...current, reasoningEffort: nextEffort }))
-        }
         inboxMode={controller.activeTuning.inboxMode}
-        onChangeInboxMode={(nextMode) =>
-          controller.updateTuning((current) => ({ ...current, inboxMode: nextMode }))
-        }
+        approvalMode={controller.activeTuning.approvalMode}
+        executionMode={controller.activeTuning.executionMode}
+        {...tuningCallbacks}
         tuningSummary={controller.tuningSummary}
         activeOverrideCount={controller.activeOverrideCount}
-        onOpenTuning={() => setIsTuningOpen(true)}
-        onOpenCapabilities={() => setIsCapabilitiesOpen(true)}
+        onOpenTuning={handleOpenTuning}
+        onOpenCapabilities={handleOpenCapabilities}
         defaultPageContextChip={currentPageChip}
         mentionSources={controller.mentionSources}
         slashHandlers={slashHandlers}
       />
 
-      <AgentTuningDrawer
-        isOpen={isTuningOpen}
-        onClose={() => setIsTuningOpen(false)}
+      <CompanionDrawers
+        controller={controller}
         isReadOnly={props.isReadOnly}
-        models={controller.models}
-        effectiveModelId={controller.effectiveModelId}
-        configuredDefaultModel={controller.configuredDefaultModel}
-        isSettingDefaultModel={controller.isSettingDefaultModel}
-        onSelectModelId={controller.selectModelId}
-        onSetDefaultModel={controller.setDefaultModel}
-        tuning={controller.activeTuning}
-        onUpdateTuning={controller.updateTuning}
-        onResetTuning={controller.resetTuning}
-        tools={controller.tools}
-        skills={controller.skills}
-        tokenUsage={controller.activeSession?.tokenUsage}
-        defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
-      />
-
-      <AgentCapabilitiesDrawer
-        isOpen={isCapabilitiesOpen}
-        onClose={() => setIsCapabilitiesOpen(false)}
-        isReadOnly={props.isReadOnly}
-        tuning={controller.activeTuning}
-        onUpdateTuning={controller.updateTuning}
-        tools={controller.tools}
-        skills={controller.skills}
+        isTuningOpen={isTuningOpen}
+        isCapabilitiesOpen={isCapabilitiesOpen}
+        onCloseTuning={() => setIsTuningOpen(false)}
+        onCloseCapabilities={() => setIsCapabilitiesOpen(false)}
       />
     </aside>
   )
