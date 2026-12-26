@@ -27,6 +27,7 @@ import { formatLlmProtocolLabel, normalizeLlmProtocolId } from '../../lib/llm-en
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
+  invalidateModelAndAgentConfigQueries,
   STUDIO_QUERY_KEYS,
 } from '../../lib/rpc-client.ts'
 import { formatLlmErrorMessage, type LlmGatewayConfig } from './llm-rpc.ts'
@@ -34,11 +35,53 @@ import { LlmEmptyState } from './llm-shared.tsx'
 import { useLlmGatewayConfig } from './use-llm-gateway.ts'
 
 const FILTER_ALL = 'all'
+const ALL_FILTER_OPTION_COUNT = 1
 const MIN_PROTOCOL_FILTER_OPTIONS = 2
 const COPY_FEEDBACK_DURATION_MS = 1_500
 const PROTOCOL_FILTER_LAYOUT_GROUP = 'llm-models-protocol-filter'
 const SET_DEFAULT_ERROR_FALLBACK = '设置默认模型失败'
+const ALL_PROTOCOL_FILTER_LABEL = '全部'
+const ALL_SOURCES_OPTION_LABEL = '全部渠道'
+const SEARCH_MODELS_LABEL = '搜索模型或渠道'
+const PROTOCOL_FILTER_ARIA_LABEL = '按协议筛选'
+const SOURCE_FILTER_ARIA_LABEL = '按渠道筛选'
+const SUMMARY_MODELS_LABEL = '可用模型'
+const SUMMARY_SOURCES_LABEL = '模型源'
+const SUMMARY_PROTOCOLS_LABEL = '协议'
+const SUMMARY_DEFAULT_MODEL_LABEL = '默认模型'
+const UNSET_DEFAULT_MODEL_LABEL = '未设置'
+const CLEAR_FILTERS_LABEL = '清除筛选'
+const MANAGE_SOURCES_LABEL = '管理模型源'
+const ADD_SOURCE_LABEL = '添加模型源'
+const EMPTY_FILTERED_TITLE = '没有匹配的模型'
+const EMPTY_NO_MODELS_TITLE = '还没有可用模型'
+const EMPTY_INACTIVE_SOURCES_DESCRIPTION = '模型源尚未启用或未添加模型'
+const DEFAULT_BADGE_LABEL = '默认'
+const SET_DEFAULT_ACTION_LABEL = '设为默认'
+const COPY_MODEL_ID_TITLE = '复制模型标识'
+const CAPABILITY_TOOLS_LABEL = '工具调用'
+const CAPABILITY_VISION_LABEL = '视觉理解'
+const CAPABILITY_REASONING_LABEL = '深度思考'
+const COLUMN_MODEL_LABEL = '模型'
+const COLUMN_SOURCE_LABEL = '渠道'
+const COLUMN_PROTOCOL_LABEL = '协议'
+const COLUMN_CAPABILITIES_LABEL = '能力'
+const COLUMN_ACTIONS_LABEL = '操作'
 const SUMMARY_METRIC_VALUE_CLASS = 'studio-display-title text-2xl tabular-nums'
+const CAPABILITY_ICON_BASE_CLASS = 'inline-flex items-center justify-center'
+const CAPABILITY_ICON_SUPPORTED_CLASS = 'text-[var(--studio-ink-secondary)]'
+const CAPABILITY_ICON_UNSUPPORTED_CLASS = 'text-[var(--studio-ink-faint)] opacity-40'
+
+interface LlmModelsQueryPayload {
+  readonly defaultModel?: string
+  readonly configuredDefaultModel?: string
+}
+
+interface ModelFilterCriteria {
+  readonly searchQuery: string
+  readonly selectedProtocol: string
+  readonly selectedSource: string
+}
 
 /** Props accepted by {@link LlmModelsOverviewPane}. */
 export interface LlmModelsOverviewPaneProps {
@@ -52,6 +95,72 @@ function resolveModelProtocolId(model: ControlPlaneLlmModelItem): string {
   return model.protocolId ? normalizeLlmProtocolId(model.protocolId) : ''
 }
 
+function resolvePersistedDefaultModel(payload: LlmModelsQueryPayload | undefined): string {
+  return payload?.configuredDefaultModel ?? payload?.defaultModel ?? ''
+}
+
+function buildSourceNameByIdMap(
+  sources: LlmGatewayConfig['sources'],
+  models: readonly ControlPlaneLlmModelItem[],
+): ReadonlyMap<string, string> {
+  const namesById = new Map<string, string>()
+  for (const source of sources) {
+    namesById.set(source.sourceId, source.displayName || source.sourceId)
+  }
+  for (const model of models) {
+    if (model.sourceDisplayName && !namesById.has(model.providerId)) {
+      namesById.set(model.providerId, model.sourceDisplayName)
+    }
+  }
+  return namesById
+}
+
+function buildProtocolFilterOptions(
+  models: readonly ControlPlaneLlmModelItem[],
+  customProtocols: LlmGatewayConfig['customProtocols'],
+): readonly StudioSegmentOption<string>[] {
+  const seenProtocolIds = new Set<string>()
+  for (const model of models) {
+    const normalizedProtocolId = resolveModelProtocolId(model)
+    if (normalizedProtocolId) seenProtocolIds.add(normalizedProtocolId)
+  }
+  const options: StudioSegmentOption<string>[] = [
+    { value: FILTER_ALL, label: ALL_PROTOCOL_FILTER_LABEL },
+  ]
+  for (const protocolId of seenProtocolIds) {
+    options.push({
+      value: protocolId,
+      label: formatLlmProtocolLabel(protocolId, customProtocols),
+    })
+  }
+  return options
+}
+
+function filterModelsByCriteria(
+  models: readonly ControlPlaneLlmModelItem[],
+  criteria: ModelFilterCriteria,
+  sourceNameById: ReadonlyMap<string, string>,
+): readonly ControlPlaneLlmModelItem[] {
+  const trimmedKeyword = criteria.searchQuery.trim().toLowerCase()
+  return models.filter((model) => {
+    if (
+      (criteria.selectedProtocol !== FILTER_ALL &&
+        resolveModelProtocolId(model) !== criteria.selectedProtocol) ||
+      (criteria.selectedSource !== FILTER_ALL && model.providerId !== criteria.selectedSource)
+    ) {
+      return false
+    }
+    if (trimmedKeyword.length === 0) return true
+    const sourceLabel = (sourceNameById.get(model.providerId) ?? model.providerId).toLowerCase()
+    return (
+      model.id.toLowerCase().includes(trimmedKeyword) ||
+      model.displayName.toLowerCase().includes(trimmedKeyword) ||
+      model.modelName.toLowerCase().includes(trimmedKeyword) ||
+      sourceLabel.includes(trimmedKeyword)
+    )
+  })
+}
+
 function CapabilityIcon(props: {
   readonly isSupported: boolean
   readonly icon: ComponentType<{ className?: string }>
@@ -59,16 +168,15 @@ function CapabilityIcon(props: {
 }): JSX.Element {
   const Icon = props.icon
   const accessibleLabel = props.isSupported ? props.label : `未标记${props.label}`
+  const toneClass = props.isSupported
+    ? CAPABILITY_ICON_SUPPORTED_CLASS
+    : CAPABILITY_ICON_UNSUPPORTED_CLASS
   return (
     <span
       role="img"
       title={accessibleLabel}
       aria-label={accessibleLabel}
-      className={
-        props.isSupported
-          ? 'inline-flex items-center justify-center text-[var(--studio-ink-secondary)]'
-          : 'inline-flex items-center justify-center text-[var(--studio-ink-faint)] opacity-40'
-      }
+      className={`${CAPABILITY_ICON_BASE_CLASS} ${toneClass}`}
     >
       <Icon className="w-3.5 h-3.5" />
     </span>
@@ -97,20 +205,20 @@ function SummaryStrip(props: {
   const hasDefaultModel = props.defaultModel.trim().length > 0
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-      <SummaryMetricTile label="可用模型">
+      <SummaryMetricTile label={SUMMARY_MODELS_LABEL}>
         <div className={SUMMARY_METRIC_VALUE_CLASS}>{props.modelCount}</div>
       </SummaryMetricTile>
-      <SummaryMetricTile label="模型源">
+      <SummaryMetricTile label={SUMMARY_SOURCES_LABEL}>
         <div className={SUMMARY_METRIC_VALUE_CLASS}>
           {props.totalSourceCount > 0
             ? `${props.enabledSourceCount}/${props.totalSourceCount}`
             : '0'}
         </div>
       </SummaryMetricTile>
-      <SummaryMetricTile label="协议">
+      <SummaryMetricTile label={SUMMARY_PROTOCOLS_LABEL}>
         <div className={SUMMARY_METRIC_VALUE_CLASS}>{props.protocolCount}</div>
       </SummaryMetricTile>
-      <SummaryMetricTile label="默认模型">
+      <SummaryMetricTile label={SUMMARY_DEFAULT_MODEL_LABEL}>
         <div className="flex items-center gap-2 min-w-0 min-h-8">
           {hasDefaultModel ? (
             <span
@@ -122,7 +230,7 @@ function SummaryStrip(props: {
           ) : (
             <span className="inline-flex items-center gap-1.5 text-xs text-[var(--studio-warn)]">
               <LunarDiamondDot tone="warn" />
-              未设置
+              {UNSET_DEFAULT_MODEL_LABEL}
             </span>
           )}
         </div>
@@ -147,10 +255,10 @@ function ModelsToolbar(props: {
         size="sm"
         type="search"
         icon={Search}
-        aria-label="搜索模型或渠道"
+        aria-label={SEARCH_MODELS_LABEL}
         value={props.searchQuery}
         onChange={(event) => props.onSearchChange(event.target.value)}
-        placeholder="搜索模型或渠道"
+        placeholder={SEARCH_MODELS_LABEL}
         wrapperClassName="w-56 max-w-full"
       />
       {props.protocolOptions.length > MIN_PROTOCOL_FILTER_OPTIONS && (
@@ -159,20 +267,20 @@ function ModelsToolbar(props: {
           value={props.selectedProtocol}
           onChange={props.onProtocolChange}
           layoutGroupId={PROTOCOL_FILTER_LAYOUT_GROUP}
-          ariaLabel="按协议筛选"
+          ariaLabel={PROTOCOL_FILTER_ARIA_LABEL}
           size="sm"
           testId="llm-models-protocol-filter"
         />
       )}
       {props.sourceOptions.length > 0 && (
         <StudioSelect
-          aria-label="按渠道筛选"
+          aria-label={SOURCE_FILTER_ARIA_LABEL}
           size="sm"
           value={props.selectedSource}
           onChange={(event) => props.onSourceChange(event.target.value)}
           wrapperClassName="w-40"
         >
-          <option value={FILTER_ALL}>全部渠道</option>
+          <option value={FILTER_ALL}>{ALL_SOURCES_OPTION_LABEL}</option>
           {props.sourceOptions.map((source) => (
             <option key={source.id} value={source.id}>
               {source.label}
@@ -195,14 +303,14 @@ function renderEmptyStateAction(props: {
   if (props.isFilteredEmpty) {
     return (
       <StudioButton variant="ghost" size="sm" onClick={props.onClearFilters}>
-        清除筛选
+        {CLEAR_FILTERS_LABEL}
       </StudioButton>
     )
   }
   if (props.hasSources) {
     return (
       <StudioButton variant="primary" size="md" onClick={props.onNavigateSources}>
-        管理模型源
+        {MANAGE_SOURCES_LABEL}
       </StudioButton>
     )
   }
@@ -214,7 +322,7 @@ function renderEmptyStateAction(props: {
       disabled={props.isReadOnly}
       onClick={props.onRequestAddSource}
     >
-      添加模型源
+      {ADD_SOURCE_LABEL}
     </StudioButton>
   )
 }
@@ -228,10 +336,10 @@ function ModelsEmptyState(props: {
   readonly onRequestAddSource: () => void
 }): JSX.Element {
   const description =
-    !props.isFilteredEmpty && props.hasSources ? '模型源尚未启用或未添加模型' : undefined
+    !props.isFilteredEmpty && props.hasSources ? EMPTY_INACTIVE_SOURCES_DESCRIPTION : undefined
   return (
     <LlmEmptyState
-      title={props.isFilteredEmpty ? '没有匹配的模型' : '还没有可用模型'}
+      title={props.isFilteredEmpty ? EMPTY_FILTERED_TITLE : EMPTY_NO_MODELS_TITLE}
       description={description}
       action={renderEmptyStateAction(props)}
     />
@@ -256,7 +364,7 @@ function ModelRow(props: {
 
   return (
     <StudioTableRow className="group hover:bg-[var(--studio-surface-hover)]">
-      <StudioTableCell>
+      <StudioTableCell align="left">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold text-[var(--studio-ink-primary)] truncate">
@@ -264,7 +372,7 @@ function ModelRow(props: {
             </span>
             {props.isDefault && (
               <span className="inline-flex items-center h-4 px-1.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-pulse-border)] bg-[var(--studio-pulse-soft)] text-[10px] font-medium text-[var(--studio-pulse)]">
-                默认
+                {DEFAULT_BADGE_LABEL}
               </span>
             )}
           </div>
@@ -273,30 +381,37 @@ function ModelRow(props: {
           </div>
         </div>
       </StudioTableCell>
-      <StudioTableCell className="text-xs text-[var(--studio-ink-secondary)] whitespace-nowrap">
+      <StudioTableCell
+        align="center"
+        className="text-xs text-[var(--studio-ink-secondary)] whitespace-nowrap"
+      >
         {sourceName}
       </StudioTableCell>
-      <StudioTableCell className="whitespace-nowrap">
-        <span className="inline-flex items-center h-5 px-2 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-[11px] text-[var(--studio-ink-secondary)]">
+      <StudioTableCell align="center" className="whitespace-nowrap">
+        <span className="inline-flex items-center justify-center h-5 px-2 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-[11px] text-[var(--studio-ink-secondary)]">
           {protocolLabel}
         </span>
       </StudioTableCell>
-      <StudioTableCell className="whitespace-nowrap">
-        <div className="inline-flex items-center gap-2">
+      <StudioTableCell align="center" className="whitespace-nowrap">
+        <div className="inline-flex items-center justify-center gap-2">
           <CapabilityIcon
             isSupported={Boolean(model.supportsTools)}
             icon={Wrench}
-            label="工具调用"
+            label={CAPABILITY_TOOLS_LABEL}
           />
-          <CapabilityIcon isSupported={Boolean(model.supportsVision)} icon={Eye} label="视觉理解" />
+          <CapabilityIcon
+            isSupported={Boolean(model.supportsVision)}
+            icon={Eye}
+            label={CAPABILITY_VISION_LABEL}
+          />
           <CapabilityIcon
             isSupported={Boolean(model.supportsReasoning)}
             icon={Brain}
-            label="深度思考"
+            label={CAPABILITY_REASONING_LABEL}
           />
         </div>
       </StudioTableCell>
-      <StudioTableCell className="text-right whitespace-nowrap">
+      <StudioTableCell align="right" className="whitespace-nowrap">
         <div className="inline-flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           {!props.isDefault && !props.isReadOnly && (
             <StudioButton
@@ -305,7 +420,7 @@ function ModelRow(props: {
               disabled={props.isSettingDefault}
               onClick={() => props.onSetDefault(model)}
             >
-              设为默认
+              {SET_DEFAULT_ACTION_LABEL}
             </StudioButton>
           )}
           <StudioButton
@@ -313,8 +428,8 @@ function ModelRow(props: {
             size="xs"
             isIconOnly
             icon={props.isCopied ? Check : Copy}
-            aria-label={`复制模型标识 ${model.id}`}
-            title="复制模型标识"
+            aria-label={`${COPY_MODEL_ID_TITLE} ${model.id}`}
+            title={COPY_MODEL_ID_TITLE}
             onClick={() => props.onCopyId(model.id)}
           />
         </div>
@@ -339,11 +454,13 @@ function ModelsTable(props: {
       <StudioTable>
         <StudioTableHead>
           <StudioTableRow>
-            <StudioTableHeaderCell>模型</StudioTableHeaderCell>
-            <StudioTableHeaderCell>渠道</StudioTableHeaderCell>
-            <StudioTableHeaderCell>协议</StudioTableHeaderCell>
-            <StudioTableHeaderCell>能力</StudioTableHeaderCell>
-            <StudioTableHeaderCell className="text-right">操作</StudioTableHeaderCell>
+            <StudioTableHeaderCell align="left">{COLUMN_MODEL_LABEL}</StudioTableHeaderCell>
+            <StudioTableHeaderCell align="center">{COLUMN_SOURCE_LABEL}</StudioTableHeaderCell>
+            <StudioTableHeaderCell align="center">{COLUMN_PROTOCOL_LABEL}</StudioTableHeaderCell>
+            <StudioTableHeaderCell align="center">
+              {COLUMN_CAPABILITIES_LABEL}
+            </StudioTableHeaderCell>
+            <StudioTableHeaderCell align="right">{COLUMN_ACTIONS_LABEL}</StudioTableHeaderCell>
           </StudioTableRow>
         </StudioTableHead>
         <StudioTableBody>
@@ -392,8 +509,7 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
     mutationFn: (model: ControlPlaneLlmModelItem) =>
       rpcClient.call('llm/setDefaultModel', { modelId: model.id }),
     onSuccess: (_result, model) => {
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentOnboardingStatus })
+      void invalidateModelAndAgentConfigQueries(queryClient)
       pushToast({
         message: `已将 ${model.displayName || model.id} 设为默认对话模型`,
         tone: 'success',
@@ -408,62 +524,31 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
   })
 
   const models = modelsQuery.data?.items ?? []
-  const defaultModel = modelsQuery.data?.defaultModel ?? ''
+  const persistedDefaultModel = resolvePersistedDefaultModel(modelsQuery.data)
 
-  const sourceNameById = useMemo(() => {
-    const namesById = new Map<string, string>()
-    for (const source of gateway.sources) {
-      namesById.set(source.sourceId, source.displayName || source.sourceId)
-    }
-    for (const model of models) {
-      if (model.sourceDisplayName && !namesById.has(model.providerId)) {
-        namesById.set(model.providerId, model.sourceDisplayName)
-      }
-    }
-    return namesById
-  }, [gateway.sources, models])
+  const sourceNameById = useMemo(
+    () => buildSourceNameByIdMap(gateway.sources, models),
+    [gateway.sources, models],
+  )
+  const protocolOptions = useMemo(
+    () => buildProtocolFilterOptions(models, gateway.customProtocols),
+    [gateway.customProtocols, models],
+  )
+  const sourceOptions = useMemo(
+    () => Array.from(sourceNameById.entries()).map(([id, label]) => ({ id, label })),
+    [sourceNameById],
+  )
+  const filteredModels = useMemo(
+    () =>
+      filterModelsByCriteria(
+        models,
+        { searchQuery, selectedProtocol, selectedSource },
+        sourceNameById,
+      ),
+    [models, searchQuery, selectedProtocol, selectedSource, sourceNameById],
+  )
 
-  const protocolOptions = useMemo<readonly StudioSegmentOption<string>[]>(() => {
-    const seenProtocolIds = new Set<string>()
-    for (const model of models) {
-      const normalized = resolveModelProtocolId(model)
-      if (normalized) seenProtocolIds.add(normalized)
-    }
-    const items: StudioSegmentOption<string>[] = [{ value: FILTER_ALL, label: '全部' }]
-    for (const protocolId of seenProtocolIds) {
-      items.push({
-        value: protocolId,
-        label: formatLlmProtocolLabel(protocolId, gateway.customProtocols),
-      })
-    }
-    return items
-  }, [gateway.customProtocols, models])
-
-  const sourceOptions = useMemo(() => {
-    return Array.from(sourceNameById.entries()).map(([id, label]) => ({ id, label }))
-  }, [sourceNameById])
-
-  const filteredModels = useMemo(() => {
-    const trimmedKeyword = searchQuery.trim().toLowerCase()
-    return models.filter((model) => {
-      if (
-        (selectedProtocol !== FILTER_ALL && resolveModelProtocolId(model) !== selectedProtocol) ||
-        (selectedSource !== FILTER_ALL && model.providerId !== selectedSource)
-      ) {
-        return false
-      }
-      if (trimmedKeyword.length === 0) return true
-      const sourceLabel = (sourceNameById.get(model.providerId) ?? model.providerId).toLowerCase()
-      return (
-        model.id.toLowerCase().includes(trimmedKeyword) ||
-        model.displayName.toLowerCase().includes(trimmedKeyword) ||
-        model.modelName.toLowerCase().includes(trimmedKeyword) ||
-        sourceLabel.includes(trimmedKeyword)
-      )
-    })
-  }, [models, searchQuery, selectedProtocol, selectedSource, sourceNameById])
-
-  const distinctProtocolCount = protocolOptions.length - 1
+  const distinctProtocolCount = protocolOptions.length - ALL_FILTER_OPTION_COUNT
   const enabledSourceCount = gateway.sources.filter((source) => source.enabled !== false).length
 
   const handleCopyModelId = (modelId: string): void => {
@@ -473,7 +558,9 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
     setCopiedModelId(modelId)
     pushToast({ message: `已复制 ${modelId}`, tone: 'info' })
     window.setTimeout(() => {
-      setCopiedModelId((prev) => (prev === modelId ? null : prev))
+      setCopiedModelId((previousCopiedId) =>
+        previousCopiedId === modelId ? null : previousCopiedId,
+      )
     }, COPY_FEEDBACK_DURATION_MS)
   }
 
@@ -490,7 +577,7 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
         enabledSourceCount={enabledSourceCount}
         totalSourceCount={gateway.sources.length}
         protocolCount={distinctProtocolCount}
-        defaultModel={defaultModel}
+        defaultModel={persistedDefaultModel}
       />
 
       {models.length > 0 && (
@@ -520,11 +607,11 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
           models={filteredModels}
           gateway={gateway}
           sourceNameById={sourceNameById}
-          defaultModel={defaultModel}
+          defaultModel={persistedDefaultModel}
           copiedModelId={copiedModelId}
           isReadOnly={isReadOnly}
           isSettingDefault={setDefaultMutation.isPending}
-          onSetDefault={(target) => setDefaultMutation.mutate(target)}
+          onSetDefault={(selectedModel) => setDefaultMutation.mutate(selectedModel)}
           onCopyId={handleCopyModelId}
         />
       )}

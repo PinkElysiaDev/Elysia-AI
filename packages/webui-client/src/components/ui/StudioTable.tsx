@@ -7,6 +7,26 @@ import type {
 } from 'react'
 import { joinClassNames } from './ui-helpers.ts'
 
+/** Horizontal text alignment options supported by {@link StudioTableHeaderCell} and {@link StudioTableCell}. */
+export type StudioTableAlign = 'left' | 'center' | 'right'
+
+const DEFAULT_HEADER_CELL_SCOPE = 'col'
+const EXPLICIT_ALIGN_CLASS_PATTERN = /\btext-(?:left|center|right)\b/
+const TABLE_ALIGN_CLASS: Readonly<Record<StudioTableAlign, string>> = {
+  left: 'text-left',
+  center: 'text-center',
+  right: 'text-right',
+}
+
+function resolveTableAlignClass(
+  align: StudioTableAlign | undefined,
+  className: string | undefined,
+): string | undefined {
+  if (align !== undefined) return TABLE_ALIGN_CLASS[align]
+  if (className !== undefined && EXPLICIT_ALIGN_CLASS_PATTERN.test(className)) return undefined
+  return TABLE_ALIGN_CLASS.left
+}
+
 /** Props accepted by {@link StudioTable}. */
 export interface StudioTableProps extends TableHTMLAttributes<HTMLTableElement> {
   readonly wrapperClassName?: string
@@ -47,17 +67,21 @@ export function StudioTableHead(props: StudioTableHeadProps): JSX.Element {
 }
 
 /** Props accepted by {@link StudioTableHeaderCell}. */
-export type StudioTableHeaderCellProps = ThHTMLAttributes<HTMLTableCellElement>
+export interface StudioTableHeaderCellProps extends ThHTMLAttributes<HTMLTableCellElement> {
+  /** Explicit horizontal alignment overriding the default left alignment. */
+  readonly align?: StudioTableAlign
+}
 
 /** Classical overline column header cell for {@link StudioTable}. */
 export function StudioTableHeaderCell(props: StudioTableHeaderCellProps): JSX.Element {
-  const { className, scope = 'col', ...cellProps } = props
+  const { align, className, scope = DEFAULT_HEADER_CELL_SCOPE, ...cellProps } = props
   return (
     <th
       {...cellProps}
       scope={scope}
       className={joinClassNames(
-        'studio-overline px-4 py-3 text-left font-semibold whitespace-nowrap',
+        'studio-overline px-4 py-3 font-semibold whitespace-nowrap',
+        resolveTableAlignClass(align, className),
         className,
       )}
     />
@@ -100,15 +124,22 @@ export function StudioTableRow(props: StudioTableRowProps): JSX.Element {
 }
 
 /** Props accepted by {@link StudioTableCell}. */
-export type StudioTableCellProps = TdHTMLAttributes<HTMLTableCellElement>
+export interface StudioTableCellProps extends TdHTMLAttributes<HTMLTableCellElement> {
+  /** Explicit horizontal alignment overriding the default left alignment. */
+  readonly align?: StudioTableAlign
+}
 
 /** Spacious data cell for {@link StudioTable}. */
 export function StudioTableCell(props: StudioTableCellProps): JSX.Element {
-  const { className, ...cellProps } = props
+  const { align, className, ...cellProps } = props
   return (
     <td
       {...cellProps}
-      className={joinClassNames('px-4 py-3 align-middle text-[13px] leading-relaxed', className)}
+      className={joinClassNames(
+        'px-4 py-3 align-middle text-[13px] leading-relaxed',
+        resolveTableAlignClass(align, className),
+        className,
+      )}
     />
   )
 }
