@@ -1,6 +1,7 @@
 /**
  * Controlled `bot.*` Agent toolset (`@elysia-ai/bot-agent`):
- * - `bot.send_image`, `bot.send_file`, `bot.add_reaction`, `bot.fetch_history`.
+ * - `bot.send_message`, `bot.list_channels`, `bot.send_image`, `bot.send_file`,
+ *   `bot.add_reaction`, `bot.fetch_history`.
  * - Every tool declares explicit `riskLevel` and `requiredCapabilities`, routes all
  *   outbound sends through `ctx.runtime.send` + `ChannelRateLimiter` (triggering
  *   `runtime/before-send`), enforces G2 `require-approval` on cross-channel broadcasts,
@@ -11,6 +12,7 @@ import { isIP } from 'node:net'
 import {
   AgentEventName,
   ToolApprovalPolicy,
+  ToolCategory,
   type ToolEntry,
   ToolErrorCode,
   type ToolExecutionContext,
@@ -53,6 +55,12 @@ export const BOT_ADD_REACTION_TOOL_NAME = 'bot.add_reaction' as const
 /** Canonical registered tool name for reading recent messages from the active channel. */
 export const BOT_FETCH_HISTORY_TOOL_NAME = 'bot.fetch_history' as const
 
+/** Canonical registered tool name for sending proactive text/Markdown messages through `ctx.runtime.send`. */
+export const BOT_SEND_MESSAGE_TOOL_NAME = 'bot.send_message' as const
+
+/** Canonical registered tool name for listing active bots and known channel targets. */
+export const BOT_LIST_CHANNELS_TOOL_NAME = 'bot.list_channels' as const
+
 /** Permission capability required by {@link BOT_SEND_IMAGE_TOOL_NAME}. */
 export const BOT_MEDIA_SEND_CAPABILITY = 'bot:media.send' as const
 
@@ -65,18 +73,38 @@ export const BOT_REACTION_ADD_CAPABILITY = 'bot:reaction.add' as const
 /** Permission capability required by {@link BOT_FETCH_HISTORY_TOOL_NAME}. */
 export const BOT_HISTORY_READ_CAPABILITY = 'bot:history.read' as const
 
+/** Permission capability required by {@link BOT_SEND_MESSAGE_TOOL_NAME}. */
+export const BOT_MESSAGE_SEND_CAPABILITY = 'bot:message.send' as const
+
+/** Permission capability required by {@link BOT_LIST_CHANNELS_TOOL_NAME}. */
+export const BOT_CHANNELS_READ_CAPABILITY = 'bot:channels.read' as const
+
 /** Default number of historical messages returned by {@link BOT_FETCH_HISTORY_TOOL_NAME}. */
 export const DEFAULT_FETCH_HISTORY_LIMIT = 20
 
 /** Hard ceiling on historical messages returned by {@link BOT_FETCH_HISTORY_TOOL_NAME}. */
 export const MAX_FETCH_HISTORY_LIMIT = 50
 
+/** Default number of channels returned by {@link BOT_LIST_CHANNELS_TOOL_NAME}. */
+export const DEFAULT_LIST_CHANNELS_LIMIT = 50
+
+/** Hard ceiling on channels returned by {@link BOT_LIST_CHANNELS_TOOL_NAME}. */
+export const MAX_LIST_CHANNELS_LIMIT = 200
+
 const MIN_NON_EMPTY_LENGTH = 1
 const BOT_TOOLS_TAG = 'bot'
+const DB_SERVICE_KEY = 'db'
+const CHANNELS_TABLE_NAME = 'channels'
+const DEFAULT_CHANNEL_TYPE = 'group'
+const DIRECT_CHANNEL_TYPE = 'direct'
+const OUTBOUND_KIND_IMAGE = 'image' as const
+const OUTBOUND_KIND_FILE = 'file' as const
+const OUTBOUND_KIND_MESSAGE = 'message' as const
 const CROSS_CHANNEL_APPROVAL_REASON =
   'Cross-channel outbound bot action requires explicit human approval'
 
 const CROSS_CHANNEL_GUARDED_TOOLS: ReadonlySet<string> = new Set([
+  BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_SEND_IMAGE_TOOL_NAME,
   BOT_SEND_FILE_TOOL_NAME,
   BOT_ADD_REACTION_TOOL_NAME,
@@ -136,6 +164,27 @@ export const BotFetchHistoryInputSchema = z
   })
   .strict()
 
+/** Zod v4 input schema validated by `bot.send_message`. */
+export const BotSendMessageInputSchema = z
+  .object({
+    text: z.string().trim().min(MIN_NON_EMPTY_LENGTH),
+    target: ChannelTargetOverrideSchema.optional(),
+  })
+  .strict()
+
+/** Zod v4 input schema validated by `bot.list_channels`. */
+export const BotListChannelsInputSchema = z
+  .object({
+    platform: z.string().trim().min(MIN_NON_EMPTY_LENGTH).optional(),
+    limit: z
+      .number()
+      .int()
+      .min(MIN_NON_EMPTY_LENGTH)
+      .max(MAX_LIST_CHANNELS_LIMIT)
+      .default(DEFAULT_LIST_CHANNELS_LIMIT),
+  })
+  .strict()
+
 /** Parsed input type for `bot.send_image`. */
 export type BotSendImageInput = z.infer<typeof BotSendImageInputSchema>
 
@@ -147,6 +196,12 @@ export type BotAddReactionInput = z.infer<typeof BotAddReactionInputSchema>
 
 /** Parsed input type for `bot.fetch_history`. */
 export type BotFetchHistoryInput = z.infer<typeof BotFetchHistoryInputSchema>
+
+/** Parsed input type for `bot.send_message`. */
+export type BotSendMessageInput = z.infer<typeof BotSendMessageInputSchema>
+
+/** Parsed input type for `bot.list_channels`. */
+export type BotListChannelsInput = z.infer<typeof BotListChannelsInputSchema>
 
 /**
  * Construction options accepted by {@link registerBotControlTools}.
@@ -220,18 +275,22 @@ async function resolveOutboundTarget(
   return resolveOriginChannelTarget(ctx, runCtx.sessionId, metadata)
 }
 
-async function sendMediaThroughRuntime(params: {
+async function sendOutboundThroughRuntime(params: {
   readonly ctx: Context
   readonly rateLimiter: ChannelRateLimiter
   readonly target: ChannelTarget
-  readonly elements: readonly Element[]
+  readonly content: string | readonly Element[]
   readonly runCtx: ToolRunContext
-  readonly mediaKind: 'image' | 'file'
+  readonly outboundKind:
+    | typeof OUTBOUND_KIND_IMAGE
+    | typeof OUTBOUND_KIND_FILE
+    | typeof OUTBOUND_KIND_MESSAGE
+  readonly includeBotIdInMetadata?: boolean
 }): Promise<ToolExecutionResult> {
   const sendOutcome = await params.rateLimiter.schedule(
     params.target,
     () =>
-      params.ctx.runtime.send(params.target, params.elements, {
+      params.ctx.runtime.send(params.target, params.content, {
         sessionId: params.runCtx.sessionId,
         signal: params.runCtx.signal,
       }),
@@ -241,21 +300,67 @@ async function sendMediaThroughRuntime(params: {
   if (sendOutcome.cancelled) {
     return buildTextToolResult(
       false,
-      `Outbound ${params.mediaKind} delivery was cancelled by runtime/before-send (${sendOutcome.reason ?? 'cancelled'})`,
+      `Outbound ${params.outboundKind} delivery was cancelled by runtime/before-send (${sendOutcome.reason ?? 'cancelled'})`,
       { errorCode: ToolErrorCode.EXECUTION_FAILED },
     )
   }
   return buildTextToolResult(
     true,
-    `Sent ${params.mediaKind} to ${params.target.platform}:${params.target.channelId} (${String(sendOutcome.messageIds.length)} message(s)).`,
+    `Sent ${params.outboundKind} to ${params.target.platform}:${params.target.channelId} (${String(sendOutcome.messageIds.length)} message(s)).`,
     {
       metadata: Object.freeze({
         messageIds: sendOutcome.messageIds,
         platform: params.target.platform,
+        ...(params.includeBotIdInMetadata === true ? { botId: params.target.botId } : {}),
         channelId: params.target.channelId,
       }),
     },
   )
+}
+
+async function executeMediaSend(params: {
+  readonly options: BotControlToolsOptions
+  readonly callMetadata: ActiveCallMetadataMap
+  readonly toolName: string
+  readonly mediaKind: typeof OUTBOUND_KIND_IMAGE | typeof OUTBOUND_KIND_FILE
+  readonly src: string
+  readonly caption: string | undefined
+  readonly targetOverride: ChannelTarget | undefined
+  readonly buildPrimaryElement: () => Element
+  readonly runCtx: ToolRunContext
+}): Promise<ToolExecutionResult> {
+  params.runCtx.signal.throwIfAborted()
+  const target = await resolveOutboundTarget(
+    params.options.ctx,
+    params.runCtx,
+    params.callMetadata,
+    params.targetOverride,
+  )
+  if (target === null) {
+    return buildTextToolResult(
+      false,
+      `No destination channel target available for ${params.toolName}`,
+      {
+        errorCode: ToolErrorCode.EXECUTION_FAILED,
+      },
+    )
+  }
+  const uriError = validateBotMediaSourceUri(params.src)
+  if (uriError !== null) {
+    return buildTextToolResult(false, uriError, { errorCode: ToolErrorCode.GUARD_DENIED })
+  }
+  const elements: Element[] = [params.buildPrimaryElement()]
+  if (params.caption && params.caption.trim().length > 0) {
+    elements.push(h.text(params.caption.trim()))
+  }
+  return sendOutboundThroughRuntime({
+    ctx: params.options.ctx,
+    rateLimiter: params.options.rateLimiter,
+    target,
+    content: elements,
+    runCtx: params.runCtx,
+    outboundKind: params.mediaKind,
+  })
 }
 
 const INTERNAL_MEDIA_TOKEN_PATTERN = /^[A-Za-z0-9._-]+$/
@@ -309,36 +414,20 @@ function createSendImageTool(
     requiredCapabilities: Object.freeze([BOT_MEDIA_SEND_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.AUTO,
     deferred: options.isDeferred === true,
+    category: ToolCategory.IM,
     tags: Object.freeze([BOT_TOOLS_TAG, 'media', 'outbound']),
-    async execute(input, runCtx): Promise<ToolExecutionResult> {
-      runCtx.signal.throwIfAborted()
-      const target = await resolveOutboundTarget(options.ctx, runCtx, callMetadata, input.target)
-      if (target === null) {
-        return buildTextToolResult(
-          false,
-          'No destination channel target available for bot.send_image',
-          {
-            errorCode: ToolErrorCode.EXECUTION_FAILED,
-          },
-        )
-      }
-      const uriError = validateBotMediaSourceUri(input.src)
-      if (uriError !== null) {
-        return buildTextToolResult(false, uriError, { errorCode: ToolErrorCode.GUARD_DENIED })
-      }
-      const elements: Element[] = [h.image(input.src, { alt: input.alt })]
-      if (input.caption && input.caption.trim().length > 0) {
-        elements.push(h.text(input.caption.trim()))
-      }
-      return sendMediaThroughRuntime({
-        ctx: options.ctx,
-        rateLimiter: options.rateLimiter,
-        target,
-        elements,
+    execute: (input, runCtx) =>
+      executeMediaSend({
+        options,
+        callMetadata,
+        toolName: BOT_SEND_IMAGE_TOOL_NAME,
+        mediaKind: OUTBOUND_KIND_IMAGE,
+        src: input.src,
+        caption: input.caption,
+        targetOverride: input.target,
+        buildPrimaryElement: () => h.image(input.src, { alt: input.alt }),
         runCtx,
-        mediaKind: 'image',
-      })
-    },
+      }),
   }
 }
 
@@ -358,36 +447,20 @@ function createSendFileTool(
     requiredCapabilities: Object.freeze([BOT_FILE_SEND_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.AUTO,
     deferred: options.isDeferred === true,
+    category: ToolCategory.IM,
     tags: Object.freeze([BOT_TOOLS_TAG, 'file', 'outbound']),
-    async execute(input, runCtx): Promise<ToolExecutionResult> {
-      runCtx.signal.throwIfAborted()
-      const target = await resolveOutboundTarget(options.ctx, runCtx, callMetadata, input.target)
-      if (target === null) {
-        return buildTextToolResult(
-          false,
-          'No destination channel target available for bot.send_file',
-          {
-            errorCode: ToolErrorCode.EXECUTION_FAILED,
-          },
-        )
-      }
-      const uriError = validateBotMediaSourceUri(input.src)
-      if (uriError !== null) {
-        return buildTextToolResult(false, uriError, { errorCode: ToolErrorCode.GUARD_DENIED })
-      }
-      const elements: Element[] = [h.file(input.src, input.filename, { mime: input.mime })]
-      if (input.caption && input.caption.trim().length > 0) {
-        elements.push(h.text(input.caption.trim()))
-      }
-      return sendMediaThroughRuntime({
-        ctx: options.ctx,
-        rateLimiter: options.rateLimiter,
-        target,
-        elements,
+    execute: (input, runCtx) =>
+      executeMediaSend({
+        options,
+        callMetadata,
+        toolName: BOT_SEND_FILE_TOOL_NAME,
+        mediaKind: OUTBOUND_KIND_FILE,
+        src: input.src,
+        caption: input.caption,
+        targetOverride: input.target,
+        buildPrimaryElement: () => h.file(input.src, input.filename, { mime: input.mime }),
         runCtx,
-        mediaKind: 'file',
-      })
-    },
+      }),
   }
 }
 
@@ -446,6 +519,7 @@ function createAddReactionTool(
     requiredCapabilities: Object.freeze([BOT_REACTION_ADD_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.NEVER,
     deferred: options.isDeferred === true,
+    category: ToolCategory.IM,
     tags: Object.freeze([BOT_TOOLS_TAG, 'reaction']),
     execute: (input, runCtx) => executeAddReaction(options, callMetadata, input, runCtx),
   }
@@ -531,6 +605,7 @@ function createFetchHistoryTool(
     requiredCapabilities: Object.freeze([BOT_HISTORY_READ_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.NEVER,
     deferred: options.isDeferred === true,
+    category: ToolCategory.IM,
     tags: Object.freeze([BOT_TOOLS_TAG, 'history', 'read-only']),
     async execute(input, runCtx): Promise<ToolExecutionResult> {
       runCtx.signal.throwIfAborted()
@@ -595,11 +670,185 @@ async function guardCrossChannelBotTools(
   }
 }
 
+interface OptionalChannelsQueryLike {
+  where(column: string, op: '=', value: string): OptionalChannelsQueryLike
+  orderBy(
+    column: string,
+    direction: 'desc',
+  ): {
+    limit(limit: number): {
+      execute(): Promise<readonly Readonly<Record<string, unknown>>[]>
+    }
+  }
+}
+
+interface OptionalChannelsDbLike {
+  readonly kysely: {
+    selectFrom(table: string): {
+      selectAll(): OptionalChannelsQueryLike
+    }
+  }
+}
+
+interface OptionalRawBotRecord {
+  readonly platform: string
+  readonly selfId?: string
+  readonly botId?: string
+  readonly status?: string
+  readonly user?: { readonly name?: string; readonly nick?: string }
+}
+
+interface OptionalBotListItem {
+  readonly platform: string
+  readonly botId: string
+  readonly status?: string
+  readonly selfName?: string
+}
+
+function mapOptionalBotListItem(bot: OptionalRawBotRecord): OptionalBotListItem {
+  const selfName = bot.user?.nick ?? bot.user?.name
+  return {
+    platform: bot.platform,
+    botId: bot.botId ?? bot.selfId ?? '',
+    ...(bot.status !== undefined ? { status: bot.status } : {}),
+    ...(selfName !== undefined ? { selfName } : {}),
+  }
+}
+
+function readActiveBots(ctx: Context, platformFilter: string | undefined): OptionalBotListItem[] {
+  const protocol = ctx.protocol as
+    | { listBots?(filter?: { readonly platform?: string }): readonly OptionalRawBotRecord[] }
+    | undefined
+  if (typeof protocol?.listBots === 'function') {
+    return protocol
+      .listBots(platformFilter !== undefined ? { platform: platformFilter } : undefined)
+      .map(mapOptionalBotListItem)
+  }
+
+  const runtimeBots = (
+    ctx.runtime as unknown as { readonly bots?: readonly OptionalRawBotRecord[] }
+  )?.bots
+  if (!Array.isArray(runtimeBots)) return []
+  return runtimeBots
+    .filter((bot) => platformFilter === undefined || bot.platform === platformFilter)
+    .map(mapOptionalBotListItem)
+}
+
+async function readKnownChannelsFromDb(
+  ctx: Context,
+  input: BotListChannelsInput,
+): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  const db = ctx.get(DB_SERVICE_KEY, true) as OptionalChannelsDbLike | undefined
+  if (db === undefined || typeof db.kysely?.selectFrom !== 'function') {
+    return []
+  }
+  const baseQuery = db.kysely.selectFrom(CHANNELS_TABLE_NAME).selectAll()
+  const filteredQuery =
+    input.platform !== undefined ? baseQuery.where('platform', '=', input.platform) : baseQuery
+  const rows = await filteredQuery.orderBy('updated_at', 'desc').limit(input.limit).execute()
+  return rows.map((row) => ({
+    platform: String(row.platform ?? ''),
+    channelId: String(row.channel_id ?? ''),
+    guildId: typeof row.guild_id === 'string' ? row.guild_id : null,
+    type: String(row.type ?? DEFAULT_CHANNEL_TYPE),
+    name: String(row.name ?? ''),
+    isDirect: row.type === DIRECT_CHANNEL_TYPE,
+    primaryBotId: typeof row.primary_bot_id === 'string' ? row.primary_bot_id : null,
+  }))
+}
+
+function createSendMessageTool(
+  options: BotControlToolsOptions,
+  callMetadata: ActiveCallMetadataMap,
+): ToolEntry<BotSendMessageInput> {
+  return {
+    name: BOT_SEND_MESSAGE_TOOL_NAME,
+    description:
+      'Send a text or Markdown message to the current authorized channel or an explicit target channel through runtime outbound moderation and rate limiting. Cross-channel targets require approval.',
+    guidance:
+      'Only call bot.send_message when proactively pushing a message to a specific IM channel; normal replies in the current turn do not need it.',
+    inputSchema: BotSendMessageInputSchema,
+    readOnly: false,
+    destructive: false,
+    concurrencySafe: false,
+    riskLevel: ToolRiskLevel.MEDIUM,
+    requiredCapabilities: Object.freeze([BOT_MESSAGE_SEND_CAPABILITY]),
+    needsApproval: ToolApprovalPolicy.AUTO,
+    deferred: options.isDeferred === true,
+    category: ToolCategory.IM,
+    tags: Object.freeze([BOT_TOOLS_TAG, 'message', 'outbound']),
+    async execute(input, runCtx): Promise<ToolExecutionResult> {
+      runCtx.signal.throwIfAborted()
+      const target = await resolveOutboundTarget(options.ctx, runCtx, callMetadata, input.target)
+      if (target === null) {
+        return buildTextToolResult(
+          false,
+          'No destination channel target available for bot.send_message',
+          { errorCode: ToolErrorCode.EXECUTION_FAILED },
+        )
+      }
+      return sendOutboundThroughRuntime({
+        ctx: options.ctx,
+        rateLimiter: options.rateLimiter,
+        target,
+        content: input.text,
+        runCtx,
+        outboundKind: OUTBOUND_KIND_MESSAGE,
+        includeBotIdInMetadata: true,
+      })
+    },
+  }
+}
+
+function createListChannelsTool(options: BotControlToolsOptions): ToolEntry<BotListChannelsInput> {
+  return {
+    name: BOT_LIST_CHANNELS_TOOL_NAME,
+    description:
+      'List active platform bots and known channel targets (read-only) so you can discover valid { platform, botId, channelId } targets for bot.send_message.',
+    inputSchema: BotListChannelsInputSchema,
+    readOnly: true,
+    destructive: false,
+    concurrencySafe: true,
+    riskLevel: ToolRiskLevel.LOW,
+    requiredCapabilities: Object.freeze([BOT_CHANNELS_READ_CAPABILITY]),
+    needsApproval: ToolApprovalPolicy.NEVER,
+    deferred: options.isDeferred === true,
+    category: ToolCategory.IM,
+    tags: Object.freeze([BOT_TOOLS_TAG, 'channels', 'read-only']),
+    async execute(input, runCtx): Promise<ToolExecutionResult> {
+      runCtx.signal.throwIfAborted()
+      const bots = readActiveBots(options.ctx, input.platform)
+      const channels = await readKnownChannelsFromDb(options.ctx, input)
+      runCtx.signal.throwIfAborted()
+      const payload = Object.freeze({
+        bots,
+        channels,
+      })
+      return buildTextToolResult(true, JSON.stringify(payload), {
+        metadata: Object.freeze({
+          botCount: bots.length,
+          channelCount: channels.length,
+        }),
+      })
+    },
+  }
+}
+
 function registerBotCapabilities(ctx: Context): Disposable[] {
   if (typeof ctx.permissions.registerCapability !== 'function') {
     return []
   }
   return [
+    ctx.permissions.registerCapability({
+      id: BOT_MESSAGE_SEND_CAPABILITY,
+      description: 'Send text or Markdown messages via controlled bot.send_message tool',
+      defaultTier: DefaultTier.ADMIN,
+    }),
+    ctx.permissions.registerCapability({
+      id: BOT_CHANNELS_READ_CAPABILITY,
+      description: 'List active bots and known channels via read-only bot.list_channels tool',
+      defaultTier: DefaultTier.ADMIN,
+    }),
     ctx.permissions.registerCapability({
       id: BOT_MEDIA_SEND_CAPABILITY,
       description: 'Send images via controlled bot.send_image tool',
@@ -624,9 +873,9 @@ function registerBotCapabilities(ctx: Context): Disposable[] {
 }
 
 /**
- * Register the controlled `bot.*` toolset (`bot.send_image`, `bot.send_file`,
- * `bot.add_reaction`, `bot.fetch_history`), their permission capabilities, and the
- * cross-channel broadcast approval escalation guard onto `ctx.agent`.
+ * Register the controlled `bot.*` toolset (`bot.send_message`, `bot.list_channels`,
+ * `bot.send_image`, `bot.send_file`, `bot.add_reaction`, `bot.fetch_history`), their
+ * permission capabilities, and the cross-channel broadcast approval escalation guard onto `ctx.agent`.
  *
  * @param options - Context, shared channel rate limiter, ambient buffer, and visibility options.
  * @returns Idempotent {@link Disposable} tearing down tools, guard, and capabilities in reverse order.
@@ -651,6 +900,8 @@ export function registerBotControlTools(options: BotControlToolsOptions): Dispos
 
   if (typeof options.ctx.agent.registerTool === 'function') {
     disposers.push(
+      options.ctx.agent.registerTool(createSendMessageTool(options, activeCallMetadata)),
+      options.ctx.agent.registerTool(createListChannelsTool(options)),
       options.ctx.agent.registerTool(createSendImageTool(options, activeCallMetadata)),
       options.ctx.agent.registerTool(createSendFileTool(options, activeCallMetadata)),
       options.ctx.agent.registerTool(createAddReactionTool(options, activeCallMetadata)),

@@ -30,6 +30,7 @@ import {
   SUBAGENT_FORK_CAPABILITY,
   SUBAGENT_SPAWN_CAPABILITY,
   SUBAGENT_STATUS_CAPABILITY,
+  ToolCategory,
   ToolErrorCode,
   type ToolExecutionContext,
   type ToolFilterContext,
@@ -144,6 +145,13 @@ const DEFAULT_IMAGE_MIME_TYPE = 'image/png'
 const DEFAULT_BINARY_MIME_TYPE = 'application/octet-stream'
 const FUSION_ALLOWED_TOOLS_METADATA_KEY = 'fusionAllowedTools'
 const FUSION_ROLES_METADATA_KEY = 'fusionRoles'
+const IM_PERSONA_PROFILE_ID = 'im:persona'
+const IM_PERSONA_PROFILE_DISPLAY_NAME = 'IM 角色对话'
+const IM_PERSONA_PROFILE_DESCRIPTION = '面向 IM 私聊与群聊场景的纯净角色对话配置'
+const IM_PERSONA_DENIED_CATEGORIES: readonly ToolCategory[] = Object.freeze([
+  ToolCategory.HARNESS,
+  ToolCategory.SUPER_AGENT,
+])
 const MEMORY_CONTEXT_OPEN_TAG = '<memory-context>'
 const STREAM_DRAIN_TIMEOUT_MS = 3_000
 const MAX_TRACKED_SESSIONS = 1_024
@@ -839,6 +847,10 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     if (typeof this.serviceCtx.permissions.registerCapability === 'function') {
       disposers.push(...this.registerBuiltinAgentCapabilities())
     }
+    const disposeImProfile = this.registerImPersonaProfile()
+    if (disposeImProfile !== null) {
+      disposers.push(disposeImProfile)
+    }
     disposers.push(
       this.serviceCtx.on(AgentEventName.TOOLS_PRE_EXECUTE, (toolCtx, next) =>
         this.guardToolPreExecute(toolCtx, next),
@@ -874,6 +886,29 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         dispose()
       }
     }
+  }
+
+  private registerImPersonaProfile(): Disposable | null {
+    if (typeof this.serviceCtx.agent.registerProfile !== 'function') {
+      return null
+    }
+    return this.serviceCtx.agent.registerProfile({
+      id: IM_PERSONA_PROFILE_ID,
+      displayName: IM_PERSONA_PROFILE_DISPLAY_NAME,
+      description: IM_PERSONA_PROFILE_DESCRIPTION,
+      isExclusivePersona: true,
+      shouldIncludeRuntimeContext: false,
+      shouldAutoRecallMemory: true,
+      resolveToolPolicy: (resolveCtx) => {
+        const explicitAllowed = extractStringArrayMetadata(
+          resolveCtx.metadata,
+          FUSION_ALLOWED_TOOLS_METADATA_KEY,
+        )
+        return explicitAllowed !== undefined
+          ? {}
+          : { deniedCategories: IM_PERSONA_DENIED_CATEGORIES }
+      },
+    })
   }
 
   private registerBuiltinAgentCapabilities(): readonly Disposable[] {
@@ -1323,6 +1358,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         content: contentBlocks,
         principal: latest.principalRef,
         inboxMode,
+        profileId: IM_PERSONA_PROFILE_ID,
         modelId: latest.profile.modelId,
         ...(trimmedSystemPrompt !== undefined && trimmedSystemPrompt.length > 0
           ? { systemSections: [trimmedSystemPrompt] }
