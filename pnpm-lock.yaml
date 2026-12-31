@@ -43,12 +43,18 @@ importers:
       '@elysia-ai/plugin-database':
         specifier: workspace:*
         version: link:plugins/plugin-database
+      '@elysia-ai/plugin-harness':
+        specifier: workspace:*
+        version: link:plugins/plugin-harness
       '@elysia-ai/plugin-llm':
         specifier: workspace:*
         version: link:plugins/plugin-llm
       '@elysia-ai/plugin-runtime':
         specifier: workspace:*
         version: link:plugins/plugin-runtime
+      '@elysia-ai/plugin-super-agent':
+        specifier: workspace:*
+        version: link:plugins/plugin-super-agent
       '@elysia-ai/plugin-webui':
         specifier: workspace:*
         version: link:plugins/plugin-webui
@@ -130,12 +136,18 @@ importers:
       '@elysia-ai/plugin-database':
         specifier: file:../../plugins/plugin-database
         version: link:../../plugins/plugin-database
+      '@elysia-ai/plugin-harness':
+        specifier: file:../../plugins/plugin-harness
+        version: link:../../plugins/plugin-harness
       '@elysia-ai/plugin-llm':
         specifier: file:../../plugins/plugin-llm
         version: link:../../plugins/plugin-llm
       '@elysia-ai/plugin-runtime':
         specifier: file:../../plugins/plugin-runtime
         version: link:../../plugins/plugin-runtime
+      '@elysia-ai/plugin-super-agent':
+        specifier: file:../../plugins/plugin-super-agent
+        version: link:../../plugins/plugin-super-agent
       '@elysia-ai/plugin-webui':
         specifier: file:../../plugins/plugin-webui
         version: link:../../plugins/plugin-webui
@@ -438,6 +450,21 @@ importers:
         specifier: file:../../packages/kernel
         version: link:../../packages/kernel
 
+  plugins/plugin-harness:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: file:../../packages/agent
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+      '@elysia-ai/runtime':
+        specifier: file:../../packages/runtime
+        version: link:../../packages/runtime
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
   plugins/plugin-llm:
     dependencies:
       '@elysia-ai/agent':
@@ -479,6 +506,24 @@ importers:
       '@elysia-ai/runtime':
         specifier: file:../../packages/runtime
         version: link:../../packages/runtime
+
+  plugins/plugin-super-agent:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: file:../../packages/agent
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: file:../../packages/protocol
+        version: link:../../packages/protocol
+      '@elysia-ai/runtime':
+        specifier: file:../../packages/runtime
+        version: link:../../packages/runtime
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   plugins/plugin-webui:
     dependencies:

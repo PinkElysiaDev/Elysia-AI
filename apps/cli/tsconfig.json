@@ -20,6 +20,8 @@
     { "path": "../../plugins/plugin-runtime" },
     { "path": "../../plugins/plugin-agent" },
     { "path": "../../plugins/plugin-bot-agent" },
-    { "path": "../../plugins/plugin-llm" }
+    { "path": "../../plugins/plugin-llm" },
+    { "path": "../../plugins/plugin-harness" },
+    { "path": "../../plugins/plugin-super-agent" }
   ]
 }

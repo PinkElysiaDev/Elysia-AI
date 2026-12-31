@@ -21,6 +21,8 @@
     { "path": "./packages/protocol-custom" },
     { "path": "./packages/_test-utils" },
     { "path": "./plugins/plugin-llm" },
+    { "path": "./plugins/plugin-harness" },
+    { "path": "./plugins/plugin-super-agent" },
     { "path": "./plugins/plugin-webui" },
     { "path": "./plugins/plugin-database" },
     { "path": "./plugins/plugin-runtime" },
