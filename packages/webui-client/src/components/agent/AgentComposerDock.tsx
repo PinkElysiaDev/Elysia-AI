@@ -13,7 +13,6 @@ import {
   Plus,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Upload,
@@ -64,9 +63,11 @@ import {
   DEFAULT_APPROVAL_MODE,
   DEFAULT_EXECUTION_MODE,
   DEFAULT_INBOX_MODE,
+  DEFAULT_REASONING_EFFORT,
   FULL_CONTROL_APPROVAL_MODE,
   PLAN_EXECUTION_MODE,
   STEER_INBOX_MODE,
+  toggleSessionExecutionMode,
 } from './agent-session-tuning.ts'
 
 export type { AgentComposerMentionSources, AgentComposerSlashHandlers, AgentPageContextChip }
@@ -95,7 +96,6 @@ const COMPOSER_DOCK_TEST_ID = 'agent-composer-dock'
 const COMPOSER_INPUT_TEST_ID = 'agent-composer-input'
 const COMPOSER_SEND_TEST_ID = 'agent-composer-send'
 const COMPOSER_STOP_TEST_ID = 'agent-composer-stop'
-const COMPOSER_TUNING_BTN_TEST_ID = 'composer-open-tuning-btn'
 const COMPOSER_PLAN_TOGGLE_TEST_ID = 'composer-plan-toggle'
 const COMPOSER_APPROVAL_SELECT_TEST_ID = 'composer-approval-mode-select'
 const COMPOSER_FILE_INPUT_TEST_ID = 'agent-composer-file-input'
@@ -115,17 +115,17 @@ const STOP_STREAMING_LABEL = '停止'
 const SEND_MESSAGE_LABEL = '发送'
 const QUICK_MODEL_ARIA_LABEL = '快速切换模型'
 const QUICK_REASONING_ARIA_LABEL = '快速切换思考深度'
-const DEFAULT_TUNING_BUTTON_LABEL = '会话参数'
 const FOLLOWUP_MODE_LABEL = '队列追加'
 const STEER_MODE_LABEL = '即时插话'
 const DISMISS_ERROR_ARIA_LABEL = '关闭提示'
 const PREVIEW_IMAGE_ARIA_PREFIX = '预览图片 '
 const REMOVE_ATTACHMENT_ARIA_PREFIX = '移除附件 '
 const REMOVE_CHIP_ARIA_PREFIX = '移除上下文 '
+const IMAGE_ATTACHMENT_KIND = 'image'
 const INLINE_PLAN_PREFIX_PATTERN = /^\/plan\s+([\s\S]+)$/i
 
 const QUICK_REASONING_OPTIONS: readonly StudioSelectOptionItem[] = [
-  { value: '', label: '思考: 默认' },
+  { value: DEFAULT_REASONING_EFFORT, label: '思考: 默认' },
   { value: 'off', label: '思考: 关闭' },
   { value: 'low', label: '思考: 低' },
   { value: 'medium', label: '思考: 中' },
@@ -151,9 +151,9 @@ const APPROVAL_MODE_OPTIONS: readonly StudioSelectOptionItem[] = [
 ]
 
 const APPROVAL_MODE_ICONS: Readonly<Record<ControlPlaneApprovalMode, StudioIconComponent>> = {
-  'ask-before-edits': ShieldAlert,
-  'auto-approve': ShieldCheck,
-  'full-control': Zap,
+  [ASK_BEFORE_EDITS_APPROVAL_MODE]: ShieldAlert,
+  [DEFAULT_APPROVAL_MODE]: ShieldCheck,
+  [FULL_CONTROL_APPROVAL_MODE]: Zap,
 }
 
 const INBOX_TOGGLE_OPTIONS: readonly {
@@ -202,12 +202,6 @@ const PLAN_TOGGLE_ACTIVE_CLASS =
   'border border-[var(--studio-selenite-border)] bg-[var(--studio-selenite-soft)] text-[var(--studio-selenite)]'
 const APPROVAL_FULL_CONTROL_CLASS =
   'text-[var(--studio-gilt)] bg-[var(--studio-gilt-soft)]/70 hover:bg-[var(--studio-gilt-soft)] hover:text-[var(--studio-gilt)]'
-const TUNING_PILL_BASE_CLASS =
-  'h-7 rounded-full px-2.5 inline-flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer'
-const TUNING_PILL_IDLE_CLASS =
-  'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
-const TUNING_PILL_ACTIVE_CLASS =
-  'text-[var(--studio-accent-ink)] bg-[var(--studio-accent-soft)] hover:bg-[var(--studio-accent-soft)]'
 const INBOX_TOGGLE_BUTTON_BASE_CLASS = 'rounded-full px-2 py-0.5 cursor-pointer transition-colors'
 const INBOX_TOGGLE_IDLE_CLASS =
   'text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)]'
@@ -263,8 +257,6 @@ export interface AgentComposerDockProps {
   readonly executionMode?: ControlPlaneExecutionMode
   readonly onChangeExecutionMode?: (nextMode: ControlPlaneExecutionMode) => void
   readonly onTogglePlanMode?: () => void
-  readonly tuningSummary?: string | null
-  readonly activeOverrideCount?: number
   readonly onOpenTuning?: () => void
   readonly onOpenCapabilities?: () => void
   readonly defaultPageContextChip?: AgentPageContextChip | null
@@ -396,7 +388,7 @@ function AttachmentAndChipStrip(props: {
       ))}
 
       {props.attachments.map((attachment) =>
-        attachment.kind === 'image' && attachment.previewDataUrl ? (
+        attachment.kind === IMAGE_ATTACHMENT_KIND && attachment.previewDataUrl ? (
           <AttachmentThumbnailCard
             key={attachment.id}
             attachment={attachment}
@@ -509,6 +501,10 @@ function AttachmentPreviewModal(props: {
   )
 }
 
+function hasDraggedFiles(event: DragEvent<HTMLDivElement>): boolean {
+  return Boolean(event.dataTransfer?.types?.includes(DATA_TRANSFER_FILES_TYPE))
+}
+
 function useComposerDragDrop(
   isReadOnly: boolean,
   onDropFiles: (files: readonly File[]) => void,
@@ -523,14 +519,14 @@ function useComposerDragDrop(
   const dragDepthRef = useRef(0)
 
   const handleDragEnter = (event: DragEvent<HTMLDivElement>): void => {
-    if (isReadOnly || !event.dataTransfer?.types?.includes(DATA_TRANSFER_FILES_TYPE)) return
+    if (isReadOnly || !hasDraggedFiles(event)) return
     event.preventDefault()
     dragDepthRef.current += 1
     setIsDragOver(true)
   }
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>): void => {
-    if (isReadOnly || !event.dataTransfer?.types?.includes(DATA_TRANSFER_FILES_TYPE)) return
+    if (isReadOnly || !hasDraggedFiles(event)) return
     event.preventDefault()
     event.dataTransfer.dropEffect = DROP_EFFECT_COPY
   }
@@ -670,6 +666,11 @@ function ComposerInboxModeToggle(props: {
   )
 }
 
+function resolveSendButtonClass(canSend: boolean, isPlanMode: boolean): string {
+  if (!canSend) return SEND_CIRCLE_DISABLED_CLASS
+  return isPlanMode ? SEND_CIRCLE_PLAN_CLASS : SEND_CIRCLE_ENABLED_CLASS
+}
+
 function ComposerRightActions(props: {
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
@@ -682,11 +683,7 @@ function ComposerRightActions(props: {
   readonly onStopStreaming: () => void
   readonly onSubmit: () => void
 }): JSX.Element {
-  const sendButtonClass = !props.canSend
-    ? SEND_CIRCLE_DISABLED_CLASS
-    : props.isPlanMode
-      ? SEND_CIRCLE_PLAN_CLASS
-      : SEND_CIRCLE_ENABLED_CLASS
+  const sendButtonClass = resolveSendButtonClass(props.canSend, props.isPlanMode)
 
   return (
     <div className="flex items-center gap-1.5 shrink-0 ml-auto">
@@ -733,7 +730,6 @@ function ComposerRightActions(props: {
 }
 
 function ComposerToolbar(props: {
-  readonly isCompact: boolean
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly isStreaming: boolean
@@ -751,9 +747,6 @@ function ComposerToolbar(props: {
   readonly onChangeApprovalMode?: (nextMode: ControlPlaneApprovalMode) => void
   readonly canTogglePlanMode: boolean
   readonly onTogglePlanMode: () => void
-  readonly tuningSummary?: string | null
-  readonly activeOverrideCount: number
-  readonly onOpenTuning?: () => void
   readonly onTriggerFilePicker: () => void
   readonly onStopStreaming: () => void
   readonly onSubmit: () => void
@@ -766,8 +759,6 @@ function ComposerToolbar(props: {
     [props.models],
   )
   const ApprovalIcon = APPROVAL_MODE_ICONS[props.approvalMode]
-  const shouldShowTuningPill =
-    props.onOpenTuning !== undefined && (props.activeOverrideCount > 0 || !props.isCompact)
 
   return (
     <div className="px-3 pb-2.5 pt-1 flex flex-wrap items-center justify-between gap-1.5">
@@ -845,27 +836,11 @@ function ComposerToolbar(props: {
             disabled={props.isReadOnly}
             wrapperClassName="w-auto"
             options={QUICK_REASONING_OPTIONS}
-            value={props.reasoningEffort ?? ''}
+            value={props.reasoningEffort ?? DEFAULT_REASONING_EFFORT}
             onValueChange={(nextValue) =>
               props.onChangeReasoningEffort?.(nextValue as '' | ControlPlaneReasoningEffort)
             }
           />
-        )}
-
-        {shouldShowTuningPill && (
-          <button
-            type="button"
-            data-testid={COMPOSER_TUNING_BTN_TEST_ID}
-            onClick={props.onOpenTuning}
-            className={`${TUNING_PILL_BASE_CLASS} ${
-              props.activeOverrideCount > 0 ? TUNING_PILL_ACTIVE_CLASS : TUNING_PILL_IDLE_CLASS
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" />
-            <span className="truncate max-w-[160px]">
-              {props.tuningSummary ?? DEFAULT_TUNING_BUTTON_LABEL}
-            </span>
-          </button>
         )}
       </div>
 
@@ -1013,27 +988,19 @@ function resolveDockStateClass(params: {
   return params.isFocused ? DOCK_FOCUSED_BORDER_CLASS : DOCK_IDLE_BORDER_CLASS
 }
 
-/**
- * Integrated two-tier Columbina ADE multimodal composer card supporting drag-and-drop and pasted
- * image/file attachments, `@` context mentions, `/` slash quick actions, per-session draft
- * preservation, inline model/effort controls, and durable inbox streaming controls.
- */
-export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
-  const effectiveSessionKey = props.sessionKey ?? DEFAULT_DRAFT_SESSION_KEY
+function resolveComposerPlaceholder(isReadOnly: boolean, isPlanMode: boolean): string {
+  if (isReadOnly) return READ_ONLY_PLACEHOLDER
+  return isPlanMode ? PLAN_PLACEHOLDER : ACTIVE_PLACEHOLDER
+}
+
+function useComposerDraftState(effectiveSessionKey: string) {
   const [draftText, setDraftText] = useState(
     () => draftTextBySessionKey.get(effectiveSessionKey) ?? '',
   )
   const [cursorPosition, setCursorPosition] = useState(0)
-  const [isFocused, setIsFocused] = useState(false)
   const [activeMenuIndex, setActiveMenuIndex] = useState(0)
   const [isMenuDismissed, setIsMenuDismissed] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-
-  const attachmentState = useComposerAttachments(props.isReadOnly)
-  const chipState = useComposerContextChips(
-    effectiveSessionKey,
-    props.defaultPageContextChip ?? null,
-  )
 
   useEffect(() => {
     const savedDraft = draftTextBySessionKey.get(effectiveSessionKey) ?? ''
@@ -1045,68 +1012,6 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
       resizeComposerTextarea(textareaRef.current)
     }
   }, [effectiveSessionKey])
-
-  const mentionMatch = useMemo(
-    () =>
-      props.isReadOnly || isMenuDismissed ? null : detectMentionTrigger(draftText, cursorPosition),
-    [cursorPosition, draftText, isMenuDismissed, props.isReadOnly],
-  )
-  const slashMatch = useMemo(
-    () =>
-      props.isReadOnly || isMenuDismissed || mentionMatch
-        ? null
-        : detectSlashTrigger(draftText, cursorPosition),
-    [cursorPosition, draftText, isMenuDismissed, mentionMatch, props.isReadOnly],
-  )
-  const mentionOptions = useMemo(
-    () => (mentionMatch ? buildMentionOptions(props.mentionSources, mentionMatch.query) : []),
-    [mentionMatch, props.mentionSources],
-  )
-  const slashOptions = useMemo(
-    () => (slashMatch ? buildSlashOptions(slashMatch.query) : []),
-    [slashMatch],
-  )
-
-  const isCompact = props.isCompact ?? false
-  const executionMode = props.executionMode ?? DEFAULT_EXECUTION_MODE
-  const approvalMode = props.approvalMode ?? DEFAULT_APPROVAL_MODE
-  const isPlanMode = executionMode === PLAN_EXECUTION_MODE
-  const canTogglePlanMode =
-    props.onTogglePlanMode !== undefined || props.onChangeExecutionMode !== undefined
-
-  const activateExecutionMode = (nextMode: ControlPlaneExecutionMode): void => {
-    if (props.onChangeExecutionMode) {
-      props.onChangeExecutionMode(nextMode)
-      return
-    }
-    props.onTogglePlanMode?.()
-  }
-
-  const handleTogglePlanMode = (): void => {
-    if (props.onTogglePlanMode) {
-      props.onTogglePlanMode()
-      return
-    }
-    props.onChangeExecutionMode?.(isPlanMode ? DEFAULT_EXECUTION_MODE : PLAN_EXECUTION_MODE)
-  }
-
-  const trimmedText = draftText.trim()
-  const canSend =
-    !props.isReadOnly &&
-    !props.isSubmitting &&
-    (trimmedText.length > 0 || attachmentState.attachments.length > 0)
-  const dockRadiusClass = isCompact ? DOCK_RADIUS_COMPACT_CLASS : DOCK_RADIUS_REGULAR_CLASS
-  const dockMaxWidthClass = isCompact ? DOCK_MAX_WIDTH_COMPACT_CLASS : DOCK_MAX_WIDTH_REGULAR_CLASS
-  const dockStateClass = resolveDockStateClass({
-    isDragOver: attachmentState.dragDrop.isDragOver,
-    isPlanMode,
-    isFocused,
-  })
-  const placeholderText = props.isReadOnly
-    ? READ_ONLY_PLACEHOLDER
-    : isPlanMode
-      ? PLAN_PLACEHOLDER
-      : ACTIVE_PLACEHOLDER
 
   const updateDraft = (nextText: string, nextCursor?: number): void => {
     setDraftText(nextText)
@@ -1121,17 +1026,131 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
     }
   }
 
-  const clearDraftAndAttachments = (): void => {
+  const resetDraft = (): void => {
     setDraftText('')
     draftTextBySessionKey.delete(effectiveSessionKey)
     setCursorPosition(0)
-    attachmentState.clearAttachments()
     setIsMenuDismissed(false)
     setActiveMenuIndex(0)
-    chipState.clearManualChips()
     if (textareaRef.current) {
       textareaRef.current.style.height = AUTO_HEIGHT_CSS
     }
+  }
+
+  const syncCursorFromTextarea = (target: HTMLTextAreaElement): void => {
+    setCursorPosition(target.selectionStart)
+  }
+
+  return {
+    draftText,
+    cursorPosition,
+    activeMenuIndex,
+    setActiveMenuIndex,
+    isMenuDismissed,
+    dismissMenu: () => setIsMenuDismissed(true),
+    textareaRef,
+    updateDraft,
+    resetDraft,
+    syncCursorFromTextarea,
+  }
+}
+
+function useComposerCommandMenus(params: {
+  readonly isReadOnly: boolean
+  readonly isMenuDismissed: boolean
+  readonly draftText: string
+  readonly cursorPosition: number
+  readonly mentionSources?: AgentComposerMentionSources
+}) {
+  const isMenuSuppressed = params.isReadOnly || params.isMenuDismissed
+  const mentionMatch = useMemo(
+    () => (isMenuSuppressed ? null : detectMentionTrigger(params.draftText, params.cursorPosition)),
+    [isMenuSuppressed, params.cursorPosition, params.draftText],
+  )
+  const slashMatch = useMemo(
+    () =>
+      isMenuSuppressed || mentionMatch
+        ? null
+        : detectSlashTrigger(params.draftText, params.cursorPosition),
+    [isMenuSuppressed, mentionMatch, params.cursorPosition, params.draftText],
+  )
+  const mentionOptions = useMemo(
+    () => (mentionMatch ? buildMentionOptions(params.mentionSources, mentionMatch.query) : []),
+    [mentionMatch, params.mentionSources],
+  )
+  const slashOptions = useMemo(
+    () => (slashMatch ? buildSlashOptions(slashMatch.query) : []),
+    [slashMatch],
+  )
+  return { mentionMatch, slashMatch, mentionOptions, slashOptions }
+}
+
+/**
+ * Integrated two-tier Columbina ADE multimodal composer card supporting drag-and-drop and pasted
+ * image/file attachments, `@` context mentions, `/` slash quick actions, per-session draft
+ * preservation, inline model/effort controls, and durable inbox streaming controls.
+ *
+ * @param props - Session key, streaming/submission handlers, tuning controls, and mention/slash sources.
+ * @returns Multimodal composer dock region and image preview modal.
+ */
+export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
+  const effectiveSessionKey = props.sessionKey ?? DEFAULT_DRAFT_SESSION_KEY
+  const [isFocused, setIsFocused] = useState(false)
+  const draftState = useComposerDraftState(effectiveSessionKey)
+  const attachmentState = useComposerAttachments(props.isReadOnly)
+  const chipState = useComposerContextChips(
+    effectiveSessionKey,
+    props.defaultPageContextChip ?? null,
+  )
+  const menus = useComposerCommandMenus({
+    isReadOnly: props.isReadOnly,
+    isMenuDismissed: draftState.isMenuDismissed,
+    draftText: draftState.draftText,
+    cursorPosition: draftState.cursorPosition,
+    mentionSources: props.mentionSources,
+  })
+
+  const isCompact = props.isCompact ?? false
+  const executionMode = props.executionMode ?? DEFAULT_EXECUTION_MODE
+  const approvalMode = props.approvalMode ?? DEFAULT_APPROVAL_MODE
+  const isPlanMode = executionMode === PLAN_EXECUTION_MODE
+  const canTogglePlanMode =
+    props.onTogglePlanMode !== undefined || props.onChangeExecutionMode !== undefined
+
+  const activatePlanMode = (): void => {
+    if (props.onChangeExecutionMode) {
+      props.onChangeExecutionMode(PLAN_EXECUTION_MODE)
+      return
+    }
+    props.onTogglePlanMode?.()
+  }
+
+  const handleTogglePlanMode = (): void => {
+    if (props.onTogglePlanMode) {
+      props.onTogglePlanMode()
+      return
+    }
+    props.onChangeExecutionMode?.(toggleSessionExecutionMode(executionMode))
+  }
+
+  const trimmedText = draftState.draftText.trim()
+  const canSend =
+    !props.isReadOnly &&
+    !props.isSubmitting &&
+    (trimmedText.length > 0 || attachmentState.attachments.length > 0)
+  const dockRadiusClass = isCompact ? DOCK_RADIUS_COMPACT_CLASS : DOCK_RADIUS_REGULAR_CLASS
+  const dockMaxWidthClass = isCompact ? DOCK_MAX_WIDTH_COMPACT_CLASS : DOCK_MAX_WIDTH_REGULAR_CLASS
+  const dockStateClass = resolveDockStateClass({
+    isDragOver: attachmentState.dragDrop.isDragOver,
+    isPlanMode,
+    isFocused,
+  })
+  const placeholderText = resolveComposerPlaceholder(props.isReadOnly, isPlanMode)
+
+  const clearDraftAndAttachments = (): void => {
+    draftState.resetDraft()
+    attachmentState.clearAttachments()
+    chipState.clearManualChips()
   }
 
   const dispatchSubmission = (
@@ -1158,7 +1177,7 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
     if (!canSend) return
     const inlinePlanMatch = INLINE_PLAN_PREFIX_PATTERN.exec(trimmedText)
     if (inlinePlanMatch?.[1]) {
-      if (!isPlanMode) activateExecutionMode(PLAN_EXECUTION_MODE)
+      if (!isPlanMode) activatePlanMode()
       dispatchSubmission(
         inlinePlanMatch[1].trim(),
         attachmentState.attachments,
@@ -1173,24 +1192,24 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
   }
 
   const handleSelectMention = (option: ComposerMentionOption): void => {
-    if (!mentionMatch) return
-    const textBeforeMention = draftText.slice(0, mentionMatch.startIndex)
-    const textAfterMention = draftText.slice(mentionMatch.endIndex)
+    if (!menus.mentionMatch) return
+    const textBeforeMention = draftState.draftText.slice(0, menus.mentionMatch.startIndex)
+    const textAfterMention = draftState.draftText.slice(menus.mentionMatch.endIndex)
     const nextCursor = textBeforeMention.length
     chipState.addManualChip({
       id: option.id,
       label: option.chipLabel,
       summary: option.summary,
     })
-    updateDraft(`${textBeforeMention}${textAfterMention}`, nextCursor)
+    draftState.updateDraft(`${textBeforeMention}${textAfterMention}`, nextCursor)
     requestAnimationFrame(() => {
-      textareaRef.current?.focus()
-      textareaRef.current?.setSelectionRange(nextCursor, nextCursor)
+      draftState.textareaRef.current?.focus()
+      draftState.textareaRef.current?.setSelectionRange(nextCursor, nextCursor)
     })
   }
 
   const handleSelectSlash = (option: ComposerSlashOption): void => {
-    updateDraft('', 0)
+    draftState.updateDraft('', 0)
     dispatchSlashOption(option, {
       slashHandlers: props.slashHandlers,
       onOpenTuning: props.onOpenTuning,
@@ -1208,20 +1227,20 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing) return
 
-    if (mentionMatch || slashMatch) {
+    if (menus.mentionMatch || menus.slashMatch) {
       const isHandled = handleMenuKeyNavigation({
         event,
-        optionCount: mentionMatch ? mentionOptions.length : slashOptions.length,
-        activeIndex: activeMenuIndex,
-        onDismiss: () => setIsMenuDismissed(true),
-        onChangeIndex: setActiveMenuIndex,
+        optionCount: menus.mentionMatch ? menus.mentionOptions.length : menus.slashOptions.length,
+        activeIndex: draftState.activeMenuIndex,
+        onDismiss: draftState.dismissMenu,
+        onChangeIndex: draftState.setActiveMenuIndex,
         onConfirm: (index) => {
-          if (mentionMatch) {
-            const selectedOption = mentionOptions[index]
+          if (menus.mentionMatch) {
+            const selectedOption = menus.mentionOptions[index]
             if (selectedOption) handleSelectMention(selectedOption)
             return
           }
-          const selectedOption = slashOptions[index]
+          const selectedOption = menus.slashOptions[index]
           if (selectedOption) handleSelectSlash(selectedOption)
         },
       })
@@ -1231,10 +1250,6 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
     if (event.key !== SUBMIT_KEY || event.shiftKey) return
     event.preventDefault()
     submitMessage()
-  }
-
-  const syncCursorFromTextarea = (target: HTMLTextAreaElement): void => {
-    setCursorPosition(target.selectionStart ?? target.value.length)
   }
 
   return (
@@ -1250,12 +1265,12 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
         className={`${DOCK_CARD_BASE_CLASS} ${dockRadiusClass} ${dockMaxWidthClass} ${dockStateClass}`}
       >
         <ComposerCommandPopover
-          isMentionActive={mentionMatch !== null}
-          isSlashActive={slashMatch !== null}
-          mentionOptions={mentionOptions}
-          slashOptions={slashOptions}
-          activeIndex={activeMenuIndex}
-          onHoverIndex={setActiveMenuIndex}
+          isMentionActive={menus.mentionMatch !== null}
+          isSlashActive={menus.slashMatch !== null}
+          mentionOptions={menus.mentionOptions}
+          slashOptions={menus.slashOptions}
+          activeIndex={draftState.activeMenuIndex}
+          onHoverIndex={draftState.setActiveMenuIndex}
           onSelectMention={handleSelectMention}
           onSelectSlash={handleSelectSlash}
         />
@@ -1289,25 +1304,22 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
         />
 
         <textarea
-          ref={textareaRef}
+          ref={draftState.textareaRef}
           data-testid={COMPOSER_INPUT_TEST_ID}
           aria-label={COMPOSER_ARIA_LABEL}
           disabled={props.isReadOnly}
-          value={draftText}
+          value={draftState.draftText}
           onFocus={() => setIsFocused(true)}
           onBlur={() => setIsFocused(false)}
           onChange={(event) =>
-            updateDraft(
-              event.target.value,
-              event.target.selectionStart ?? event.target.value.length,
-            )
+            draftState.updateDraft(event.target.value, event.target.selectionStart)
           }
-          onClick={(event) => syncCursorFromTextarea(event.currentTarget)}
-          onKeyUp={(event) => syncCursorFromTextarea(event.currentTarget)}
-          onSelect={(event) => syncCursorFromTextarea(event.currentTarget)}
+          onClick={(event) => draftState.syncCursorFromTextarea(event.currentTarget)}
+          onKeyUp={(event) => draftState.syncCursorFromTextarea(event.currentTarget)}
+          onSelect={(event) => draftState.syncCursorFromTextarea(event.currentTarget)}
           onKeyDown={handleKeyDown}
           onPaste={attachmentState.handlePaste}
-          rows={computeRowsForText(draftText)}
+          rows={computeRowsForText(draftState.draftText)}
           placeholder={placeholderText}
           style={{ maxHeight: MAX_COMPOSER_HEIGHT_PX }}
           className={`${COMPOSER_TEXTAREA_BASE_CLASS} ${
@@ -1316,7 +1328,6 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
         />
 
         <ComposerToolbar
-          isCompact={isCompact}
           isReadOnly={props.isReadOnly}
           isSubmitting={props.isSubmitting}
           isStreaming={props.isStreaming}
@@ -1334,9 +1345,6 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
           onChangeApprovalMode={props.onChangeApprovalMode}
           canTogglePlanMode={canTogglePlanMode}
           onTogglePlanMode={handleTogglePlanMode}
-          tuningSummary={props.tuningSummary}
-          activeOverrideCount={props.activeOverrideCount ?? 0}
-          onOpenTuning={props.onOpenTuning}
           onTriggerFilePicker={attachmentState.triggerFilePicker}
           onStopStreaming={props.onStopStreaming}
           onSubmit={submitMessage}

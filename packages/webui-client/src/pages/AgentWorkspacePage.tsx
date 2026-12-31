@@ -1,33 +1,27 @@
-import type {
-  ControlPlaneInboxMode,
-  ControlPlaneLlmModelItem,
-  ControlPlaneReasoningEffort,
-} from '@elysia-ai/webui/contracts'
+import type { ControlPlaneLlmModelItem } from '@elysia-ai/webui/contracts'
 import { BookOpen, History, PanelLeftOpen, Plus, SlidersHorizontal, Wrench } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
 import { AgentApprovalPanel } from '../components/agent/AgentApprovalPanel.tsx'
-import { AgentCapabilitiesDrawer } from '../components/agent/AgentCapabilitiesDrawer.tsx'
+import { AgentSessionDrawers } from '../components/agent/AgentCompanionPane.tsx'
 import {
   AgentComposerDock,
-  type AgentComposerMentionSources,
+  type AgentComposerDockProps,
   type AgentComposerSlashHandlers,
-  type AgentComposerSubmission,
 } from '../components/agent/AgentComposerDock.tsx'
 import { AgentMessageTimeline } from '../components/agent/AgentMessageTimeline.tsx'
 import {
   AgentSessionRail,
   DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
 } from '../components/agent/AgentSessionRail.tsx'
-import { AgentTuningDrawer } from '../components/agent/AgentTuningDrawer.tsx'
 import {
   buildModelSelectOption,
   buildTuningComposerCallbacks,
-  type ControlPlaneApprovalMode,
-  type ControlPlaneExecutionMode,
+  type TuningComposerCallbacks,
 } from '../components/agent/agent-session-tuning.ts'
 import {
   type AgentConversationController,
   useAgentConversationController,
+  useAgentDrawerControls,
 } from '../components/agent/useAgentConversationController.ts'
 import {
   StudioBadge,
@@ -95,66 +89,10 @@ export interface AgentWorkspacePageProps {
   readonly onSessionChange?: (sessionId: string | undefined) => void
 }
 
-interface ComposerSlotPayload {
-  readonly sessionKey: string | undefined
-  readonly isReadOnly: boolean
-  readonly isSubmitting: boolean
-  readonly isStreaming: boolean
-  readonly isCancelling: boolean
-  readonly onSendMessage: (text: string) => void
-  readonly onSendSubmission: (submission: AgentComposerSubmission) => void
-  readonly onStopStreaming: () => void
-  readonly models: readonly ControlPlaneLlmModelItem[]
-  readonly effectiveModelId: string
-  readonly onSelectModelId: (modelId: string) => void
-  readonly reasoningEffort: '' | ControlPlaneReasoningEffort
-  readonly onChangeReasoningEffort: (next: '' | ControlPlaneReasoningEffort) => void
-  readonly inboxMode: ControlPlaneInboxMode
-  readonly onChangeInboxMode: (next: ControlPlaneInboxMode) => void
-  readonly approvalMode: ControlPlaneApprovalMode
-  readonly onChangeApprovalMode: (next: ControlPlaneApprovalMode) => void
-  readonly executionMode: ControlPlaneExecutionMode
-  readonly onChangeExecutionMode: (next: ControlPlaneExecutionMode) => void
-  readonly onTogglePlanMode: () => void
-  readonly tuningSummary: string | null
-  readonly activeOverrideCount: number
-  readonly onOpenTuning: () => void
-  readonly onOpenCapabilities: () => void
-  readonly mentionSources: AgentComposerMentionSources
-  readonly slashHandlers: AgentComposerSlashHandlers
-}
+type ComposerSlotPayload = Omit<AgentComposerDockProps, 'isCompact' | 'defaultPageContextChip'>
 
 function BuiltinWorkspaceComposer(props: SlotRenderProps<ComposerSlotPayload>): JSX.Element {
-  return (
-    <AgentComposerDock
-      sessionKey={props.payload.sessionKey}
-      isReadOnly={props.payload.isReadOnly}
-      isSubmitting={props.payload.isSubmitting}
-      isStreaming={props.payload.isStreaming}
-      isCancelling={props.payload.isCancelling}
-      onSendMessage={props.payload.onSendMessage}
-      onSendSubmission={props.payload.onSendSubmission}
-      onStopStreaming={props.payload.onStopStreaming}
-      models={props.payload.models}
-      effectiveModelId={props.payload.effectiveModelId}
-      onSelectModelId={props.payload.onSelectModelId}
-      reasoningEffort={props.payload.reasoningEffort}
-      onChangeReasoningEffort={props.payload.onChangeReasoningEffort}
-      inboxMode={props.payload.inboxMode}
-      onChangeInboxMode={props.payload.onChangeInboxMode}
-      approvalMode={props.payload.approvalMode}
-      onChangeApprovalMode={props.payload.onChangeApprovalMode}
-      executionMode={props.payload.executionMode}
-      onChangeExecutionMode={props.payload.onChangeExecutionMode}
-      onTogglePlanMode={props.payload.onTogglePlanMode}
-      tuningSummary={props.payload.tuningSummary}
-      activeOverrideCount={props.payload.activeOverrideCount}
-      onOpenTuning={props.payload.onOpenTuning}
-      onOpenCapabilities={props.payload.onOpenCapabilities}
-      mentionSources={props.payload.mentionSources}
-      slashHandlers={props.payload.slashHandlers}
-    />
-  )
+  return <AgentComposerDock {...props.payload} />
 }
 
 function ensureBuiltinComposerSlotRegistered(): void {
@@ -316,6 +254,7 @@ function WorkspaceFloatingBar(props: {
 function buildComposerSlotPayload(params: {
   readonly controller: AgentConversationController
   readonly isReadOnly: boolean
+  readonly tuningCallbacks: TuningComposerCallbacks
   readonly onOpenTuning: () => void
   readonly onOpenCapabilities: () => void
   readonly slashHandlers: AgentComposerSlashHandlers
@@ -337,56 +276,12 @@ function buildComposerSlotPayload(params: {
     inboxMode: controller.activeTuning.inboxMode,
     approvalMode: controller.activeTuning.approvalMode,
     executionMode: controller.activeTuning.executionMode,
-    ...buildTuningComposerCallbacks(controller.updateTuning),
-    tuningSummary: controller.tuningSummary,
-    activeOverrideCount: controller.activeOverrideCount,
+    ...params.tuningCallbacks,
     onOpenTuning: params.onOpenTuning,
     onOpenCapabilities: params.onOpenCapabilities,
     mentionSources: controller.mentionSources,
     slashHandlers: params.slashHandlers,
   }
-}
-
-function WorkspaceDrawers(props: {
-  readonly controller: AgentConversationController
-  readonly isReadOnly: boolean
-  readonly isTuningOpen: boolean
-  readonly isCapabilitiesOpen: boolean
-  readonly onCloseTuning: () => void
-  readonly onCloseCapabilities: () => void
-}): JSX.Element {
-  const { controller } = props
-  return (
-    <>
-      <AgentTuningDrawer
-        isOpen={props.isTuningOpen}
-        onClose={props.onCloseTuning}
-        isReadOnly={props.isReadOnly}
-        models={controller.models}
-        effectiveModelId={controller.effectiveModelId}
-        configuredDefaultModel={controller.configuredDefaultModel}
-        isSettingDefaultModel={controller.isSettingDefaultModel}
-        onSelectModelId={controller.selectModelId}
-        onSetDefaultModel={controller.setDefaultModel}
-        tuning={controller.activeTuning}
-        onUpdateTuning={controller.updateTuning}
-        onResetTuning={controller.resetTuning}
-        tools={controller.tools}
-        tokenUsage={controller.activeSession?.tokenUsage}
-        defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
-      />
-
-      <AgentCapabilitiesDrawer
-        isOpen={props.isCapabilitiesOpen}
-        onClose={props.onCloseCapabilities}
-        isReadOnly={props.isReadOnly}
-        tuning={controller.activeTuning}
-        onUpdateTuning={controller.updateTuning}
-        tools={controller.tools}
-        skills={controller.skills}
-      />
-    </>
-  )
 }
 
 /**
@@ -409,8 +304,6 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     onSessionChange,
   } = props
 
-  const [isTuningOpen, setIsTuningOpen] = useState(false)
-  const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
   const [isHistoryOpen, setIsHistoryOpen] = useState(
     () => typeof window !== 'undefined' && window.innerWidth >= DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
   )
@@ -431,6 +324,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     initialSessionId: initialSessionId ?? null,
     onExternalSessionIdChange: handleSessionChange,
   })
+  const drawers = useAgentDrawerControls(controller.createSlashHandlers)
 
   useEffect(() => {
     if (initialSessionId !== undefined && initialSessionId !== controller.activeSessionId) {
@@ -438,16 +332,9 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     }
   }, [controller.activeSessionId, controller.selectSession, initialSessionId])
 
-  const handleOpenTuning = useCallback(() => setIsTuningOpen(true), [])
-  const handleOpenCapabilities = useCallback(() => setIsCapabilitiesOpen(true), [])
-
-  const slashHandlers = useMemo(
-    () =>
-      controller.createSlashHandlers({
-        onOpenTuning: handleOpenTuning,
-        onOpenCapabilities: handleOpenCapabilities,
-      }),
-    [controller.createSlashHandlers, handleOpenCapabilities, handleOpenTuning],
+  const tuningCallbacks = useMemo(
+    () => buildTuningComposerCallbacks(controller.updateTuning),
+    [controller.updateTuning],
   )
 
   const handleSetupAction = (): void => {
@@ -471,9 +358,10 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   const composerPayload = buildComposerSlotPayload({
     controller,
     isReadOnly,
-    onOpenTuning: handleOpenTuning,
-    onOpenCapabilities: handleOpenCapabilities,
-    slashHandlers,
+    tuningCallbacks,
+    onOpenTuning: drawers.openTuning,
+    onOpenCapabilities: drawers.openCapabilities,
+    slashHandlers: drawers.slashHandlers,
   })
 
   return (
@@ -508,8 +396,8 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           activeOverrideCount={controller.activeOverrideCount}
           isModelsLoaded={controller.isModelsLoaded}
           onSetupAction={handleSetupAction}
-          onOpenTuning={handleOpenTuning}
-          onOpenCapabilities={handleOpenCapabilities}
+          onOpenTuning={drawers.openTuning}
+          onOpenCapabilities={drawers.openCapabilities}
         />
 
         <AgentApprovalPanel
@@ -550,13 +438,13 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
         />
       </div>
 
-      <WorkspaceDrawers
+      <AgentSessionDrawers
         controller={controller}
         isReadOnly={isReadOnly}
-        isTuningOpen={isTuningOpen}
-        isCapabilitiesOpen={isCapabilitiesOpen}
-        onCloseTuning={() => setIsTuningOpen(false)}
-        onCloseCapabilities={() => setIsCapabilitiesOpen(false)}
+        isTuningOpen={drawers.isTuningOpen}
+        isCapabilitiesOpen={drawers.isCapabilitiesOpen}
+        onCloseTuning={drawers.closeTuning}
+        onCloseCapabilities={drawers.closeCapabilities}
       />
     </div>
   )

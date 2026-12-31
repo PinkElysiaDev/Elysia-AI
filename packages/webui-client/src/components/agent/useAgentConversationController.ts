@@ -1,6 +1,7 @@
 import type {
   AgentSubmitMessageInput,
   ControlPlaneAgentEventItem,
+  ControlPlaneAgentProfileItem,
   ControlPlaneAgentSessionSummary,
   ControlPlaneAgentSkillItem,
   ControlPlaneAgentToolItem,
@@ -14,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   type ControlPlaneRpcClient,
   invalidateModelAndAgentConfigQueries,
+  invokeClientRawRpc,
   isServiceUnavailableError,
   STUDIO_QUERY_KEYS,
 } from '../../lib/rpc-client.ts'
@@ -44,14 +46,13 @@ import {
 import {
   type AgentSessionTuningState,
   buildSubmitTuningPayload,
+  buildTuningComposerCallbacks,
   countActiveTuningOverrides,
   DEFAULT_EXECUTION_MODE,
-  formatTuningSummaryLabel,
   isPlainRecord,
   PLAN_EXECUTION_MODE,
   PLAN_EXECUTION_PROMPT,
   resolveEffectiveChatModelId,
-  toggleSessionExecutionMode,
   useSessionTuningMap,
 } from './agent-session-tuning.ts'
 
@@ -59,6 +60,8 @@ const SESSIONS_FETCH_LIMIT = 30
 const THREAD_EVENTS_PAGE_LIMIT = 100
 const EMPTY_THREAD_QUERY_SESSION_ID = 'none'
 const PENDING_APPROVAL_STATUS = 'pending' as const
+const AGENT_PROFILES_QUERY_KEY = ['webui', 'agent', 'profiles'] as const
+const RPC_LIST_PROFILES = 'agent/listProfiles'
 const MAX_RECENT_ERROR_LOGS = 8
 const ERROR_LOG_LEVELS: ReadonlySet<ControlPlaneLogEntry['level']> = new Set([
   'warn',
@@ -79,9 +82,6 @@ const ARCHIVE_SESSION_SUCCESS_MESSAGE = '会话已归档'
 const FORK_SESSION_SUCCESS_MESSAGE = '已创建分叉会话'
 
 const EMPTY_LIST: readonly never[] = []
-const EMPTY_LIVE_AGENT_EVENTS: readonly LiveAgentStreamEvent[] = []
-const EMPTY_STREAMING_DRAFTS: readonly StreamingAgentDraft[] = []
-const EMPTY_ERROR_LOGS: readonly string[] = []
 
 type CancelTarget = { readonly turnId: string } | { readonly sessionId: string }
 
@@ -129,10 +129,10 @@ export interface AgentConversationController {
   readonly defaultSystemPromptPlaceholder: string | undefined
   readonly tools: readonly ControlPlaneAgentToolItem[]
   readonly skills: readonly ControlPlaneAgentSkillItem[]
+  readonly profiles: readonly ControlPlaneAgentProfileItem[]
   readonly enabledToolsCount: number
   readonly activeTuning: AgentSessionTuningState
   readonly activeOverrideCount: number
-  readonly tuningSummary: string | null
   readonly isSubmitting: boolean
   readonly isStreaming: boolean
   readonly isCancelling: boolean
@@ -191,7 +191,7 @@ function mergeThreadEventsBySeq(
 }
 
 function parsePositiveBeforeSeq(cursor: string | null): number | null {
-  if (cursor === null || cursor.length === 0) return null
+  if (!cursor) return null
   const parsed = Number(cursor)
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null
 }
@@ -213,13 +213,11 @@ function findActiveStreamingTurnId(
 }
 
 function extractConfiguredSystemPrompt(maskedConfig: unknown): string | undefined {
-  if (!isPlainRecord(maskedConfig)) return undefined
-  const webui = maskedConfig.webui
-  if (!isPlainRecord(webui)) return undefined
-  const assistant = webui.assistant
-  if (!isPlainRecord(assistant)) return undefined
-  const prompt = assistant.systemPrompt
-  return typeof prompt === 'string' && prompt.trim().length > 0 ? prompt.trim() : undefined
+  if (!isPlainRecord(maskedConfig) || !isPlainRecord(maskedConfig.webui)) return undefined
+  const assistant = maskedConfig.webui.assistant
+  if (!isPlainRecord(assistant) || typeof assistant.systemPrompt !== 'string') return undefined
+  const trimmedPrompt = assistant.systemPrompt.trim()
+  return trimmedPrompt.length > 0 ? trimmedPrompt : undefined
 }
 
 function summarizePluginMention(plugin: ControlPlaneInstalledPluginSummary): string {
@@ -233,9 +231,17 @@ function summarizePluginMention(plugin: ControlPlaneInstalledPluginSummary): str
     : entrySummary
 }
 
+function extractProfileItems(rawValue: unknown): readonly ControlPlaneAgentProfileItem[] {
+  if (!isPlainRecord(rawValue) || !Array.isArray(rawValue.items)) return EMPTY_LIST
+  return rawValue.items.filter(
+    (item): item is ControlPlaneAgentProfileItem =>
+      isPlainRecord(item) && typeof item.id === 'string' && typeof item.displayName === 'string',
+  )
+}
+
 function formatRecentErrorLogs(logs: readonly ControlPlaneLogEntry[]): readonly string[] {
   const filtered = logs.filter((entry) => ERROR_LOG_LEVELS.has(entry.level))
-  if (filtered.length === 0) return EMPTY_ERROR_LOGS
+  if (filtered.length === 0) return EMPTY_LIST
   const recent = filtered.slice(-MAX_RECENT_ERROR_LOGS)
   return recent.map((entry) => `[${entry.level.toUpperCase()}] ${entry.scope}: ${entry.message}`)
 }
@@ -387,6 +393,19 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
     queryFn: ({ signal }) => rpcClient.call('agent/listSkills', {}, signal),
     retry: false,
   })
+  const profilesQuery = useQuery({
+    queryKey: AGENT_PROFILES_QUERY_KEY,
+    queryFn: async ({ signal }) => {
+      try {
+        return extractProfileItems(
+          await invokeClientRawRpc(rpcClient, RPC_LIST_PROFILES, {}, signal),
+        )
+      } catch {
+        return EMPTY_LIST
+      }
+    },
+    retry: false,
+  })
   const configMaskedQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.configMasked,
     queryFn: ({ signal }) => rpcClient.call('config/getMasked', {}, signal),
@@ -425,6 +444,7 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
     isModelsLoaded: llmModelsQuery.isSuccess && hasDefaultModel,
     tools: readArrayOrEmpty(toolsQuery.data?.items),
     skills: readArrayOrEmpty(skillsQuery.data?.items),
+    profiles: readArrayOrEmpty(profilesQuery.data),
     defaultSystemPromptPlaceholder: extractConfiguredSystemPrompt(configMaskedQuery.data?.data),
     catalogPlugins: readArrayOrEmpty(pluginsCatalogQuery.data?.items),
   }
@@ -603,13 +623,13 @@ function useActiveSessionLiveSlices(activeSessionId: string | null) {
   const liveLogs = useStudioStore((state) => state.liveLogs)
   const liveEvents = useStudioStore((state) =>
     activeSessionId !== null
-      ? (state.liveAgentEventsBySession[activeSessionId] ?? EMPTY_LIVE_AGENT_EVENTS)
-      : EMPTY_LIVE_AGENT_EVENTS,
+      ? (state.liveAgentEventsBySession[activeSessionId] ?? EMPTY_LIST)
+      : EMPTY_LIST,
   )
   const streamingDrafts = useStudioStore((state) =>
     activeSessionId !== null
-      ? (state.streamingDraftsBySession[activeSessionId] ?? EMPTY_STREAMING_DRAFTS)
-      : EMPTY_STREAMING_DRAFTS,
+      ? (state.streamingDraftsBySession[activeSessionId] ?? EMPTY_LIST)
+      : EMPTY_LIST,
   )
   return { liveApprovals, liveLogs, liveEvents, streamingDrafts }
 }
@@ -713,7 +733,6 @@ export function useAgentConversationController(
   )
   const activeTuning = getTuning(activeSessionId)
   const activeOverrideCount = countActiveTuningOverrides(activeTuning, availableToolNames)
-  const tuningSummary = formatTuningSummaryLabel(activeTuning, availableToolNames)
   const enabledToolsCount = useMemo(
     () => countEnabledTools(queries.tools, activeTuning.disabledTools),
     [activeTuning.disabledTools, queries.tools],
@@ -827,25 +846,31 @@ export function useAgentConversationController(
     },
     [mutations.forkSessionMutation],
   )
+  const setDefaultModel = useCallback(
+    (modelId: string) => mutations.setDefaultModelMutation.mutate(modelId),
+    [mutations.setDefaultModelMutation],
+  )
+  const archiveSession = useCallback(
+    (sessionId: string) => mutations.archiveSessionMutation.mutate(sessionId),
+    [mutations.archiveSessionMutation],
+  )
   const createSlashHandlers = useCallback(
     (callbacks: {
       readonly onOpenTuning: () => void
       readonly onOpenCapabilities: () => void
-    }): AgentComposerSlashHandlers => ({
-      onNewSession: startNewSession,
-      ...(activeSessionId !== null ? { onForkSession: () => forkSession(activeSessionId) } : {}),
-      onOpenTuning: callbacks.onOpenTuning,
-      onOpenCapabilities: callbacks.onOpenCapabilities,
-      onApplyPersonaPrompt: (prompt: string) =>
-        updateTuning((current) => ({ ...current, systemPrompt: prompt })),
-      onTogglePlanMode: () =>
-        updateTuning((current) => ({
-          ...current,
-          executionMode: toggleSessionExecutionMode(current.executionMode),
-        })),
-      onChangeApprovalMode: (mode) =>
-        updateTuning((current) => ({ ...current, approvalMode: mode })),
-    }),
+    }): AgentComposerSlashHandlers => {
+      const { onTogglePlanMode, onChangeApprovalMode } = buildTuningComposerCallbacks(updateTuning)
+      return {
+        onNewSession: startNewSession,
+        ...(activeSessionId !== null ? { onForkSession: () => forkSession(activeSessionId) } : {}),
+        onOpenTuning: callbacks.onOpenTuning,
+        onOpenCapabilities: callbacks.onOpenCapabilities,
+        onApplyPersonaPrompt: (prompt: string) =>
+          updateTuning((current) => ({ ...current, systemPrompt: prompt })),
+        onTogglePlanMode,
+        onChangeApprovalMode,
+      }
+    },
     [activeSessionId, forkSession, startNewSession, updateTuning],
   )
 
@@ -876,10 +901,10 @@ export function useAgentConversationController(
     defaultSystemPromptPlaceholder: queries.defaultSystemPromptPlaceholder,
     tools: queries.tools,
     skills: queries.skills,
+    profiles: queries.profiles,
     enabledToolsCount,
     activeTuning,
     activeOverrideCount,
-    tuningSummary,
     isSubmitting: mutations.sendMutation.isPending,
     isStreaming: activeStreamingTurnId !== null,
     isCancelling: mutations.cancelMutation.isPending,
@@ -893,11 +918,55 @@ export function useAgentConversationController(
     executeApprovedPlan,
     stopStreaming,
     resolveApproval,
-    setDefaultModel: (modelId) => mutations.setDefaultModelMutation.mutate(modelId),
-    archiveSession: (sessionId) => mutations.archiveSessionMutation.mutate(sessionId),
+    setDefaultModel,
+    archiveSession,
     forkSession,
     updateTuning,
     resetTuning,
     createSlashHandlers,
+  }
+}
+
+/** Shared drawer visibility state and slash-command handlers for Agent conversation surfaces. */
+export interface AgentDrawerControls {
+  readonly isTuningOpen: boolean
+  readonly isCapabilitiesOpen: boolean
+  readonly openTuning: () => void
+  readonly closeTuning: () => void
+  readonly openCapabilities: () => void
+  readonly closeCapabilities: () => void
+  readonly slashHandlers: AgentComposerSlashHandlers
+}
+
+/**
+ * Manage tuning and capabilities drawer visibility together with memoized slash-command handlers
+ * shared by {@link AgentWorkspacePage} and {@link AgentCompanionPane}.
+ *
+ * @param createSlashHandlers - Factory returned by {@link useAgentConversationController}.
+ * @returns Drawer open states, toggle callbacks, and wired slash handlers.
+ */
+export function useAgentDrawerControls(
+  createSlashHandlers: AgentConversationController['createSlashHandlers'],
+): AgentDrawerControls {
+  const [isTuningOpen, setIsTuningOpen] = useState(false)
+  const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
+  const openTuning = useCallback(() => setIsTuningOpen(true), [])
+  const closeTuning = useCallback(() => setIsTuningOpen(false), [])
+  const openCapabilities = useCallback(() => setIsCapabilitiesOpen(true), [])
+  const closeCapabilities = useCallback(() => setIsCapabilitiesOpen(false), [])
+
+  const slashHandlers = useMemo(
+    () => createSlashHandlers({ onOpenTuning: openTuning, onOpenCapabilities: openCapabilities }),
+    [createSlashHandlers, openCapabilities, openTuning],
+  )
+
+  return {
+    isTuningOpen,
+    isCapabilitiesOpen,
+    openTuning,
+    closeTuning,
+    openCapabilities,
+    closeCapabilities,
+    slashHandlers,
   }
 }

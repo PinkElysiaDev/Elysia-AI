@@ -22,6 +22,7 @@ import {
   StudioModal,
 } from '../ui/index.ts'
 import { AgentMarkdownContent, useClipboardCopyFeedback } from './AgentMarkdownContent.tsx'
+import { extractHarnessToolMetadata, HarnessToolCard } from './AgentRichToolCards.tsx'
 import { isPlainRecord, PLAN_EXECUTION_MODE } from './agent-session-tuning.ts'
 
 const JSON_INDENT_SPACES = 2
@@ -177,8 +178,6 @@ interface TimelineImageAttachment {
 interface TimelineFileAttachment {
   readonly name: string
   readonly mimeType: string
-  readonly textContent?: string
-  readonly dataBase64?: string
 }
 
 interface ExtractedEventDetails {
@@ -191,6 +190,7 @@ interface ExtractedEventDetails {
   readonly toolCallId?: string
   readonly toolInput?: unknown
   readonly toolResult?: unknown
+  readonly toolResultMetadata?: unknown
   readonly isToolError: boolean
   readonly errorMessage?: string
   readonly isPlanMode: boolean
@@ -199,6 +199,7 @@ interface ExtractedEventDetails {
 interface PairedToolOutcome {
   readonly toolName?: string
   readonly resultContent?: unknown
+  readonly metadata?: unknown
   readonly isError: boolean
 }
 
@@ -256,15 +257,9 @@ function extractImageFromRecord(
 }
 
 function extractFileFromRecord(record: Readonly<Record<string, unknown>>): TimelineFileAttachment {
-  const name = readNonEmptyString(record, 'name') ?? DEFAULT_FILE_NAME
-  const mimeType = readNonEmptyString(record, 'mimeType') ?? DEFAULT_FILE_MIME
-  const textContent = typeof record.textContent === 'string' ? record.textContent : undefined
-  const dataBase64 = typeof record.dataBase64 === 'string' ? record.dataBase64 : undefined
   return {
-    name,
-    mimeType,
-    ...(textContent !== undefined ? { textContent } : {}),
-    ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+    name: readNonEmptyString(record, 'name') ?? DEFAULT_FILE_NAME,
+    mimeType: readNonEmptyString(record, 'mimeType') ?? DEFAULT_FILE_MIME,
   }
 }
 
@@ -364,6 +359,13 @@ function parseWorkspaceContextPrefix(rawText: string | undefined): {
   return { ...(cleanedText !== undefined ? { text: cleanedText } : {}), contextTags }
 }
 
+function extractToolResultMetadata(payload: Readonly<Record<string, unknown>>): unknown {
+  if (payload.metadata !== undefined && payload.metadata !== null) {
+    return payload.metadata
+  }
+  return isPlainRecord(payload.result) ? payload.result.metadata : undefined
+}
+
 function extractDetailsFromRecord(
   eventType: string,
   rawPayload: Readonly<Record<string, unknown>>,
@@ -389,7 +391,8 @@ function extractDetailsFromRecord(
   const toolName = liveOverrides?.toolName ?? readOptionalText(payload, TOOL_NAME_PAYLOAD_KEYS)
   const toolCallId = readOptionalText(payload, TOOL_CALL_ID_PAYLOAD_KEYS)
   const toolInput = readFirstDefined(payload, TOOL_INPUT_PAYLOAD_KEYS)
-  const toolResult = readFirstDefined(payload, TOOL_RESULT_PAYLOAD_KEYS)
+  const toolResult = isToolResult ? readFirstDefined(payload, TOOL_RESULT_PAYLOAD_KEYS) : undefined
+  const toolResultMetadata = isToolResult ? extractToolResultMetadata(payload) : undefined
   const isToolError = payload.isError === true || payload.ok === false
   const errorMessage = readOptionalText(payload, ERROR_MESSAGE_PAYLOAD_KEYS)
   const isPlanMode = payload.executionMode === PLAN_EXECUTION_MODE
@@ -403,7 +406,8 @@ function extractDetailsFromRecord(
     ...(toolName !== undefined ? { toolName } : {}),
     ...(toolCallId !== undefined ? { toolCallId } : {}),
     ...(toolInput !== undefined ? { toolInput } : {}),
-    ...(isToolResult && toolResult !== undefined ? { toolResult } : {}),
+    ...(toolResult !== undefined ? { toolResult } : {}),
+    ...(toolResultMetadata !== undefined ? { toolResultMetadata } : {}),
     isToolError,
     ...(errorMessage !== undefined ? { errorMessage } : {}),
     isPlanMode,
@@ -580,6 +584,9 @@ function pairToolOutcomes(entries: readonly TimelineEntry[]): {
       resultsByCallId.set(callId, {
         toolName: entry.details.toolName,
         resultContent: entry.details.toolResult,
+        ...(entry.details.toolResultMetadata !== undefined
+          ? { metadata: entry.details.toolResultMetadata }
+          : {}),
         isError: entry.details.isToolError,
       })
     }
@@ -1036,40 +1043,97 @@ function TurnStatusNotice(props: {
   )
 }
 
-function renderToolCallEntry(
-  entry: TimelineEntry,
-  resultsByCallId: ReadonlyMap<string, PairedToolOutcome>,
-): JSX.Element {
-  const outcome = entry.details.toolCallId
-    ? resultsByCallId.get(entry.details.toolCallId)
-    : undefined
+function renderToolRowWithHarnessCard(params: {
+  readonly entryKey: string
+  readonly testId?: string
+  readonly toolName: string
+  readonly tone: LunarTone
+  readonly isBreathing?: boolean
+  readonly args?: unknown
+  readonly result?: unknown
+  readonly rawMetadata?: unknown
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onSendPrompt?: (prompt: string) => void
+  readonly onExecutePlan?: () => void
+}): JSX.Element {
+  const harnessMetadata = extractHarnessToolMetadata(params.rawMetadata)
   return (
-    <div key={entry.key} data-testid={entry.testId} className={ASSISTANT_INDENT_CLASS}>
+    <div
+      key={params.entryKey}
+      data-testid={params.testId}
+      className={`${ASSISTANT_INDENT_CLASS} space-y-2`}
+    >
       <ToolCallRow
-        toolName={entry.details.toolName ?? outcome?.toolName ?? UNKNOWN_TOOL_LABEL}
-        tone={resolveToolCallTone(outcome)}
-        isBreathing={outcome === undefined}
-        args={entry.details.toolInput}
-        result={outcome?.resultContent}
+        toolName={params.toolName}
+        tone={params.tone}
+        isBreathing={params.isBreathing}
+        args={params.args}
+        result={params.result}
       />
+      {harnessMetadata && (
+        <HarnessToolCard
+          metadata={harnessMetadata}
+          isReadOnly={params.isReadOnly}
+          isSubmitting={params.isSubmitting}
+          onSendPrompt={params.onSendPrompt}
+          onExecutePlan={params.onExecutePlan}
+        />
+      )}
     </div>
   )
 }
 
-function renderToolResultEntry(
-  entry: TimelineEntry,
-  pairedCallIds: ReadonlySet<string>,
-): JSX.Element | null {
+function renderToolCallEntry(params: {
+  readonly entry: TimelineEntry
+  readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onSendPrompt?: (prompt: string) => void
+  readonly onExecutePlan?: () => void
+}): JSX.Element {
+  const { entry, resultsByCallId } = params
+  const outcome = entry.details.toolCallId
+    ? resultsByCallId.get(entry.details.toolCallId)
+    : undefined
+  return renderToolRowWithHarnessCard({
+    entryKey: entry.key,
+    testId: entry.testId,
+    toolName: entry.details.toolName ?? outcome?.toolName ?? UNKNOWN_TOOL_LABEL,
+    tone: resolveToolCallTone(outcome),
+    isBreathing: outcome === undefined,
+    args: entry.details.toolInput,
+    result: outcome?.resultContent,
+    rawMetadata: outcome?.metadata,
+    isReadOnly: params.isReadOnly,
+    isSubmitting: params.isSubmitting,
+    onSendPrompt: params.onSendPrompt,
+    onExecutePlan: params.onExecutePlan,
+  })
+}
+
+function renderToolResultEntry(params: {
+  readonly entry: TimelineEntry
+  readonly pairedCallIds: ReadonlySet<string>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onSendPrompt?: (prompt: string) => void
+  readonly onExecutePlan?: () => void
+}): JSX.Element | null {
+  const { entry, pairedCallIds } = params
   if (entry.details.toolCallId && pairedCallIds.has(entry.details.toolCallId)) return null
-  return (
-    <div key={entry.key} data-testid={entry.testId} className={ASSISTANT_INDENT_CLASS}>
-      <ToolCallRow
-        toolName={entry.details.toolName ?? TOOL_RESULT_FALLBACK_LABEL}
-        tone={entry.details.isToolError ? 'danger' : 'ok'}
-        result={entry.details.toolResult}
-      />
-    </div>
-  )
+  return renderToolRowWithHarnessCard({
+    entryKey: entry.key,
+    testId: entry.testId,
+    toolName: entry.details.toolName ?? TOOL_RESULT_FALLBACK_LABEL,
+    tone: entry.details.isToolError ? 'danger' : 'ok',
+    result: entry.details.toolResult,
+    rawMetadata: entry.details.toolResultMetadata,
+    isReadOnly: params.isReadOnly,
+    isSubmitting: params.isSubmitting,
+    onSendPrompt: params.onSendPrompt,
+    onExecutePlan: params.onExecutePlan,
+  })
 }
 
 function renderTurnStatusEntry(
@@ -1114,6 +1178,7 @@ function renderExtractedEvent(params: {
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onPreviewImage: (image: TimelineImageAttachment) => void
+  readonly onSendPrompt?: (prompt: string) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
   readonly onExecutePlan?: () => void
@@ -1125,6 +1190,7 @@ function renderExtractedEvent(params: {
     isReadOnly,
     isSubmitting,
     onPreviewImage,
+    onSendPrompt,
     onRetryPrompt,
     onForkFromSeq,
     onExecutePlan,
@@ -1149,11 +1215,25 @@ function renderExtractedEvent(params: {
   }
 
   if (eventType === TOOL_CALL_EVENT_TYPE) {
-    return renderToolCallEntry(entry, resultsByCallId)
+    return renderToolCallEntry({
+      entry,
+      resultsByCallId,
+      isReadOnly,
+      isSubmitting,
+      onSendPrompt,
+      onExecutePlan,
+    })
   }
 
   if (eventType === TOOL_RESULT_EVENT_TYPE) {
-    return renderToolResultEntry(entry, pairedCallIds)
+    return renderToolResultEntry({
+      entry,
+      pairedCallIds,
+      isReadOnly,
+      isSubmitting,
+      onSendPrompt,
+      onExecutePlan,
+    })
   }
 
   if (eventType === TURN_ABORTED_EVENT_TYPE || eventType === TURN_ERROR_EVENT_TYPE) {
@@ -1276,6 +1356,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
           isReadOnly: props.isReadOnly,
           isSubmitting: props.isSubmitting,
           onPreviewImage: setPreviewImage,
+          onSendPrompt: props.onSendPrompt,
           onRetryPrompt: props.onRetryPrompt ?? props.onSendPrompt,
           onForkFromSeq: props.onForkFromSeq,
           onExecutePlan: props.onExecutePlan,

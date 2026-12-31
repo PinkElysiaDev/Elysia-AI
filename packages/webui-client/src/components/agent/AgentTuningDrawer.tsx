@@ -1,4 +1,5 @@
 import type {
+  ControlPlaneAgentProfileItem,
   ControlPlaneAgentToolItem,
   ControlPlaneInboxMode,
   ControlPlaneLlmModelItem,
@@ -28,6 +29,8 @@ import {
   DEFAULT_APPROVAL_MODE,
   DEFAULT_EXECUTION_MODE,
   DEFAULT_INBOX_MODE,
+  DEFAULT_PROFILE_ID,
+  DEFAULT_REASONING_EFFORT,
   FULL_CONTROL_APPROVAL_MODE,
   formatCompactTokenCount,
   PLAN_EXECUTION_MODE,
@@ -65,6 +68,9 @@ const INBOX_MODE_HEADING = '生成中发消息策略'
 const INBOX_MODE_ARIA_LABEL = '流式并发策略'
 const INBOX_MODE_LAYOUT_GROUP_ID = 'tuning-inbox-mode'
 const EXECUTION_POLICY_HEADING = '执行与工具审批策略'
+const PROFILE_SECTION_HEADING = '对话角色画像'
+const PROFILE_SELECT_ARIA_LABEL = '选择对话角色画像'
+const PROFILE_AUTO_LABEL = '默认自动选择'
 const EXECUTION_MODE_LABEL = '执行模式'
 const EXECUTION_MODE_ARIA_LABEL = '会话执行模式'
 const EXECUTION_MODE_LAYOUT_GROUP_ID = 'tuning-execution-mode'
@@ -92,7 +98,7 @@ const REASONING_OPTIONS: readonly {
   readonly value: '' | ControlPlaneReasoningEffort
   readonly label: string
 }[] = [
-  { value: '', label: '默认' },
+  { value: DEFAULT_REASONING_EFFORT, label: '默认' },
   { value: 'off', label: '关闭' },
   { value: 'low', label: '低' },
   { value: 'medium', label: '中' },
@@ -125,9 +131,9 @@ const APPROVAL_MODE_OPTIONS: readonly {
 ]
 
 const APPROVAL_MODE_DESCRIPTIONS: Readonly<Record<ControlPlaneApprovalMode, string>> = {
-  'ask-before-edits': '只读工具自动运行，任何修改或写入操作前先弹窗询问。',
-  'auto-approve': '常规操作自动放行，高危或破坏性操作需人工确认。',
-  'full-control': '当前会话授权工具全程自动执行，无需人工审批打断。',
+  [ASK_BEFORE_EDITS_APPROVAL_MODE]: '只读工具自动运行，任何修改或写入操作前先弹窗询问。',
+  [DEFAULT_APPROVAL_MODE]: '常规操作自动放行，高危或破坏性操作需人工确认。',
+  [FULL_CONTROL_APPROVAL_MODE]: '当前会话授权工具全程自动执行，无需人工审批打断。',
 }
 
 const SECTION_CARD_CLASS =
@@ -151,6 +157,7 @@ export interface AgentTuningDrawerProps {
   readonly onResetTuning: () => void
   readonly defaultSystemPromptPlaceholder?: string
   readonly tools?: readonly ControlPlaneAgentToolItem[]
+  readonly profiles?: readonly ControlPlaneAgentProfileItem[]
   readonly tokenUsage?: ControlPlaneTokenUsage
 }
 
@@ -447,6 +454,41 @@ function SamplingSection(props: {
   )
 }
 
+function ProfileSection(props: {
+  readonly isReadOnly: boolean
+  readonly profiles: readonly ControlPlaneAgentProfileItem[]
+  readonly profileId: string
+  readonly onUpdateTuning: AgentTuningDrawerProps['onUpdateTuning']
+}): JSX.Element {
+  const options: readonly StudioSelectOptionItem[] = useMemo(
+    () => [
+      { value: DEFAULT_PROFILE_ID, label: PROFILE_AUTO_LABEL },
+      ...props.profiles.map((profile) => ({
+        value: profile.id,
+        label: profile.displayName,
+        ...(profile.description ? { description: profile.description } : {}),
+      })),
+    ],
+    [props.profiles],
+  )
+
+  return (
+    <section className={SECTION_CARD_CLASS}>
+      <span className="studio-overline block">{PROFILE_SECTION_HEADING}</span>
+      <StudioSelect
+        aria-label={PROFILE_SELECT_ARIA_LABEL}
+        size="sm"
+        disabled={props.isReadOnly}
+        options={options}
+        value={props.profileId}
+        onValueChange={(nextProfileId) =>
+          props.onUpdateTuning((current) => ({ ...current, profileId: nextProfileId }))
+        }
+      />
+    </section>
+  )
+}
+
 function ExecutionPolicySection(props: {
   readonly isReadOnly: boolean
   readonly tuning: AgentSessionTuningState
@@ -503,8 +545,9 @@ function TokenUsageSummary(props: { readonly usage: ControlPlaneTokenUsage }): J
 }
 
 /**
- * Slide-over workbench for per-session model selection, global default assignment, system prompt
- * presets, reasoning/sampling controls, and durable inbox strategy.
+ * Slide-over workbench for per-session model selection, global default assignment, role profiles,
+ * execution/approval policies, system prompt presets, reasoning/sampling controls, and durable
+ * inbox strategy.
  */
 export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
   const availableToolNames = useMemo(
@@ -560,6 +603,14 @@ export function AgentTuningDrawer(props: AgentTuningDrawerProps): JSX.Element {
           onSelectModelId={props.onSelectModelId}
           onSetDefaultModel={props.onSetDefaultModel}
         />
+        {props.profiles && props.profiles.length > 1 && (
+          <ProfileSection
+            isReadOnly={props.isReadOnly}
+            profiles={props.profiles}
+            profileId={props.tuning.profileId}
+            onUpdateTuning={props.onUpdateTuning}
+          />
+        )}
         <ExecutionPolicySection
           isReadOnly={props.isReadOnly}
           tuning={props.tuning}

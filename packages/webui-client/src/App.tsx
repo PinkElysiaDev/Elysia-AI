@@ -31,6 +31,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import { AgentCompanionPane } from './components/agent/AgentCompanionPane.tsx'
 import type { AgentPageContextChip } from './components/agent/AgentComposerDock.tsx'
+import { isPlainRecord } from './components/agent/agent-session-tuning.ts'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
 import { PluginCustomNavPageHost } from './components/PluginUiHost.tsx'
@@ -98,6 +99,10 @@ const THEME_DATA_ATTRIBUTE = 'data-theme'
 const QUERY_CACHE_UPDATED_EVENT = 'updated'
 const QUERY_CACHE_ERROR_ACTION = 'error'
 const ROOT_FALLBACK_PATH = '/'
+const QUERY_STRING_SEPARATOR = '?'
+const HASH_SEPARATOR = '#'
+const SHORTCUT_SIDEBAR_LABEL = '⌘B'
+const SHORTCUT_COMPANION_LABEL = '⌘J'
 const LOG_INSPECTOR_TITLE_PREFIX = '日志 · '
 const PAGE_CONTEXT_ID_PREFIX = 'page:'
 const PAGE_CONTEXT_CHIP_PREFIX = '@当前页面: '
@@ -443,11 +448,7 @@ function buildCurrentPageChip(params: {
 }
 
 function buildGenericInspectorRecord(title: string, payload: unknown): StudioInspectorRecord {
-  const fields =
-    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
-      ? (payload as Readonly<Record<string, unknown>>)
-      : { value: payload }
-  return { title, fields }
+  return { title, fields: isPlainRecord(payload) ? payload : { value: payload } }
 }
 
 function buildLogInspectorRecord(entry: ControlPlaneLogEntry): StudioInspectorRecord {
@@ -472,10 +473,13 @@ function buildLogInspectorRecord(entry: ControlPlaneLogEntry): StudioInspectorRe
 }
 
 function parseRouteString(routePath: string): StudioRoute {
-  const [pathnamePart, queryPart = ''] = routePath.split('?')
-  const cleanedPath = pathnamePart?.split('#')[0] ?? ROOT_FALLBACK_PATH
-  const cleanedSearch = queryPart.split('#')[0] ?? ''
-  return parseStudioLocation(cleanedPath, cleanedSearch.length > 0 ? `?${cleanedSearch}` : '')
+  const [pathnamePart, queryPart = ''] = routePath.split(QUERY_STRING_SEPARATOR)
+  const cleanedPath = pathnamePart?.split(HASH_SEPARATOR)[0] ?? ROOT_FALLBACK_PATH
+  const cleanedSearch = queryPart.split(HASH_SEPARATOR)[0] ?? ''
+  return parseStudioLocation(
+    cleanedPath,
+    cleanedSearch.length > 0 ? `${QUERY_STRING_SEPARATOR}${cleanedSearch}` : '',
+  )
 }
 
 function useAgentCompanionShortcut(onToggleCompanion: () => void): void {
@@ -706,7 +710,7 @@ function buildPaletteActions(params: {
       id: 'ui-sidebar',
       label: params.isSidebarCollapsed ? '展开侧边栏' : '收起侧边栏',
       section: PALETTE_SECTION_UI,
-      shortcut: '⌘B',
+      shortcut: SHORTCUT_SIDEBAR_LABEL,
       onSelect: params.toggleSidebar,
     },
     {
@@ -719,7 +723,7 @@ function buildPaletteActions(params: {
       id: 'ui-agent-companion',
       label: '开关右侧 Agent 对话侧栏',
       section: PALETTE_SECTION_UI,
-      shortcut: '⌘J',
+      shortcut: SHORTCUT_COMPANION_LABEL,
       onSelect: params.toggleAgentCompanion,
     },
   ]
@@ -1117,6 +1121,95 @@ function useStudioNavigation(params: {
   }
 }
 
+function useWorkbenchActions(params: {
+  readonly effectiveRouteKind: StudioRouteKind
+  readonly configuredPlugins: readonly ControlPlaneInstalledPluginSummary[]
+  readonly isSidebarCollapsed: boolean
+  readonly onToggleSidebar: () => void
+  readonly onToggleTheme: () => void
+  readonly toggleAgentCompanion: () => void
+  readonly setAgentCompanionOpen: (isOpen: boolean) => void
+  readonly setAgentCompanionSessionId: (sessionId: string | null) => void
+  readonly openInspector: (record: StudioInspectorRecord) => void
+  readonly navigateGuarded: (nextRoute: StudioRoute, options?: GuardedNavigateOptions) => void
+}) {
+  const handleInspect = useCallback(
+    (title: string, payload: unknown) => {
+      params.openInspector(buildGenericInspectorRecord(title, payload))
+    },
+    [params.openInspector],
+  )
+
+  const handleInspectLogEntry = useCallback(
+    (entry: ControlPlaneLogEntry) => {
+      params.openInspector(buildLogInspectorRecord(entry))
+    },
+    [params.openInspector],
+  )
+
+  const handleToggleTheme = useCallback(
+    () => runThemeViewTransition(params.onToggleTheme),
+    [params.onToggleTheme],
+  )
+
+  const handleOpenPendingApprovals = useCallback(() => {
+    if (params.effectiveRouteKind === StudioRouteKind.CHAT) {
+      params.navigateGuarded({ kind: StudioRouteKind.CHAT })
+      return
+    }
+    const latestPending = useStudioStore.getState().pendingApprovals[0]
+    if (latestPending?.sessionId) {
+      params.setAgentCompanionSessionId(latestPending.sessionId)
+    }
+    params.setAgentCompanionOpen(true)
+  }, [
+    params.effectiveRouteKind,
+    params.navigateGuarded,
+    params.setAgentCompanionOpen,
+    params.setAgentCompanionSessionId,
+  ])
+
+  const handleOpenCompanionInMain = useCallback(
+    (sessionId: string | null) => {
+      params.setAgentCompanionOpen(false)
+      params.navigateGuarded({
+        kind: StudioRouteKind.CHAT,
+        ...(sessionId !== null ? { sessionId } : {}),
+      })
+    },
+    [params.navigateGuarded, params.setAgentCompanionOpen],
+  )
+
+  const paletteActions = useMemo(
+    () =>
+      buildPaletteActions({
+        navigate: params.navigateGuarded,
+        configuredPlugins: params.configuredPlugins,
+        isSidebarCollapsed: params.isSidebarCollapsed,
+        toggleSidebar: params.onToggleSidebar,
+        toggleTheme: handleToggleTheme,
+        toggleAgentCompanion: params.toggleAgentCompanion,
+      }),
+    [
+      params.configuredPlugins,
+      handleToggleTheme,
+      params.navigateGuarded,
+      params.isSidebarCollapsed,
+      params.onToggleSidebar,
+      params.toggleAgentCompanion,
+    ],
+  )
+
+  return {
+    handleInspect,
+    handleInspectLogEntry,
+    handleToggleTheme,
+    handleOpenPendingApprovals,
+    handleOpenCompanionInMain,
+    paletteActions,
+  }
+}
+
 function StudioWorkbench(props: {
   readonly rpcClient: ControlPlaneRpcClient
   readonly queryClient: QueryClient
@@ -1128,6 +1221,7 @@ function StudioWorkbench(props: {
   const ui = useShellUiSlice()
   const { route, navigate } = useStudioRoute()
   const [isSplashDismissed, setIsSplashDismissed] = useState(false)
+  const [isCompanionResizing, setIsCompanionResizing] = useState(false)
   const dismissSplash = useCallback(() => setIsSplashDismissed(true), [])
 
   useSyncRouteAndSidebar(route, ui.isSidebarCollapsed, ui.setActivePage, ui.setSidebarCollapsed)
@@ -1164,20 +1258,6 @@ function StudioWorkbench(props: {
     onClearUnsavedDraft: ui.clearAllUnsavedDrafts,
   })
 
-  const handleInspect = useCallback(
-    (title: string, payload: unknown) => {
-      ui.openInspector(buildGenericInspectorRecord(title, payload))
-    },
-    [ui.openInspector],
-  )
-
-  const handleInspectLogEntry = useCallback(
-    (entry: ControlPlaneLogEntry) => {
-      ui.openInspector(buildLogInspectorRecord(entry))
-    },
-    [ui.openInspector],
-  )
-
   const configuredPlugins = useMemo(
     () =>
       (catalogQuery.data?.items ?? []).filter(
@@ -1211,58 +1291,18 @@ function StudioWorkbench(props: {
     ],
   )
 
-  const handleToggleTheme = useCallback(
-    () => runThemeViewTransition(ui.onToggleTheme),
-    [ui.onToggleTheme],
-  )
-
-  const handleOpenPendingApprovals = useCallback(() => {
-    if (effectiveRoute.kind === StudioRouteKind.CHAT) {
-      navigation.navigateGuarded({ kind: StudioRouteKind.CHAT })
-      return
-    }
-    const latestPending = useStudioStore.getState().pendingApprovals[0]
-    if (latestPending?.sessionId) {
-      ui.setAgentCompanionSessionId(latestPending.sessionId)
-    }
-    ui.setAgentCompanionOpen(true)
-  }, [
-    effectiveRoute.kind,
-    navigation.navigateGuarded,
-    ui.setAgentCompanionOpen,
-    ui.setAgentCompanionSessionId,
-  ])
-
-  const handleOpenCompanionInMain = useCallback(
-    (sessionId: string | null) => {
-      ui.setAgentCompanionOpen(false)
-      navigation.navigateGuarded({
-        kind: StudioRouteKind.CHAT,
-        ...(sessionId !== null ? { sessionId } : {}),
-      })
-    },
-    [navigation.navigateGuarded, ui.setAgentCompanionOpen],
-  )
-
-  const paletteActions = useMemo(
-    () =>
-      buildPaletteActions({
-        navigate: navigation.navigateGuarded,
-        configuredPlugins,
-        isSidebarCollapsed: ui.isSidebarCollapsed,
-        toggleSidebar: ui.onToggleSidebar,
-        toggleTheme: handleToggleTheme,
-        toggleAgentCompanion: ui.toggleAgentCompanion,
-      }),
-    [
-      configuredPlugins,
-      handleToggleTheme,
-      navigation.navigateGuarded,
-      ui.isSidebarCollapsed,
-      ui.onToggleSidebar,
-      ui.toggleAgentCompanion,
-    ],
-  )
+  const actions = useWorkbenchActions({
+    effectiveRouteKind: effectiveRoute.kind,
+    configuredPlugins,
+    isSidebarCollapsed: ui.isSidebarCollapsed,
+    onToggleSidebar: ui.onToggleSidebar,
+    onToggleTheme: ui.onToggleTheme,
+    toggleAgentCompanion: ui.toggleAgentCompanion,
+    setAgentCompanionOpen: ui.setAgentCompanionOpen,
+    setAgentCompanionSessionId: ui.setAgentCompanionSessionId,
+    openInspector: ui.openInspector,
+    navigateGuarded: navigation.navigateGuarded,
+  })
 
   const companionPane = ui.isAgentCompanionOpen ? (
     <AgentCompanionPane
@@ -1272,9 +1312,9 @@ function StudioWorkbench(props: {
       sessionId={ui.agentCompanionSessionId}
       currentPageChip={currentPageChip}
       onResizeWidthPx={ui.setAgentCompanionWidthPx}
+      onResizingChange={setIsCompanionResizing}
       onChangeSessionId={ui.setAgentCompanionSessionId}
-      onOpenInMainWorkspace={handleOpenCompanionInMain}
-      onClose={() => ui.setAgentCompanionOpen(false)}
+      onOpenInMainWorkspace={actions.handleOpenCompanionInMain}
     />
   ) : null
 
@@ -1290,15 +1330,18 @@ function StudioWorkbench(props: {
         configuredPlugins={configuredPlugins}
         manifestMcpApps={manifestQuery.data?.mcpApps}
         theme={ui.theme}
-        onToggleTheme={handleToggleTheme}
+        onToggleTheme={actions.handleToggleTheme}
         isSidebarCollapsed={ui.isSidebarCollapsed}
         onToggleSidebar={ui.onToggleSidebar}
         wsStatusBadge={<WsStatusBadge />}
-        pendingApprovalBadge={<PendingApprovalBadge onOpenApprovals={handleOpenPendingApprovals} />}
+        pendingApprovalBadge={
+          <PendingApprovalBadge onOpenApprovals={actions.handleOpenPendingApprovals} />
+        }
         topBanners={<StudioStatusBanners onApplyBuildUpdate={props.onApplyBuildUpdate} />}
         onOpenCommandPalette={() => ui.setCommandPaletteOpen(true)}
         isCompanionOpen={ui.isAgentCompanionOpen}
         companionWidthPx={ui.agentCompanionWidthPx}
+        isCompanionResizing={isCompanionResizing}
         onToggleCompanion={ui.toggleAgentCompanion}
         companionPane={companionPane}
         hasMemory={hasMemory}
@@ -1320,15 +1363,15 @@ function StudioWorkbench(props: {
           onToggleSidebar: ui.onToggleSidebar,
           onNavigateRoute: navigation.navigateGuarded,
           onOpenRouteString: navigation.handleOpenRouteString,
-          onInspect: handleInspect,
-          onInspectLogEntry: handleInspectLogEntry,
+          onInspect: actions.handleInspect,
+          onInspectLogEntry: actions.handleInspectLogEntry,
           onDismissSplash: dismissSplash,
         })}
       </StudioShell>
       <WorkbenchOverlays
         isCommandPaletteOpen={ui.isCommandPaletteOpen}
         onCommandPaletteChange={ui.setCommandPaletteOpen}
-        paletteActions={paletteActions}
+        paletteActions={actions.paletteActions}
         isInspectorOpen={ui.isInspectorOpen}
         inspectorRecord={ui.inspectorRecord}
         onCloseInspector={ui.closeInspector}
