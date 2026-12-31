@@ -7,6 +7,7 @@ import {
   type ApprovalResolvedEvent,
 } from '../loop/types.ts'
 import type { PrincipalRef } from '../session/types.ts'
+import { extractAbortReason } from '../tools/pipeline-shared.ts'
 import type { ToolLogger } from '../tools/types.ts'
 
 const MIN_NON_EMPTY_LENGTH = 1
@@ -240,6 +241,8 @@ export interface SubagentLaunchCommonInput {
   readonly isBackground?: boolean
   /** Optional execution backend ID overriding the default `'in-process'` backend (e.g. an ACP backend). */
   readonly backendId?: string
+  /** Optional session-scoped working directory forwarded to child tool contexts. */
+  readonly workingDirectory?: string
   /** Optional opaque metadata attached to child session Turn records and ACP envelopes. */
   readonly metadata?: Readonly<Record<string, unknown>>
   /** Optional parent cancellation signal cascaded immediately to the child subagent. */
@@ -362,6 +365,8 @@ export interface AgentExecutionRequest {
   readonly seededMessages: readonly LlmMessage[]
   /** Combined abort signal cascading parent cancellation, manual cancel, and manager shutdown. */
   readonly signal: AbortSignal
+  /** Optional session-scoped working directory inherited from the parent turn or launch input. */
+  readonly workingDirectory?: string
   readonly metadata?: Readonly<Record<string, unknown>>
 }
 
@@ -504,12 +509,5 @@ export function createSubagentCancelError(reason: string): ElysiaError {
  * @returns Normalized reason text or `'subagent_cancelled'`.
  */
 export function extractSubagentAbortReason(signal: AbortSignal, fallbackError?: unknown): string {
-  const candidate = signal.aborted ? signal.reason : fallbackError
-  if (typeof candidate === 'string' && candidate.trim().length > 0) {
-    return candidate.trim()
-  }
-  if (candidate instanceof Error && candidate.message.trim().length > 0) {
-    return candidate.message.trim()
-  }
-  return DEFAULT_SUBAGENT_CANCEL_REASON
+  return extractAbortReason(signal, DEFAULT_SUBAGENT_CANCEL_REASON, fallbackError)
 }

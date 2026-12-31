@@ -1,7 +1,7 @@
 import { ElysiaError } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { ContentBlockType } from '../llm/types.ts'
-import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
+import { formatErrorMessage, raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import {
   ToolApprovalPolicy,
   ToolCategory,
@@ -111,8 +111,23 @@ function mapUnknownSubagentToolError(error: unknown): ToolExecutionResult {
   if (ElysiaError.is(error)) {
     return createSubagentToolError(error.code, error.message, error.retryable)
   }
-  const message = error instanceof Error ? error.message : String(error)
-  return createSubagentToolError(SubagentErrorCode.INVALID_INPUT, message)
+  return createSubagentToolError(SubagentErrorCode.INVALID_INPUT, formatErrorMessage(error))
+}
+
+function createJsonToolResult(
+  payload: unknown,
+  metadata: Readonly<Record<string, unknown>>,
+): ToolExecutionResult {
+  return Object.freeze({
+    ok: true,
+    content: Object.freeze([
+      Object.freeze({
+        type: ContentBlockType.TEXT,
+        text: JSON.stringify(payload),
+      }),
+    ]),
+    metadata,
+  })
 }
 
 function formatBackgroundLaunchResult(handle: SubagentHandle): ToolExecutionResult {
@@ -125,16 +140,7 @@ function formatBackgroundLaunchResult(handle: SubagentHandle): ToolExecutionResu
     isBackground: true,
     allowedTools: handle.allowedTools,
   })
-  return Object.freeze({
-    ok: true,
-    content: Object.freeze([
-      Object.freeze({
-        type: ContentBlockType.TEXT,
-        text: JSON.stringify(payload),
-      }),
-    ]),
-    metadata: payload,
-  })
+  return createJsonToolResult(payload, payload)
 }
 
 function formatForegroundSubagentResult(result: SubagentResult): ToolExecutionResult {
@@ -160,8 +166,23 @@ function formatForegroundSubagentResult(result: SubagentResult): ToolExecutionRe
   })
 }
 
-function canSessionAccessRun(sessionId: string, run: SubagentRunRecord): boolean {
-  return run.parentSessionId === sessionId || run.rootSessionId === sessionId
+function findAccessibleSubagentRun(
+  manager: SubagentManagerApi,
+  sessionId: string,
+  subagentId: string,
+): SubagentRunRecord | null {
+  const run = manager.getRun(subagentId)
+  if (!run || (run.parentSessionId !== sessionId && run.rootSessionId !== sessionId)) {
+    return null
+  }
+  return run
+}
+
+function createRunNotFoundError(subagentId: string): ToolExecutionResult {
+  return createSubagentToolError(
+    SubagentErrorCode.RUN_NOT_FOUND,
+    `Subagent "${subagentId}" was not found for this session`,
+  )
 }
 
 async function executeSubagentLaunchTool(
@@ -190,6 +211,9 @@ async function executeSubagentLaunchTool(
       systemPrompt: input.systemPrompt,
       isBackground: input.isBackground,
       backendId: input.backendId,
+      ...(runCtx.workingDirectory !== undefined
+        ? { workingDirectory: runCtx.workingDirectory }
+        : {}),
       signal: input.isBackground ? undefined : runCtx.signal,
     })
 
@@ -289,30 +313,18 @@ export function createSubagentStatusTool(
     async execute(resolvedInput, runCtx): Promise<ToolExecutionResult> {
       runCtx.signal.throwIfAborted()
       if (resolvedInput.subagentId !== undefined) {
-        const run = manager.getRun(resolvedInput.subagentId)
-        if (!run || !canSessionAccessRun(runCtx.sessionId, run)) {
-          return createSubagentToolError(
-            SubagentErrorCode.RUN_NOT_FOUND,
-            `Subagent "${resolvedInput.subagentId}" was not found for this session`,
-          )
+        const run = findAccessibleSubagentRun(manager, runCtx.sessionId, resolvedInput.subagentId)
+        if (!run) {
+          return createRunNotFoundError(resolvedInput.subagentId)
         }
-        return Object.freeze({
-          ok: true,
-          content: Object.freeze([
-            Object.freeze({ type: ContentBlockType.TEXT, text: JSON.stringify(run) }),
-          ]),
-          metadata: Object.freeze({ subagentId: run.subagentId, status: run.status }),
-        })
+        return createJsonToolResult(
+          run,
+          Object.freeze({ subagentId: run.subagentId, status: run.status }),
+        )
       }
 
       const runs = manager.listRuns(runCtx.sessionId)
-      return Object.freeze({
-        ok: true,
-        content: Object.freeze([
-          Object.freeze({ type: ContentBlockType.TEXT, text: JSON.stringify({ runs }) }),
-        ]),
-        metadata: Object.freeze({ count: runs.length }),
-      })
+      return createJsonToolResult({ runs }, Object.freeze({ count: runs.length }))
     },
   }
 }
@@ -342,12 +354,9 @@ export function createSubagentCancelTool(
     tags: SUBAGENT_TOOL_TAGS,
     async execute(resolvedInput, runCtx): Promise<ToolExecutionResult> {
       runCtx.signal.throwIfAborted()
-      const run = manager.getRun(resolvedInput.subagentId)
-      if (!run || !canSessionAccessRun(runCtx.sessionId, run)) {
-        return createSubagentToolError(
-          SubagentErrorCode.RUN_NOT_FOUND,
-          `Subagent "${resolvedInput.subagentId}" was not found for this session`,
-        )
+      const run = findAccessibleSubagentRun(manager, runCtx.sessionId, resolvedInput.subagentId)
+      if (!run) {
+        return createRunNotFoundError(resolvedInput.subagentId)
       }
 
       const isCancelled = await manager.cancel(resolvedInput.subagentId, resolvedInput.reason)
@@ -356,13 +365,7 @@ export function createSubagentCancelTool(
         isCancelled,
         status: manager.getRun(resolvedInput.subagentId)?.status ?? run.status,
       })
-      return Object.freeze({
-        ok: true,
-        content: Object.freeze([
-          Object.freeze({ type: ContentBlockType.TEXT, text: JSON.stringify(payload) }),
-        ]),
-        metadata: payload,
-      })
+      return createJsonToolResult(payload, payload)
     },
   }
 }

@@ -51,12 +51,27 @@ import {
   type AgentEventRecord,
   AgentEventType,
   type AppendEventInput,
+  type PlanSubmittedPayload,
   type PrincipalRef,
+  type SessionModeChangedPayload,
+  SessionModeChangeSource,
   type SpillLocator,
   type ToolResultPayload,
 } from '../session/types.ts'
 import type { FiveGateStepOptions } from '../tools/pipeline.ts'
-import { isReadOnlyToolEntry, raceWithAbortSignal } from '../tools/pipeline-shared.ts'
+import {
+  extractAbortReason,
+  formatErrorMessage,
+  isReadOnlyToolEntry,
+  normalizeOptionalTrimmedString,
+  raceWithAbortSignal,
+} from '../tools/pipeline-shared.ts'
+import {
+  ENTER_PLAN_MODE_TOOL_NAME,
+  EXIT_PLAN_MODE_TOOL_NAME,
+  PLAN_SUBMITTED_METADATA_KIND,
+  supersedePendingSessionPlans,
+} from '../tools/plan-tools.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { ToolSearch } from '../tools/tool-search.ts'
 import {
@@ -82,6 +97,7 @@ import {
   AgentErrorCode,
   AgentEventName,
   type AgentLoopConfig,
+  type AgentModeChangedEvent,
   type AgentStepContext,
   type AgentTurnDeltaEvent,
   type AgentTurnEndEvent,
@@ -106,8 +122,10 @@ const PLAN_MODE_SECTION_ID = 'turn:plan-mode'
 const PLAN_MODE_DIRECTIVE = [
   '<plan-mode-directive>',
   'Current turn is in **Plan Mode (read-only research & planning)**.',
-  '- Only read-only inspection tools are available; do not attempt any state modifications.',
-  '- Inspect relevant context as needed, then output a clear, structured Markdown execution plan (目标结论、分步实施方案、关键风险或待确认项) and wait for the user to approve execution.',
+  '1. 使用只读工具（如 `read`、`glob`、`grep`）深入调研相关代码与上下文，严禁猜测未读文件；',
+  '2. 若存在关键需求歧义且可用 `ask_user_question`，先向用户提问澄清；',
+  '3. 整理包含问题根因、涉及文件清单、分步实施细节与验证方案的完整 Markdown 计划书；',
+  '4. **必须调用 `exit_plan_mode({ title, plan })`** 提交完整 Markdown 计划书并暂停等待用户确认（严禁在规划模式下修改任何文件或执行写操作，也不要仅在普通回复里口头输出计划而不调用 `exit_plan_mode`）。',
   '</plan-mode-directive>',
 ].join('\n')
 const SYNTHETIC_TOOL_CALL_ID_PREFIX = 'call_'
@@ -234,10 +252,6 @@ interface PendingInjectedPrompt {
   readonly source: string
 }
 
-function formatErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function resolveLlmErrorCode(error: unknown): string {
   return ElysiaError.is(error) ? error.code : LlmErrorCode.UPSTREAM_ERROR
 }
@@ -261,14 +275,7 @@ function isAbortSignalError(signal: AbortSignal, error: unknown): boolean {
 }
 
 function extractAbortReasonText(signal: AbortSignal, error: unknown): string {
-  const candidate = signal.aborted ? signal.reason : error
-  if (typeof candidate === 'string' && candidate.trim().length > 0) {
-    return candidate.trim()
-  }
-  if (candidate instanceof Error && candidate.message.trim().length > 0) {
-    return candidate.message.trim()
-  }
-  return DEFAULT_CANCEL_REASON
+  return extractAbortReason(signal, DEFAULT_CANCEL_REASON, error)
 }
 
 function createIncompleteStreamError(
@@ -409,13 +416,14 @@ function resolveMemorySceneForFilterContext(
 function buildTurnPromptComposeInput(
   options: TurnMachineOptions,
   params: {
+    readonly executionMode: TurnExecutionMode
     readonly activeProfile: AgentProfileDefinition | undefined
     readonly resolveCtx: AgentProfileResolveContext
     readonly visibleTools: readonly LlmToolDefinition[]
     readonly shouldIncludeDeferredTool: (tool: ToolEntryMetadata) => boolean
   },
 ): PromptComposeInput {
-  const isPlanMode = options.executionMode === TurnExecutionMode.PLAN
+  const isPlanMode = params.executionMode === TurnExecutionMode.PLAN
   const profileSections = params.activeProfile?.resolveSystemSections?.(params.resolveCtx) ?? []
   const extraSections: PromptSection[] = [
     ...profileSections,
@@ -758,6 +766,7 @@ export class TurnMachine {
   private readonly disabledToolSet: ReadonlySet<string>
 
   private currentPhase: TurnPhase = TurnPhase.PROCESSING_INPUT
+  private currentExecutionMode: TurnExecutionMode
   private stepCount = 0
   private continuationCount = 0
   private stopHookRetryCount = 0
@@ -777,6 +786,7 @@ export class TurnMachine {
   constructor(options: TurnMachineOptions) {
     this.options = options
     this.now = options.now ?? Date.now
+    this.currentExecutionMode = options.executionMode ?? TurnExecutionMode.DEFAULT
     this.allowedToolSet = options.allowedTools !== undefined ? new Set(options.allowedTools) : null
     this.disabledToolSet = new Set(options.disabledTools ?? [])
   }
@@ -852,11 +862,8 @@ export class TurnMachine {
       startedPayload.metadata = this.options.metadata
       userPayload.metadata = this.options.metadata
     }
-    if (
-      this.options.executionMode !== undefined &&
-      this.options.executionMode !== TurnExecutionMode.DEFAULT
-    ) {
-      userPayload.executionMode = this.options.executionMode
+    if (this.currentExecutionMode !== TurnExecutionMode.DEFAULT) {
+      userPayload.executionMode = this.currentExecutionMode
     }
     if (
       this.options.approvalMode !== undefined &&
@@ -957,6 +964,7 @@ export class TurnMachine {
     // Stage B: compose prompt with tool-owned guidance strictly from active visible tools.
     const composedPrompt = this.options.promptComposer.compose(
       buildTurnPromptComposeInput(this.options, {
+        executionMode: this.currentExecutionMode,
         activeProfile,
         resolveCtx,
         visibleTools: tools,
@@ -966,7 +974,7 @@ export class TurnMachine {
 
     const prepared = await this.prepareStepMessages(activeEvents, composedPrompt.estimatedTokens)
     const messages = prepared.messages
-    if (prepared.didCompact) {
+    if (prepared.hasCompacted) {
       activeEvents = prepared.activeEvents
       tools = this.resolveVisibleStepTools(activeEvents, profilePolicy)
     }
@@ -1083,13 +1091,13 @@ export class TurnMachine {
   ): Promise<{
     readonly messages: readonly LlmMessage[]
     readonly activeEvents: readonly AgentEventRecord[]
-    readonly didCompact: boolean
+    readonly hasCompacted: boolean
   }> {
     if (!this.options.compaction) {
       return {
         messages: deriveMessages(initialEvents),
         activeEvents: initialEvents,
-        didCompact: false,
+        hasCompacted: false,
       }
     }
     const autoResult = await this.options.compaction.autoCompact({
@@ -1103,9 +1111,9 @@ export class TurnMachine {
       const refreshedEvents = await this.options.appender.loadEventsFromLatestReplace(
         this.options.sessionId,
       )
-      return { messages: autoResult.messages, activeEvents: refreshedEvents, didCompact: true }
+      return { messages: autoResult.messages, activeEvents: refreshedEvents, hasCompacted: true }
     }
-    return { messages: autoResult.messages, activeEvents: initialEvents, didCompact: false }
+    return { messages: autoResult.messages, activeEvents: initialEvents, hasCompacted: false }
   }
 
   private isToolPermitted(toolName: string): boolean {
@@ -1128,7 +1136,7 @@ export class TurnMachine {
     metadata: ToolEntryMetadata | undefined,
     profilePolicy: AgentProfileToolPolicy | undefined,
   ): boolean {
-    if (this.options.executionMode === TurnExecutionMode.PLAN && !isReadOnlyToolEntry(metadata)) {
+    if (this.currentExecutionMode === TurnExecutionMode.PLAN && !isReadOnlyToolEntry(metadata)) {
       return false
     }
     if (!isToolAllowedByProfilePolicy(toolName, metadata, profilePolicy)) {
@@ -1350,8 +1358,9 @@ export class TurnMachine {
       ...(this.options.approvalMode !== undefined
         ? { approvalMode: this.options.approvalMode }
         : {}),
-      ...(this.options.executionMode !== undefined
-        ? { executionMode: this.options.executionMode }
+      executionMode: this.currentExecutionMode,
+      ...(this.options.workingDirectory !== undefined
+        ? { workingDirectory: this.options.workingDirectory }
         : {}),
       onAwaitingApproval: () => {
         this.setPhase(TurnPhase.AWAITING_PERMISSION)
@@ -1644,7 +1653,89 @@ export class TurnMachine {
 
     this.setPhase(TurnPhase.AGGREGATING_RESULTS)
     await this.commitToolResultEvents(stepId, batchItems)
+    await this.handlePlanToolTransitions(stepId, batchItems)
     return batchItems.some((batchItem) => batchItem.shouldStopTurn)
+  }
+
+  private async handlePlanToolTransitions(
+    stepId: string,
+    batchItems: readonly ToolBatchExecutionItem[],
+  ): Promise<void> {
+    for (const batchItem of batchItems) {
+      if (!batchItem.result.ok) continue
+      if (
+        batchItem.toolName === ENTER_PLAN_MODE_TOOL_NAME &&
+        this.currentExecutionMode !== TurnExecutionMode.PLAN
+      ) {
+        await this.transitionIntoPlanMode(stepId, batchItem)
+        continue
+      }
+      if (batchItem.toolName === EXIT_PLAN_MODE_TOOL_NAME) {
+        await this.recordSubmittedPlan(stepId, batchItem)
+      }
+    }
+  }
+
+  private async transitionIntoPlanMode(
+    stepId: string,
+    batchItem: ToolBatchExecutionItem,
+  ): Promise<void> {
+    this.currentExecutionMode = TurnExecutionMode.PLAN
+    const reason = normalizeOptionalTrimmedString(batchItem.result.metadata?.reason)
+    const modeChange: SessionModeChangedPayload = {
+      executionMode: TurnExecutionMode.PLAN,
+      source: SessionModeChangeSource.TOOL,
+      toolCallId: batchItem.toolCallId,
+      ...(reason !== undefined ? { reason } : {}),
+    }
+    await this.options.appender.append({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      type: AgentEventType.SESSION_MODE_CHANGED,
+      surface: EventSurface.APPEND,
+      payload: modeChange as unknown as Readonly<Record<string, unknown>>,
+      createdAt: this.now(),
+    })
+    this.emitModeChanged({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      ...modeChange,
+    })
+  }
+
+  private async recordSubmittedPlan(
+    stepId: string,
+    batchItem: ToolBatchExecutionItem,
+  ): Promise<void> {
+    const metadata = batchItem.result.metadata
+    if (!isPlainRecord(metadata) || metadata.kind !== PLAN_SUBMITTED_METADATA_KIND) return
+    const title = typeof metadata.title === 'string' ? metadata.title.trim() : ''
+    const plan = typeof metadata.plan === 'string' ? metadata.plan.trim() : ''
+    if (title.length === 0 || plan.length === 0) return
+
+    const planId =
+      typeof metadata.planId === 'string' && metadata.planId.length > 0
+        ? metadata.planId
+        : batchItem.toolCallId
+    const nowMs = this.now()
+    await supersedePendingSessionPlans(
+      this.options.appender,
+      this.options.sessionId,
+      this.options.turnId,
+      nowMs,
+      stepId,
+    )
+    const payload: PlanSubmittedPayload = { planId, title, plan }
+    await this.options.appender.append({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      type: AgentEventType.PLAN_SUBMITTED,
+      surface: EventSurface.APPEND,
+      payload: payload as unknown as Readonly<Record<string, unknown>>,
+      createdAt: nowMs,
+    })
   }
 
   private async executeBatchRespectingToolRestrictions(
@@ -1988,6 +2079,19 @@ export class TurnMachine {
         .warn(
           { err: error, turnId: this.options.turnId, stepId },
           'agent/turn-delta observer failed',
+        )
+    }
+  }
+
+  private emitModeChanged(event: AgentModeChangedEvent): void {
+    try {
+      this.options.ctx.emit(AgentEventName.MODE_CHANGED, Object.freeze(event))
+    } catch (error: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .warn(
+          { err: error, turnId: this.options.turnId, sessionId: this.options.sessionId },
+          'agent/mode-changed observer failed',
         )
     }
   }

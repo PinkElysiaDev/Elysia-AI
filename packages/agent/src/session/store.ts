@@ -739,29 +739,6 @@ export class EventAppender {
     return row ? mapSessionRow(row) : null
   }
 
-  private async updateSessionColumns(
-    sessionId: string,
-    patch: {
-      readonly status?: AgentSessionStatus
-      readonly model_id?: string
-      readonly updated_at: number
-    },
-  ): Promise<void> {
-    this.#assertOpen()
-    await this.#runExclusiveForSession(sessionId, async () => {
-      await this.#db.transaction(async (trx) => {
-        const result = await trx
-          .updateTable('agent_sessions')
-          .set(patch)
-          .where('id', '=', sessionId)
-          .executeTakeFirst()
-        if (result.numUpdatedRows === NO_UPDATED_ROW_COUNT) {
-          throw this.#createSessionNotFoundError(sessionId)
-        }
-      })
-    })
-  }
-
   /**
    * Update `agent_sessions.status` inside the per-session write mutex.
    *
@@ -774,7 +751,7 @@ export class EventAppender {
     status: AgentSessionStatus,
     updatedAt: number = this.#now(),
   ): Promise<void> {
-    await this.updateSessionColumns(sessionId, { status, updated_at: updatedAt })
+    await this.#updateSessionColumns(sessionId, { status, updated_at: updatedAt })
   }
 
   /**
@@ -789,16 +766,54 @@ export class EventAppender {
     modelId: string,
     updatedAt: number = this.#now(),
   ): Promise<void> {
-    await this.updateSessionColumns(sessionId, { model_id: modelId, updated_at: updatedAt })
+    await this.#updateSessionColumns(sessionId, { model_id: modelId, updated_at: updatedAt })
   }
 
   /**
-   * Mark a session as `archived`.
+   * Mark a session as `archived` without overwriting `updated_at`.
    *
    * @param sessionId - Target session identifier.
    */
   async archiveSession(sessionId: string): Promise<void> {
-    await this.updateSessionStatus(sessionId, AgentSessionStatus.ARCHIVED)
+    await this.#updateSessionColumns(sessionId, { status: AgentSessionStatus.ARCHIVED })
+  }
+
+  /**
+   * Restore an archived session to `idle` without overwriting `updated_at`.
+   *
+   * @param sessionId - Target session identifier.
+   */
+  async unarchiveSession(sessionId: string): Promise<void> {
+    await this.#updateSessionColumns(sessionId, { status: AgentSessionStatus.IDLE })
+  }
+
+  /**
+   * Permanently delete a session and its owned approval/event rows inside an ACID transaction.
+   *
+   * Clears `parent_session_id` on any child sessions before deleting the parent row.
+   *
+   * @param sessionId - Target session identifier.
+   */
+  async deleteSession(sessionId: string): Promise<void> {
+    this.#assertOpen()
+    await this.#runExclusiveForSession(sessionId, async () => {
+      await this.#db.transaction(async (trx) => {
+        await trx
+          .updateTable('agent_sessions')
+          .set({ parent_session_id: null })
+          .where('parent_session_id', '=', sessionId)
+          .execute()
+        await trx.deleteFrom('agent_approvals').where('session_id', '=', sessionId).execute()
+        await trx.deleteFrom('agent_events').where('session_id', '=', sessionId).execute()
+        const result = await trx
+          .deleteFrom('agent_sessions')
+          .where('id', '=', sessionId)
+          .executeTakeFirst()
+        if (result.numDeletedRows === NO_UPDATED_ROW_COUNT) {
+          throw this.#createSessionNotFoundError(sessionId)
+        }
+      })
+    })
   }
 
   /**
@@ -1130,6 +1145,29 @@ export class EventAppender {
     while (this.#inFlightWrites.size > 0) {
       await Promise.allSettled([...this.#inFlightWrites])
     }
+  }
+
+  async #updateSessionColumns(
+    sessionId: string,
+    patch: {
+      readonly status?: AgentSessionStatus
+      readonly model_id?: string
+      readonly updated_at?: number
+    },
+  ): Promise<void> {
+    this.#assertOpen()
+    await this.#runExclusiveForSession(sessionId, async () => {
+      await this.#db.transaction(async (trx) => {
+        const result = await trx
+          .updateTable('agent_sessions')
+          .set(patch)
+          .where('id', '=', sessionId)
+          .executeTakeFirst()
+        if (result.numUpdatedRows === NO_UPDATED_ROW_COUNT) {
+          throw this.#createSessionNotFoundError(sessionId)
+        }
+      })
+    })
   }
 
   #assertOpen(): void {

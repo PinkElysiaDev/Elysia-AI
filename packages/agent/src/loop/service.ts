@@ -1,3 +1,4 @@
+import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { AgentSessionStatus, ApprovalStatus, EventSurface } from '@elysia-ai/database'
 import {
@@ -69,8 +70,13 @@ import {
   type AgentSessionRecord,
   type AppendEventInput,
   type CrashRecoveryReport,
+  PlanResolution,
+  type PlanResolvedPayload,
   type PrincipalRef,
+  parsePrincipalRef,
   SessionErrorCode,
+  type SessionModeChangedPayload,
+  SessionModeChangeSource,
 } from '../session/types.ts'
 import {
   type AgentExecutionBackend,
@@ -112,6 +118,19 @@ import {
   type ToolOutputSpillContext,
 } from '../tools/pipeline.ts'
 import {
+  extractAbortReason,
+  formatErrorMessage,
+  normalizeOptionalTrimmedString,
+  waitWithGraceTimeout,
+} from '../tools/pipeline-shared.ts'
+import {
+  createBuiltinPlanTools,
+  PLAN_LIFECYCLE_EVENT_TYPES,
+  parseSubmittedPlanEvent,
+  resolveLatestExecutionModeFromEvents,
+  supersedePendingSessionPlans,
+} from '../tools/plan-tools.ts'
+import {
   createToolNamespaceGrant,
   createToolRegistry,
   type ToolRegistry,
@@ -130,6 +149,7 @@ import {
   type ToolFilterContext,
   type ToolListFilter,
   type ToolRegistryChangeListener,
+  TurnExecutionMode,
 } from '../tools/types.ts'
 import {
   createDurableInbox,
@@ -145,10 +165,12 @@ import {
   AgentEventName,
   type AgentLoopConfig,
   AgentLoopConfigSchema,
+  type AgentModeChangedEvent,
   type AgentServiceApi,
   type AgentStepContext,
   type AgentThreadView,
   type CreateAgentSessionInput,
+  type ExecuteApprovedPlanInput,
   type ForkAgentSessionInput,
   InboxMode,
   type ListSessionEventsQuery,
@@ -179,6 +201,24 @@ const DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY = 100
 const DEFAULT_SHUTDOWN_ABORT_REASON = 'service_shutdown'
 const DEFAULT_MANUAL_CANCEL_REASON = 'turn_cancelled'
 const SESSION_ARCHIVED_CANCEL_REASON = 'session_archived'
+const SESSION_DELETED_CANCEL_REASON = 'session_deleted'
+const PLAN_DIR_SEGMENT = '.elysia'
+const PLANS_SUBDIR_SEGMENT = 'plans'
+const PLAN_FILE_PREFIX = 'plan-'
+const PLAN_FILE_SUFFIX = '.md'
+const SAFE_SESSION_FILENAME_PATTERN = /[^a-zA-Z0-9_-]/g
+const SAFE_FILENAME_REPLACEMENT = '_'
+const PLAN_FILE_ENCODING = 'utf8'
+const FALLBACK_PRINCIPAL_DISPLAY_NAME = 'user'
+const FALLBACK_PRINCIPAL_ROLE = 'member'
+const PLAN_AND_MODE_EVENT_TYPES: readonly AgentEventType[] = Object.freeze([
+  AgentEventType.SESSION_MODE_CHANGED,
+  AgentEventType.PLAN_SUBMITTED,
+  AgentEventType.PLAN_RESOLVED,
+])
+const USER_MESSAGE_EVENT_TYPES: readonly AgentEventType[] = Object.freeze([
+  AgentEventType.USER_MESSAGE,
+])
 const ABORT_EVENT_NAME = 'abort' as const
 const DATA_DIR_SEGMENT = 'data'
 const SPILLS_DIR_SEGMENT = 'spills'
@@ -301,11 +341,17 @@ interface ActiveTurnEntry {
   readonly metadata?: Readonly<Record<string, unknown>>
   readonly filterContext?: ToolFilterContext
   readonly allowedTools?: readonly string[]
+  readonly workingDirectory?: string
   readonly startedAt: number
   readonly abortController: AbortController
   readonly done: Promise<TurnOutcome>
   phase: TurnPhase
   stepCount: number
+}
+
+interface TurnAdmissionFlags {
+  readonly shouldSkipPendingPlanSupersede?: boolean
+  readonly shouldSkipModeChangedEvent?: boolean
 }
 
 interface FollowupWaiter {
@@ -323,14 +369,7 @@ interface AdmittedTurnInput extends SubmitTurnInput {
 }
 
 function extractSignalAbortReason(signal: AbortSignal): string {
-  const reason: unknown = signal.reason
-  if (typeof reason === 'string' && reason.trim().length > 0) {
-    return reason.trim()
-  }
-  if (reason instanceof Error && reason.message.trim().length > 0) {
-    return reason.message.trim()
-  }
-  return DEFAULT_MANUAL_CANCEL_REASON
+  return extractAbortReason(signal, DEFAULT_MANUAL_CANCEL_REASON)
 }
 
 function createAbortReasonError(reason: string): ElysiaError {
@@ -354,23 +393,6 @@ function createCancelledOutcome(sessionId: string, turnId: string, reason: strin
     errorCode: AgentErrorCode.TURN_CANCELLED,
     errorMessage: reason,
   })
-}
-
-function waitWithGraceTimeout(
-  promises: readonly Promise<unknown>[],
-  graceMs: number,
-): Promise<void> {
-  if (promises.length === 0) return Promise.resolve()
-  let timerId: ReturnType<typeof setTimeout> | undefined
-  const timeoutPromise = new Promise<void>((resolve) => {
-    timerId = setTimeout(resolve, graceMs)
-    timerId.unref?.()
-  })
-  return Promise.race([Promise.allSettled(promises).then(() => undefined), timeoutPromise]).finally(
-    () => {
-      if (timerId !== undefined) clearTimeout(timerId)
-    },
-  )
 }
 
 function resolveDefaultSpillDir(
@@ -539,6 +561,45 @@ function createSessionNotFoundError(sessionId: string): ElysiaError {
   })
 }
 
+function createPlanAlreadyResolvedError(planId: string, detail: string): ElysiaError {
+  return new ElysiaError({
+    code: AgentErrorCode.PLAN_ALREADY_RESOLVED,
+    domain: ErrorDomain.AGENT,
+    message: `Plan "${planId}" ${detail}`,
+    httpStatus: HTTP_STATUS_CONFLICT,
+    retryable: false,
+    details: { planId },
+  })
+}
+
+function createPlanNotFoundError(sessionId: string, planId: string): ElysiaError {
+  return new ElysiaError({
+    code: AgentErrorCode.PLAN_NOT_FOUND,
+    domain: ErrorDomain.AGENT,
+    message: `Plan "${planId}" was not found in session "${sessionId}"`,
+    httpStatus: HTTP_STATUS_NOT_FOUND,
+    retryable: false,
+    details: { sessionId, planId },
+  })
+}
+
+function buildFallbackPrincipal(ownerUserId: string | null): PrincipalRef {
+  return Object.freeze({
+    userId: ownerUserId,
+    displayName: ownerUserId ?? FALLBACK_PRINCIPAL_DISPLAY_NAME,
+    role: FALLBACK_PRINCIPAL_ROLE,
+    isAdmin: false,
+  })
+}
+
+function buildApprovedPlanPromptSection(title: string, planMarkdown: string): string {
+  return `<approved-plan title="${title}">\n${planMarkdown}\n</approved-plan>`
+}
+
+function formatApprovedPlanExecutionPrompt(title: string): string {
+  return `请严格按照已批准的计划「${title}」逐步执行实施。`
+}
+
 function buildEnqueueInboxInput(
   input: SubmitTurnInput,
   requestedMode: InboxMode,
@@ -633,6 +694,7 @@ export class AgentService extends Service implements AgentServiceApi {
   private readonly followupWaiters = new Map<string, FollowupWaiter>()
   private readonly waitingSessionQueue: string[] = []
   private readonly archivingSessions = new Set<string>()
+  private readonly executingPlanLocks = new Set<string>()
   private readonly sessionAdmissionLocks = new KeyedSerialLock()
   private readonly pendingDispatchTasks = new Set<Promise<void>>()
   private readonly activeMaintenanceTasks = new Set<Promise<void>>()
@@ -1009,6 +1071,254 @@ export class AgentService extends Service implements AgentServiceApi {
       })
     } finally {
       this.archivingSessions.delete(sessionId)
+    }
+  }
+
+  /**
+   * Restore an archived session back to `idle` without modifying `updated_at`.
+   *
+   * @param sessionId - Target session identifier.
+   */
+  async unarchiveSession(sessionId: string): Promise<void> {
+    const { appender } = this.requireActiveRuntime()
+    await this.sessionAdmissionLocks.runExclusive(sessionId, () =>
+      appender.unarchiveSession(sessionId),
+    )
+  }
+
+  /**
+   * Cancel active work and permanently delete a session and its owned event/approval rows.
+   *
+   * @param sessionId - Target session identifier.
+   */
+  async deleteSession(sessionId: string): Promise<void> {
+    const { appender } = this.requireActiveRuntime()
+    this.archivingSessions.add(sessionId)
+    try {
+      await this.sessionAdmissionLocks.runExclusive(sessionId, async () => {
+        await this.cancelSessionWorkLocked(sessionId, SESSION_DELETED_CANCEL_REASON)
+        await appender.deleteSession(sessionId)
+      })
+    } finally {
+      this.archivingSessions.delete(sessionId)
+    }
+  }
+
+  /**
+   * Atomically approve a submitted Plan snapshot and launch its execution turn in `default` mode.
+   *
+   * Guarded by both a synchronous in-memory single-flight lock and persisted `plan.resolved`
+   * / newer `plan.submitted` checks so any plan can only be executed once.
+   *
+   * @param input - Target session, plan ID, optional caller principal, and turn tuning overrides.
+   * @returns {@link TurnHandle} for the newly admitted implementation turn.
+   */
+  async executePlan(input: ExecuteApprovedPlanInput): Promise<TurnHandle> {
+    const lockKey = `${input.sessionId}:${input.planId}`
+    if (this.executingPlanLocks.has(lockKey)) {
+      throw createPlanAlreadyResolvedError(input.planId, 'is already being executed or resolved')
+    }
+    this.executingPlanLocks.add(lockKey)
+    try {
+      this.assertAcceptingTurns()
+      if (input.signal?.aborted) {
+        throw createAbortReasonError(extractSignalAbortReason(input.signal))
+      }
+      return await this.sessionAdmissionLocks.runExclusive(input.sessionId, () =>
+        this.executeApprovedPlanLocked(input),
+      )
+    } finally {
+      this.executingPlanLocks.delete(lockKey)
+    }
+  }
+
+  private async executeApprovedPlanLocked(input: ExecuteApprovedPlanInput): Promise<TurnHandle> {
+    const session = await this.requireMutableSession(input.sessionId)
+    if (this.activeTurnsBySession.has(input.sessionId)) {
+      throw new ElysiaError({
+        code: AgentErrorCode.SESSION_BUSY,
+        domain: ErrorDomain.AGENT,
+        message: `Agent session "${input.sessionId}" is busy with an active turn`,
+        httpStatus: HTTP_STATUS_CONFLICT,
+        retryable: true,
+        details: { sessionId: input.sessionId },
+      })
+    }
+
+    const runtime = this.requireActiveRuntime()
+    const targetPlan = await this.resolveExecutablePlan(runtime.appender, input)
+    const nowMs = this.now()
+    const approvalTurnId = generateUuidV7(nowMs)
+    await this.commitPlanApprovalEvents(
+      runtime.appender,
+      input.sessionId,
+      input.planId,
+      approvalTurnId,
+      nowMs,
+    )
+    await this.writeApprovedPlanArtifact(
+      input.sessionId,
+      targetPlan.plan,
+      input.tuning?.workingDirectory,
+    )
+
+    const principal =
+      input.caller ?? (await this.resolvePlanCallerPrincipal(runtime.appender, session))
+    const systemSections = [
+      ...(input.systemSections ?? []),
+      buildApprovedPlanPromptSection(targetPlan.title, targetPlan.plan),
+    ]
+    const tuning = pickTurnExecutionTuning(input.tuning ?? {})
+
+    return this.admitTurnSubmission(
+      {
+        sessionId: input.sessionId,
+        content: [
+          {
+            type: ContentBlockType.TEXT,
+            text: formatApprovedPlanExecutionPrompt(targetPlan.title),
+          },
+        ],
+        principal,
+        ...tuning,
+        executionMode: TurnExecutionMode.DEFAULT,
+        modelId: input.modelId,
+        systemSections,
+        metadata: input.metadata,
+        filterContext: input.filterContext,
+        signal: input.signal,
+      },
+      { shouldSkipPendingPlanSupersede: true, shouldSkipModeChangedEvent: true },
+    )
+  }
+
+  private async resolveExecutablePlan(
+    appender: EventAppender,
+    input: ExecuteApprovedPlanInput,
+  ): Promise<{ readonly planId: string; readonly title: string; readonly plan: string }> {
+    const planEvents = await appender.loadEventsByTypes(input.sessionId, PLAN_LIFECYCLE_EVENT_TYPES)
+    let targetPlan: ReturnType<typeof parseSubmittedPlanEvent> = null
+    for (const event of planEvents) {
+      const parsed = parseSubmittedPlanEvent(event)
+      if (parsed && parsed.planId === input.planId) {
+        targetPlan = parsed
+      }
+    }
+    if (!targetPlan) {
+      throw createPlanNotFoundError(input.sessionId, input.planId)
+    }
+
+    const isAlreadyResolved = planEvents.some(
+      (event) =>
+        event.type === AgentEventType.PLAN_RESOLVED &&
+        isPlainRecord(event.payload) &&
+        event.payload.planId === input.planId,
+    )
+    const hasNewerPlan = planEvents.some(
+      (event) => event.seq > targetPlan.seq && parseSubmittedPlanEvent(event) !== null,
+    )
+    if (isAlreadyResolved || hasNewerPlan) {
+      throw createPlanAlreadyResolvedError(input.planId, 'is already resolved or superseded')
+    }
+    return targetPlan
+  }
+
+  private async commitPlanApprovalEvents(
+    appender: EventAppender,
+    sessionId: string,
+    planId: string,
+    approvalTurnId: string,
+    nowMs: number,
+  ): Promise<void> {
+    const resolvedPayload: PlanResolvedPayload = {
+      planId,
+      resolution: PlanResolution.EXECUTED,
+      resolvedAt: nowMs,
+    }
+    const modePayload: SessionModeChangedPayload = {
+      executionMode: TurnExecutionMode.DEFAULT,
+      source: SessionModeChangeSource.PLAN_APPROVAL,
+      planId,
+    }
+    await appender.appendBatchInSession(sessionId, [
+      {
+        sessionId,
+        turnId: approvalTurnId,
+        stepId: null,
+        type: AgentEventType.PLAN_RESOLVED,
+        surface: EventSurface.APPEND,
+        payload: resolvedPayload as unknown as Readonly<Record<string, unknown>>,
+        createdAt: nowMs,
+      },
+      {
+        sessionId,
+        turnId: approvalTurnId,
+        stepId: null,
+        type: AgentEventType.SESSION_MODE_CHANGED,
+        surface: EventSurface.APPEND,
+        payload: modePayload as unknown as Readonly<Record<string, unknown>>,
+        createdAt: nowMs,
+      },
+    ])
+    this.emitModeChangedEvent({
+      sessionId,
+      turnId: approvalTurnId,
+      ...modePayload,
+    })
+  }
+
+  private async writeApprovedPlanArtifact(
+    sessionId: string,
+    planMarkdown: string,
+    workingDirectory?: string,
+  ): Promise<void> {
+    const baseDir =
+      normalizeOptionalTrimmedString(workingDirectory) ??
+      this.options.workspaceRoot ??
+      process.cwd()
+    const sanitizedSessionId = sessionId.replace(
+      SAFE_SESSION_FILENAME_PATTERN,
+      SAFE_FILENAME_REPLACEMENT,
+    )
+    const plansDir = path.join(baseDir, PLAN_DIR_SEGMENT, PLANS_SUBDIR_SEGMENT)
+    const filePath = path.join(
+      plansDir,
+      `${PLAN_FILE_PREFIX}${sanitizedSessionId}${PLAN_FILE_SUFFIX}`,
+    )
+    try {
+      await mkdir(plansDir, { recursive: true })
+      await writeFile(filePath, planMarkdown, PLAN_FILE_ENCODING)
+    } catch (error: unknown) {
+      this.serviceCtx
+        .logger(AGENT_LOGGER_SCOPE)
+        .warn({ err: error, sessionId, filePath }, 'failed to persist approved plan markdown file')
+    }
+  }
+
+  private async resolvePlanCallerPrincipal(
+    appender: EventAppender,
+    session: AgentSessionRecord,
+  ): Promise<PrincipalRef> {
+    const userEvents = await appender.loadEventsByTypes(session.id, USER_MESSAGE_EVENT_TYPES)
+    for (let index = userEvents.length - 1; index >= 0; index -= 1) {
+      const parsed = parsePrincipalRef(userEvents[index]?.payload.principal)
+      if (parsed !== null) {
+        return parsed
+      }
+    }
+    return buildFallbackPrincipal(session.ownerUserId)
+  }
+
+  private emitModeChangedEvent(event: AgentModeChangedEvent): void {
+    try {
+      this.serviceCtx.emit(AgentEventName.MODE_CHANGED, Object.freeze(event))
+    } catch (error: unknown) {
+      this.serviceCtx
+        .logger(AGENT_LOGGER_SCOPE)
+        .warn(
+          { err: error, sessionId: event.sessionId, turnId: event.turnId },
+          'agent/mode-changed observer failed',
+        )
     }
   }
 
@@ -1537,6 +1847,8 @@ export class AgentService extends Service implements AgentServiceApi {
       defaultContextWindow: this.options.defaultContextWindow,
       resolveParentAllowedTools: (parentSessionId) =>
         this.resolveParentAllowedToolsForSession(deps.toolSearch, parentSessionId),
+      resolveParentWorkingDirectory: (parentSessionId) =>
+        this.activeTurnsBySession.get(parentSessionId)?.workingDirectory,
       onApprovalMirrored: this.options.onSubagentApprovalMirrored,
       onApprovalResolvedMirrored: this.options.onSubagentApprovalResolvedMirrored,
       onParentInboxEnqueued: (parentSessionId) => {
@@ -1660,6 +1972,10 @@ export class AgentService extends Service implements AgentServiceApi {
           }),
         )
       }
+    }
+    for (const planTool of createBuiltinPlanTools()) {
+      if (this.toolRegistry.has(planTool.name)) continue
+      disposables.push(this.toolRegistry.register(planTool, this.serviceCtx))
     }
     return Object.freeze(disposables)
   }
@@ -1880,17 +2196,27 @@ export class AgentService extends Service implements AgentServiceApi {
     return Object.freeze({ ...session, modelId: effectiveModelId })
   }
 
-  private async admitTurnSubmission(input: SubmitTurnInput): Promise<TurnHandle> {
+  private async admitTurnSubmission(
+    input: SubmitTurnInput,
+    flags?: TurnAdmissionFlags,
+  ): Promise<TurnHandle> {
     const fetchedSession = await this.requireMutableSession(input.sessionId)
     if (input.signal?.aborted) {
       throw createAbortReasonError(extractSignalAbortReason(input.signal))
     }
 
     const runtime = this.requireActiveRuntime()
+    const effectiveExecutionMode = await this.reconcileSessionPlanAndMode(
+      runtime.appender,
+      fetchedSession.id,
+      input.executionMode,
+      flags,
+    )
     const effectiveModelId = this.resolveEffectiveModelId(input.modelId, fetchedSession.modelId)
 
     const normalizedInput: AdmittedTurnInput = {
       ...input,
+      ...(effectiveExecutionMode !== undefined ? { executionMode: effectiveExecutionMode } : {}),
       modelId: effectiveModelId,
       metadata: mergeTurnMetadata(input.metadata, input.isMemoryEnabled),
     }
@@ -1927,6 +2253,48 @@ export class AgentService extends Service implements AgentServiceApi {
       externalSignal: normalizedInput.signal,
       ...pickTurnExecutionTuning(normalizedInput),
     })
+  }
+
+  private async reconcileSessionPlanAndMode(
+    appender: EventAppender,
+    sessionId: string,
+    requestedMode: TurnExecutionMode | undefined,
+    flags?: TurnAdmissionFlags,
+  ): Promise<TurnExecutionMode | undefined> {
+    const nowMs = this.now()
+    const attributionTurnId = generateUuidV7(nowMs)
+    if (!flags?.shouldSkipPendingPlanSupersede) {
+      await supersedePendingSessionPlans(appender, sessionId, attributionTurnId, nowMs)
+    }
+
+    const modeEvents = await appender.loadEventsByTypes(sessionId, PLAN_AND_MODE_EVENT_TYPES)
+    const lastRecordedMode = resolveLatestExecutionModeFromEvents(modeEvents)
+    if (requestedMode === undefined) {
+      return lastRecordedMode
+    }
+
+    const effectivePreviousMode = lastRecordedMode ?? TurnExecutionMode.DEFAULT
+    if (!flags?.shouldSkipModeChangedEvent && requestedMode !== effectivePreviousMode) {
+      const modePayload: SessionModeChangedPayload = {
+        executionMode: requestedMode,
+        source: SessionModeChangeSource.USER,
+      }
+      await appender.append({
+        sessionId,
+        turnId: attributionTurnId,
+        stepId: null,
+        type: AgentEventType.SESSION_MODE_CHANGED,
+        surface: EventSurface.APPEND,
+        payload: modePayload as unknown as Readonly<Record<string, unknown>>,
+        createdAt: nowMs,
+      })
+      this.emitModeChangedEvent({
+        sessionId,
+        turnId: attributionTurnId,
+        ...modePayload,
+      })
+    }
+    return requestedMode
   }
 
   private async enqueueFollowupAndRegisterWaiter(
@@ -2186,6 +2554,7 @@ export class AgentService extends Service implements AgentServiceApi {
       readonly metadata?: Readonly<Record<string, unknown>>
       readonly filterContext?: ToolFilterContext
       readonly allowedTools?: readonly string[]
+      readonly workingDirectory?: string
     },
     abortController: AbortController,
   ): {
@@ -2203,6 +2572,7 @@ export class AgentService extends Service implements AgentServiceApi {
       metadata: params.metadata,
       filterContext: params.filterContext,
       allowedTools: params.allowedTools,
+      workingDirectory: params.workingDirectory,
       startedAt: this.now(),
       abortController,
       done,
@@ -2584,7 +2954,7 @@ export class AgentService extends Service implements AgentServiceApi {
     } catch (error: unknown) {
       if (signal.aborted) return null
       const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.EXECUTION_FAILED
-      const message = error instanceof Error ? error.message : String(error)
+      const message = formatErrorMessage(error)
       const rawFailure: ToolExecutionResult = Object.freeze({
         ok: false,
         errorCode,

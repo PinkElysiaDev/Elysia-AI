@@ -47,6 +47,8 @@ export interface ToolStepExecutionOptions {
   readonly approvalMode?: ToolApprovalMode
   /** Optional per-turn execution mode restricting mutations in `plan` mode. */
   readonly executionMode?: TurnExecutionMode
+  /** Optional session-scoped working directory forwarded to tool contexts. */
+  readonly workingDirectory?: string
   /** Optional callback invoked immediately when an individual item settles (used for partial abort recovery). */
   readonly onItemSettled?: (index: number, item: ToolBatchExecutionItem) => void
 }
@@ -239,6 +241,74 @@ export function assertMonotonicGuardDecision(
     throw createMonotonicityViolationError(toolName, strictestPriorRank, attemptedAction)
   }
   return nextRank
+}
+
+/**
+ * Format an unknown thrown value into a concise diagnostic message string.
+ *
+ * @param error - Unknown error value caught from async execution.
+ * @returns `error.message` when `error` is an `Error`, otherwise `String(error)`.
+ */
+export function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Normalize an optional unknown input into a trimmed non-empty string, or `undefined`.
+ *
+ * @param value - Candidate string or untrusted payload value.
+ * @returns Trimmed non-empty string, or `undefined` when blank or non-string.
+ */
+export function normalizeOptionalTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+/**
+ * Extract a concise non-empty cancellation reason from an {@link AbortSignal} or caught error.
+ *
+ * @param signal - Cancellation signal inspected first when aborted.
+ * @param fallbackReason - Default reason returned when neither signal nor error carries text.
+ * @param fallbackError - Optional caught error inspected when `signal` is not aborted.
+ * @returns Normalized non-empty reason text.
+ */
+export function extractAbortReason(
+  signal: AbortSignal,
+  fallbackReason: string,
+  fallbackError?: unknown,
+): string {
+  const candidate = signal.aborted ? signal.reason : fallbackError
+  if (typeof candidate === 'string' && candidate.trim().length > 0) {
+    return candidate.trim()
+  }
+  if (candidate instanceof Error && candidate.message.trim().length > 0) {
+    return candidate.message.trim()
+  }
+  return fallbackReason
+}
+
+/**
+ * Wait for all provided promises to settle up to `graceMs` without keeping the event loop alive.
+ *
+ * @param promises - In-flight promises to drain.
+ * @param graceMs - Maximum milliseconds to wait before resolving.
+ */
+export function waitWithGraceTimeout(
+  promises: readonly Promise<unknown>[],
+  graceMs: number,
+): Promise<void> {
+  if (promises.length === 0) return Promise.resolve()
+  let timerId: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timerId = setTimeout(resolve, graceMs)
+    timerId.unref?.()
+  })
+  return Promise.race([Promise.allSettled(promises).then(() => undefined), timeoutPromise]).finally(
+    () => {
+      if (timerId !== undefined) clearTimeout(timerId)
+    },
+  )
 }
 
 /**

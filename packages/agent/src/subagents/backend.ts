@@ -28,7 +28,7 @@ import {
   type SkillGateValidator,
   type ToolOutputSpillHandler,
 } from '../tools/pipeline.ts'
-import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
+import { formatErrorMessage, raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
 import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/types.ts'
 import type { SandboxMode } from '../tools/types.ts'
@@ -50,6 +50,8 @@ import {
 
 const DEFAULT_CANCEL_REASON = 'subagent_cancelled'
 const HTTP_STATUS_BAD_REQUEST = 400
+const ABORT_ERROR_NAME = 'AbortError'
+const ABORT_EVENT_NAME = 'abort' as const
 
 /**
  * Construction dependencies for {@link InProcessAgentBackend}.
@@ -164,7 +166,7 @@ function isAbortLikeError(signal: AbortSignal, error: unknown): boolean {
   if (ElysiaError.is(error)) {
     return error.code === AgentErrorCode.TURN_CANCELLED
   }
-  return error instanceof Error && error.name === 'AbortError'
+  return error instanceof Error && error.name === ABORT_ERROR_NAME
 }
 
 function buildSubagentTurnMetadata(
@@ -349,6 +351,9 @@ export class InProcessAgentBackend implements AgentExecutionBackend {
       principal: request.principal,
       signal: combinedSignal,
       systemSections: request.systemPrompt ? [request.systemPrompt] : undefined,
+      ...(request.workingDirectory !== undefined
+        ? { workingDirectory: request.workingDirectory }
+        : {}),
       metadata: buildSubagentTurnMetadata(request),
       now: this.#now,
     })
@@ -541,11 +546,11 @@ export abstract class AcpAgentBackendBase implements AgentExecutionBackend {
       const reason = extractSubagentAbortReason(combinedSignal)
       void Promise.resolve(this.cancelRemote?.(request.subagentId, reason)).catch(() => {})
     }
-    combinedSignal.addEventListener('abort', onCombinedAbort, { once: true })
+    combinedSignal.addEventListener(ABORT_EVENT_NAME, onCombinedAbort, { once: true })
 
     const done = this.#executeAndConverge(request, envelope, combinedSignal, startedAt).finally(
       () => {
-        combinedSignal.removeEventListener('abort', onCombinedAbort)
+        combinedSignal.removeEventListener(ABORT_EVENT_NAME, onCombinedAbort)
       },
     )
     return Object.freeze({
@@ -625,11 +630,7 @@ export abstract class AcpAgentBackendBase implements AgentExecutionBackend {
     error: unknown,
   ): SubagentResult {
     const isAborted = isAbortLikeError(signal, error)
-    const reason = isAborted
-      ? extractSubagentAbortReason(signal, error)
-      : error instanceof Error
-        ? error.message
-        : String(error)
+    const reason = isAborted ? extractSubagentAbortReason(signal, error) : formatErrorMessage(error)
     const errorCode = isAborted
       ? AgentErrorCode.TURN_CANCELLED
       : ElysiaError.is(error)

@@ -25,7 +25,9 @@ import type {
   AgentEventRecord,
   AgentSessionRecord,
   CreateSessionInput,
+  DeliveryRoute,
   PrincipalRef,
+  SessionModeChangeSource,
 } from '../session/types.ts'
 import type {
   SubagentForkInput,
@@ -40,6 +42,7 @@ import type {
   ResolveApprovalWithSourceInput,
 } from '../tools/approvals.ts'
 import type { FiveGateStepOptions } from '../tools/pipeline.ts'
+import { normalizeOptionalTrimmedString } from '../tools/pipeline-shared.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type {
   PendingApprovalView,
@@ -142,6 +145,9 @@ export const AgentErrorCode = {
   CONTEXT_OVERFLOW_UNRECOVERABLE: 'AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE',
   SERVICE_STOPPING: 'AGENT_SERVICE_STOPPING',
   SESSION_ARCHIVED: 'AGENT_SESSION_ARCHIVED',
+  SESSION_BUSY: 'AGENT_SESSION_BUSY',
+  PLAN_NOT_FOUND: 'AGENT_PLAN_NOT_FOUND',
+  PLAN_ALREADY_RESOLVED: 'AGENT_PLAN_ALREADY_RESOLVED',
   INBOX_INVALID: 'AGENT_INBOX_INVALID',
 } as const
 
@@ -149,7 +155,7 @@ export const AgentErrorCode = {
 export type AgentErrorCode = (typeof AgentErrorCode)[keyof typeof AgentErrorCode]
 
 /**
- * Authoritative 12 exact Cordis event names emitted or dispatched by `@elysia-ai/agent`.
+ * Authoritative exact Cordis event names emitted or dispatched by `@elysia-ai/agent`.
  */
 export const AgentEventName = {
   TURN_START: 'agent/turn-start',
@@ -164,9 +170,10 @@ export const AgentEventName = {
   EVENT_APPENDED: 'agent/event-appended',
   APPROVAL_REQUESTED: 'agent/approval-requested',
   APPROVAL_RESOLVED: 'agent/approval-resolved',
+  MODE_CHANGED: 'agent/mode-changed',
 } as const
 
-/** Union of all 12 authoritative {@link AgentEventName} keys. */
+/** Union of all authoritative {@link AgentEventName} keys. */
 export type AgentEventName = (typeof AgentEventName)[keyof typeof AgentEventName]
 
 /**
@@ -191,6 +198,8 @@ export interface TurnExecutionTuning {
   readonly approvalMode?: ToolApprovalMode
   /** Optional per-turn execution mode restricting state modifications when set to `'plan'`. */
   readonly executionMode?: TurnExecutionMode
+  /** Optional session-scoped working directory forwarded to tool execution contexts. */
+  readonly workingDirectory?: string
 }
 
 /**
@@ -203,10 +212,8 @@ export interface TurnExecutionTuning {
  * @returns Clean {@link TurnExecutionTuning} subset containing only active overrides.
  */
 export function pickTurnExecutionTuning(source: TurnExecutionTuning): TurnExecutionTuning {
-  const profileId =
-    source.profileId !== undefined && source.profileId.trim().length > 0
-      ? source.profileId.trim()
-      : undefined
+  const profileId = normalizeOptionalTrimmedString(source.profileId)
+  const workingDirectory = normalizeOptionalTrimmedString(source.workingDirectory)
   return {
     ...(profileId !== undefined ? { profileId } : {}),
     ...(source.temperature !== undefined ? { temperature: source.temperature } : {}),
@@ -219,6 +226,7 @@ export function pickTurnExecutionTuning(source: TurnExecutionTuning): TurnExecut
       : {}),
     ...(source.approvalMode !== undefined ? { approvalMode: source.approvalMode } : {}),
     ...(source.executionMode !== undefined ? { executionMode: source.executionMode } : {}),
+    ...(workingDirectory !== undefined ? { workingDirectory } : {}),
   }
 }
 
@@ -471,7 +479,36 @@ export interface ApprovalResolvedEvent {
 }
 
 /**
- * Complete declaration of all 12 authoritative Cordis events owned by `@elysia-ai/agent`.
+ * Input submitted to `ctx.agent.executePlan()` to atomically approve and execute a submitted plan.
+ */
+export interface ExecuteApprovedPlanInput {
+  readonly sessionId: string
+  readonly planId: string
+  readonly caller?: PrincipalRef
+  readonly deliveryRoute?: DeliveryRoute
+  readonly tuning?: TurnExecutionTuning
+  readonly modelId?: string
+  readonly systemSections?: readonly string[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+  readonly filterContext?: ToolFilterContext
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Payload emitted on `agent/mode-changed` when execution mode changes live or on plan approval.
+ */
+export interface AgentModeChangedEvent {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly executionMode: TurnExecutionMode
+  readonly source: SessionModeChangeSource
+  readonly toolCallId?: string
+  readonly planId?: string
+  readonly reason?: string
+}
+
+/**
+ * Complete declaration of all authoritative Cordis events owned by `@elysia-ai/agent`.
  */
 export interface AgentEventMap {
   'agent/turn-start'(event: AgentTurnStartEvent): Awaitable<void>
@@ -501,6 +538,7 @@ export interface AgentEventMap {
   'agent/event-appended'(record: AgentEventRecord): void
   'agent/approval-requested'(event: ApprovalRequestEvent): void
   'agent/approval-resolved'(event: ApprovalResolvedEvent): void
+  'agent/mode-changed'(event: AgentModeChangedEvent): void
 }
 
 /**
@@ -655,6 +693,10 @@ export interface AgentServiceApi extends ToolRegistryApi {
   getSession(sessionId: string): Promise<AgentSessionRecord | null>
   findLatestSession(conversationKey: string): Promise<AgentSessionRecord | null>
   archiveSession(sessionId: string): Promise<void>
+  unarchiveSession(sessionId: string): Promise<void>
+  deleteSession(sessionId: string): Promise<void>
+  /** Atomically approve a submitted plan snapshot and start its execution turn in `default` mode. */
+  executePlan(input: ExecuteApprovedPlanInput): Promise<TurnHandle>
   submitTurn(input: SubmitTurnInput): Promise<TurnHandle>
   cancelTurn(turnId: string, reason?: string): Promise<boolean>
   cancelSession(sessionId: string, reason?: string): Promise<boolean>

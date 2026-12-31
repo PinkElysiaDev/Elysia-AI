@@ -26,6 +26,7 @@ import {
   DEFAULT_MAX_PARALLEL_TOOLS,
   DEFAULT_TOOL_TIMEOUT_MS,
   evaluateBaselineGuardDecision,
+  formatErrorMessage,
   isReadOnlyToolEntry,
   raceWithAbortSignal,
   type ToolStepExecutionOptions,
@@ -83,6 +84,7 @@ const MAX_CONFIG_APPROVAL_TIMEOUT_MS = 3_600_000
 const MIN_CONFIG_SWEEP_INTERVAL_MS = 1_000
 const MAX_CONFIG_SWEEP_INTERVAL_MS = 60_000
 
+const MIN_NON_EMPTY_LENGTH = 1
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_INTERNAL_ERROR = 500
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504
@@ -91,6 +93,8 @@ const TOOL_EXECUTE_EVENT = 'tools/execute' as const
 const TOOL_POST_EXECUTE_EVENT = 'tools/post-execute' as const
 const TOOLS_LOGGER_SCOPE = 'agent:tools'
 const NEXT_CALLED_TWICE_MESSAGE = 'next() called multiple times'
+const GUARD_BYPASS_REASON = 'omitted_next'
+const ROOT_ISSUE_PATH = '<root>'
 const DEFAULT_UNKNOWN_APPROVER = 'unknown'
 const DEFAULT_CANCELLED_REASON = 'cancelled'
 const DEFAULT_REJECTED_REASON = 'rejected by approver'
@@ -145,7 +149,7 @@ export const ToolsSecurityConfigSchema = z
         allowNetwork: z.boolean().default(false),
         allowEscalationApproval: z.boolean().default(true),
         deniedPaths: z.array(z.string()).default([...DEFAULT_SANDBOX_DENIED_PATHS]),
-        envAllowlist: z.array(z.string().min(1)).optional(),
+        envAllowlist: z.array(z.string().min(MIN_NON_EMPTY_LENGTH)).optional(),
         strictKernelIsolation: z.boolean().default(false),
       })
       .strict()
@@ -467,10 +471,6 @@ function createTextErrorResult(
   })
 }
 
-function formatErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function isAbortLikeError(error: unknown): boolean {
   if (ElysiaError.is(error) && error.code === ToolErrorCode.ABORTED) {
     return true
@@ -510,6 +510,20 @@ function buildStandaloneStepOptions(
   }
 }
 
+function toNormalizedArgsRecord(resolvedInput: unknown): Readonly<Record<string, unknown>> {
+  return isPlainRecord(resolvedInput) ? resolvedInput : Object.freeze({ value: resolvedInput })
+}
+
+function resolveDeniedGuardDetails(
+  toolName: string,
+  decision: ToolPreExecuteDecision,
+): { readonly errorCode: string; readonly reason: string } {
+  return {
+    errorCode: decision.errorCode ?? ToolErrorCode.GUARD_DENIED,
+    reason: decision.reason ?? `Tool "${toolName}" was denied by security guard`,
+  }
+}
+
 function toEditedArgsValidationResult(
   outcome: Gate1Outcome,
   shouldIncludeContext: boolean,
@@ -517,12 +531,9 @@ function toEditedArgsValidationResult(
   if (!outcome.isOk) {
     return { isValid: false, errorCode: outcome.errorCode, reason: outcome.reason }
   }
-  const normalizedArgs = isPlainRecord(outcome.execution.resolvedInput)
-    ? outcome.execution.resolvedInput
-    : Object.freeze({ value: outcome.execution.resolvedInput })
   return {
     isValid: true,
-    normalizedArgs,
+    normalizedArgs: toNormalizedArgsRecord(outcome.execution.resolvedInput),
     normalizedArgsJson: outcome.execution.normalizedArgsJson,
     validatedContext: shouldIncludeContext ? outcome.execution : undefined,
   }
@@ -590,7 +601,7 @@ function createGuardBypassError(toolName: string, attemptedAction: unknown): Ely
     message: `Security violation: tools/pre-execute omitted next() while returning non-deny action "${String(attemptedAction)}" for "${toolName}"`,
     httpStatus: HTTP_STATUS_INTERNAL_ERROR,
     retryable: false,
-    details: { toolName, attemptedAction, reason: 'omitted_next' },
+    details: { toolName, attemptedAction, reason: GUARD_BYPASS_REASON },
   })
 }
 
@@ -646,6 +657,11 @@ function buildToolRunContext(
     sandboxMode: execution.sandboxMode,
     ...(sandbox !== undefined ? { sandbox } : {}),
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+    ...(execution.workingDirectory !== undefined
+      ? { workingDirectory: execution.workingDirectory }
+      : {}),
+    ...(execution.approvalMode !== undefined ? { approvalMode: execution.approvalMode } : {}),
+    ...(execution.executionMode !== undefined ? { executionMode: execution.executionMode } : {}),
     escalated: execution.isEscalated,
     logger: buildToolLogger(ctx, execution),
   })
@@ -660,7 +676,7 @@ function buildZodFailure(
   readonly errorResult: ToolExecutionResult
 } {
   const summary = issues
-    .map((issue) => `${issue.path.map(String).join('.') || '<root>'}: ${issue.message}`)
+    .map((issue) => `${issue.path.map(String).join('.') || ROOT_ISSUE_PATH}: ${issue.message}`)
     .join('; ')
   const reason = `Invalid arguments for tool "${toolName}": ${summary}`
   return {
@@ -871,25 +887,33 @@ export class FiveGateToolPipeline {
     const escalationCheck = resolveStepEscalation(stepOptions, call.rawInput, this.sandboxPolicy)
     if (!escalationCheck.isOk) return buildShortCircuitedItem(call, escalationCheck.errorResult)
 
-    const g1 = await this.runGate1Prepare(entry, entryMetadata, call, stepOptions)
-    if (!g1.isOk) return buildShortCircuitedItem(call, g1.errorResult)
+    const gate1Outcome = await this.runGate1Prepare(entry, entryMetadata, call, stepOptions)
+    if (!gate1Outcome.isOk) return buildShortCircuitedItem(call, gate1Outcome.errorResult)
 
     const { escalation, readiness } = await this.resolveCallSandboxState(
       escalationCheck.escalation,
       stepOptions.signal,
     )
-    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation, stepOptions)
-    if (!g2.isOk) return buildShortCircuitedItem(call, g2.errorResult)
-    if (g2.decision.action === ToolGuardAction.DENY) {
-      return buildShortCircuitedItem(call, this.buildDeniedResult(entry.name, g2.decision))
+    const gate2Outcome = await this.runGate2WithFailureBoundary(
+      entry,
+      gate1Outcome.execution,
+      escalation,
+      stepOptions,
+    )
+    if (!gate2Outcome.isOk) return buildShortCircuitedItem(call, gate2Outcome.errorResult)
+    if (gate2Outcome.decision.action === ToolGuardAction.DENY) {
+      return buildShortCircuitedItem(
+        call,
+        this.buildDeniedResult(entry.name, gate2Outcome.decision),
+      )
     }
 
     return this.continueFromGate2Decision(
       entry,
       entryMetadata,
       call,
-      g1.execution,
-      g2.decision,
+      gate1Outcome.execution,
+      gate2Outcome.decision,
       stepOptions,
       escalation,
       readiness,
@@ -935,7 +959,7 @@ export class FiveGateToolPipeline {
     let execution = initialExecution
     let approvalAudit: ApprovalExecutionAudit | undefined
     if (decision.action === ToolGuardAction.REQUIRE_APPROVAL) {
-      const g3 = await this.runGate3Approval(
+      const gate3Outcome = await this.runGate3Approval(
         entry,
         entryMetadata,
         call,
@@ -944,11 +968,11 @@ export class FiveGateToolPipeline {
         stepOptions,
         escalation,
       )
-      if (!g3.isApproved) {
-        return buildShortCircuitedItem(call, g3.errorResult)
+      if (!gate3Outcome.isApproved) {
+        return buildShortCircuitedItem(call, gate3Outcome.errorResult)
       }
-      execution = g3.execution
-      approvalAudit = g3.audit
+      execution = gate3Outcome.execution
+      approvalAudit = gate3Outcome.audit
     }
 
     return this.executeGate4AndGate5(entry, call, execution, stepOptions.signal, approvalAudit)
@@ -1191,6 +1215,9 @@ export class FiveGateToolPipeline {
       principal: stepOptions.principal,
       loadedSkills,
       workspaceRoot: this.workspaceRoot,
+      ...(stepOptions.workingDirectory !== undefined
+        ? { workingDirectory: stepOptions.workingDirectory }
+        : {}),
     })
 
     try {
@@ -1249,6 +1276,13 @@ export class FiveGateToolPipeline {
       normalizedArgsJson: canonical.canonicalJson,
       signal: stepOptions.signal,
       sandboxMode: this.sandboxMode,
+      ...(stepOptions.workingDirectory !== undefined
+        ? { workingDirectory: stepOptions.workingDirectory }
+        : {}),
+      ...(stepOptions.approvalMode !== undefined ? { approvalMode: stepOptions.approvalMode } : {}),
+      ...(stepOptions.executionMode !== undefined
+        ? { executionMode: stepOptions.executionMode }
+        : {}),
       isEscalated: false,
       timeoutMs,
       metadata: stepOptions.metadata,
@@ -1447,9 +1481,8 @@ export class FiveGateToolPipeline {
     toolName: string,
     decision: ToolPreExecuteDecision,
   ): ToolExecutionResult {
-    const code = decision.errorCode ?? ToolErrorCode.GUARD_DENIED
-    const reason = decision.reason ?? `Tool "${toolName}" was denied by security guard`
-    return createTextErrorResult(code, reason)
+    const { errorCode, reason } = resolveDeniedGuardDetails(toolName, decision)
+    return createTextErrorResult(errorCode, reason)
   }
 
   private buildGate3BypassError(
@@ -1544,9 +1577,7 @@ export class FiveGateToolPipeline {
       stepId: execution.stepId,
       toolCallId: execution.toolCallId,
       toolName: entry.name,
-      normalizedArgs: isPlainRecord(execution.resolvedInput)
-        ? execution.resolvedInput
-        : Object.freeze({ value: execution.resolvedInput }),
+      normalizedArgs: toNormalizedArgsRecord(execution.resolvedInput),
       normalizedArgsJson: execution.normalizedArgsJson,
       riskLevel: entry.riskLevel,
       requestedByUserId: execution.principal.userId,
@@ -1648,19 +1679,23 @@ export class FiveGateToolPipeline {
     stepOptions: FiveGateStepOptions,
     escalation: ResolvedStepEscalation,
   ): Promise<Gate1Outcome> {
-    const g1 = await this.runGate1Prepare(
+    const gate1Outcome = await this.runGate1Prepare(
       entry,
       entryMetadata,
       { ...call, rawInput: editedArgs },
       stepOptions,
     )
-    if (!g1.isOk) return g1
+    if (!gate1Outcome.isOk) return gate1Outcome
 
-    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation, stepOptions)
-    if (!g2.isOk) return g2
-    if (g2.decision.action === ToolGuardAction.DENY) {
-      const errorCode = g2.decision.errorCode ?? ToolErrorCode.GUARD_DENIED
-      const reason = g2.decision.reason ?? `Tool "${entry.name}" was denied by security guard`
+    const gate2Outcome = await this.runGate2WithFailureBoundary(
+      entry,
+      gate1Outcome.execution,
+      escalation,
+      stepOptions,
+    )
+    if (!gate2Outcome.isOk) return gate2Outcome
+    if (gate2Outcome.decision.action === ToolGuardAction.DENY) {
+      const { errorCode, reason } = resolveDeniedGuardDetails(entry.name, gate2Outcome.decision)
       return {
         isOk: false,
         errorCode,
@@ -1668,7 +1703,7 @@ export class FiveGateToolPipeline {
         errorResult: createTextErrorResult(errorCode, reason),
       }
     }
-    return { isOk: true, execution: g1.execution }
+    return { isOk: true, execution: gate1Outcome.execution }
   }
 
   private async evaluateGate3Resolution(

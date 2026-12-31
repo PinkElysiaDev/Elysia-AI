@@ -7,7 +7,9 @@ import {
   AgentEventType,
   type AppendEventInput,
   type PrincipalRef,
+  parsePrincipalRef,
 } from '../session/types.ts'
+import { normalizeOptionalTrimmedString } from '../tools/pipeline-shared.ts'
 import { ToolApprovalMode, type ToolFilterContext, TurnExecutionMode } from '../tools/types.ts'
 import {
   AgentErrorCode,
@@ -212,14 +214,8 @@ function extractStringArray(value: unknown): string[] | undefined {
   return value.filter((entry): entry is string => typeof entry === 'string')
 }
 
-function parseOptionalTrimmedString(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
-}
-
 function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): TurnExecutionTuning {
-  const profileId = parseOptionalTrimmedString(payload.profileId)
+  const profileId = normalizeOptionalTrimmedString(payload.profileId)
   const temperature =
     typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)
       ? payload.temperature
@@ -240,6 +236,7 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
     payload.executionMode,
     VALID_EXECUTION_MODES,
   )
+  const workingDirectory = normalizeOptionalTrimmedString(payload.workingDirectory)
   return pickTurnExecutionTuning({
     profileId,
     temperature,
@@ -250,24 +247,7 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
     disabledTools,
     approvalMode,
     executionMode,
-  })
-}
-
-function parsePrincipalRef(rawValue: unknown): PrincipalRef | null {
-  if (!isPlainRecord(rawValue)) return null
-  if (
-    (rawValue.userId !== null && typeof rawValue.userId !== 'string') ||
-    typeof rawValue.displayName !== 'string' ||
-    typeof rawValue.role !== 'string' ||
-    typeof rawValue.isAdmin !== 'boolean'
-  ) {
-    return null
-  }
-  return Object.freeze({
-    userId: rawValue.userId,
-    displayName: rawValue.displayName,
-    role: rawValue.role,
-    isAdmin: rawValue.isAdmin,
+    workingDirectory,
   })
 }
 

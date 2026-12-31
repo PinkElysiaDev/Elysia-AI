@@ -20,6 +20,11 @@ import { type EventAppender, generateUuidV7 } from '../session/store.ts'
 import { AgentEventType, type AgentSessionRecord, type PrincipalRef } from '../session/types.ts'
 import type { ApprovalBroker } from '../tools/approvals.ts'
 import type { SkillGateValidator, ToolOutputSpillHandler } from '../tools/pipeline.ts'
+import {
+  formatErrorMessage,
+  normalizeOptionalTrimmedString,
+  waitWithGraceTimeout,
+} from '../tools/pipeline-shared.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/types.ts'
 import type { SandboxMode, ToolEntry } from '../tools/types.ts'
@@ -150,6 +155,11 @@ export interface SubagentManagerOptions {
     parentSessionId: string,
     principal: PrincipalRef,
   ) => Promise<readonly string[]> | readonly string[]
+  /**
+   * Optional callback resolving the parent session's active `workingDirectory` when a launch
+   * input omits an explicit override.
+   */
+  readonly resolveParentWorkingDirectory?: (parentSessionId: string) => string | undefined
   /** Optional synchronous hook invoked whenever a subagent approval is mirrored to its parent. */
   readonly onApprovalMirrored?: (event: SubagentMirroredApprovalRequest) => void
   /** Optional synchronous hook invoked whenever a mirrored subagent approval resolves. */
@@ -190,6 +200,7 @@ interface ResolvedLaunchPlan {
   readonly systemPrompt: string | undefined
   readonly allowedTools: readonly string[]
   readonly isBackground: boolean
+  readonly workingDirectory: string | undefined
 }
 
 interface TrackedSubagentRun {
@@ -214,23 +225,6 @@ interface TrackedSubagentRun {
   result: SubagentResult | null
   execution: AgentBackendExecution | null
   done: Promise<SubagentResult>
-}
-
-function waitWithGraceTimeout(
-  promises: readonly Promise<unknown>[],
-  graceMs: number,
-): Promise<void> {
-  if (promises.length === 0) return Promise.resolve()
-  let timerId: ReturnType<typeof setTimeout> | undefined
-  const timeoutPromise = new Promise<void>((resolve) => {
-    timerId = setTimeout(resolve, graceMs)
-    timerId.unref?.()
-  })
-  return Promise.race([Promise.allSettled(promises).then(() => undefined), timeoutPromise]).finally(
-    () => {
-      if (timerId !== undefined) clearTimeout(timerId)
-    },
-  )
 }
 
 function clampSummaryText(rawText: string): string {
@@ -495,6 +489,7 @@ export class SubagentManager implements SubagentManagerApi {
   readonly #logger: SubagentLogger
   readonly #now: () => number
   readonly #resolveParentAllowedTools: SubagentManagerOptions['resolveParentAllowedTools']
+  readonly #resolveParentWorkingDirectory: SubagentManagerOptions['resolveParentWorkingDirectory']
   readonly #onParentInboxEnqueued: SubagentManagerOptions['onParentInboxEnqueued']
   readonly #defaultBackendId: string
 
@@ -534,6 +529,7 @@ export class SubagentManager implements SubagentManagerApi {
     this.#logger = options.logger ?? options.ctx.logger(SUBAGENT_LOGGER_SCOPE)
     this.#now = options.now ?? Date.now
     this.#resolveParentAllowedTools = options.resolveParentAllowedTools
+    this.#resolveParentWorkingDirectory = options.resolveParentWorkingDirectory
     this.#onParentInboxEnqueued = options.onParentInboxEnqueued
     this.#hasLoadedDiskProfiles = options.profileRegistry !== undefined
     this.#profileRegistry =
@@ -987,6 +983,10 @@ export class SubagentManager implements SubagentManagerApi {
     const modelId = input.modelId ?? profile?.modelId ?? lineage.session.modelId
     const systemPrompt = combineSystemPrompts(profile?.systemPrompt, input.systemPrompt)
 
+    const workingDirectory = normalizeOptionalTrimmedString(
+      input.workingDirectory ?? this.#resolveParentWorkingDirectory?.(input.parentSessionId),
+    )
+
     return {
       subagentId: generateUuidV7(this.#now()),
       mode: input.mode,
@@ -999,6 +999,7 @@ export class SubagentManager implements SubagentManagerApi {
       systemPrompt,
       allowedTools,
       isBackground: input.isBackground === true,
+      workingDirectory,
     }
   }
 
@@ -1191,6 +1192,7 @@ export class SubagentManager implements SubagentManagerApi {
       isBackground: plan.isBackground,
       seededMessages,
       signal,
+      ...(plan.workingDirectory !== undefined ? { workingDirectory: plan.workingDirectory } : {}),
       metadata: input.metadata,
     })
   }
@@ -1225,7 +1227,7 @@ export class SubagentManager implements SubagentManagerApi {
 
   #buildFallbackErrorResult(tracked: TrackedSubagentRun, error: unknown): SubagentResult {
     const completedAt = this.#now()
-    const errorMessage = error instanceof Error ? error.message : String(error)
+    const errorMessage = formatErrorMessage(error)
     const errorCode = ElysiaError.is(error) ? error.code : SubagentErrorCode.ACP_UNAVAILABLE
     return Object.freeze({
       subagentId: tracked.subagentId,

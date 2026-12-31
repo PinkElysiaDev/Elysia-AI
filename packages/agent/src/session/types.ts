@@ -1,6 +1,7 @@
 import type { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
-import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+import { ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
 import type { ContentBlock, FinishReason, LlmMessage } from '../llm/types.ts'
+import type { TurnExecutionMode } from '../tools/types.ts'
 
 const HTTP_STATUS_BAD_REQUEST = 400
 
@@ -51,6 +52,9 @@ export const AgentEventType = {
   COMPACTION_APPLIED: 'compaction.applied',
   SKILL_LOADED: 'skill.loaded',
   RECOVERY_APPLIED: 'recovery.applied',
+  SESSION_MODE_CHANGED: 'session.mode_changed',
+  PLAN_SUBMITTED: 'plan.submitted',
+  PLAN_RESOLVED: 'plan.resolved',
   TURN_COMPLETED: 'turn.completed',
   TURN_ABORTED: 'turn.aborted',
   TURN_ERROR: 'turn.error',
@@ -253,6 +257,59 @@ export interface TurnAbortedPayload {
 }
 
 /**
+ * Origin of a persisted `session.mode_changed` transition event.
+ */
+export const SessionModeChangeSource = {
+  USER: 'user',
+  TOOL: 'tool',
+  PLAN_APPROVAL: 'plan_approval',
+} as const
+
+/** Union of valid {@link SessionModeChangeSource} string values. */
+export type SessionModeChangeSource =
+  (typeof SessionModeChangeSource)[keyof typeof SessionModeChangeSource]
+
+/**
+ * Payload schema for `session.mode_changed` events (`surface = 'append'`).
+ */
+export interface SessionModeChangedPayload {
+  readonly executionMode: TurnExecutionMode
+  readonly source: SessionModeChangeSource
+  readonly toolCallId?: string
+  readonly planId?: string
+  readonly reason?: string
+}
+
+/**
+ * Payload schema for `plan.submitted` events (`surface = 'append'`).
+ */
+export interface PlanSubmittedPayload {
+  readonly planId: string
+  readonly title: string
+  readonly plan: string
+}
+
+/**
+ * Authoritative terminal resolution kinds for a submitted plan snapshot.
+ */
+export const PlanResolution = {
+  EXECUTED: 'executed',
+  SUPERSEDED: 'superseded',
+} as const
+
+/** Union of valid {@link PlanResolution} string values. */
+export type PlanResolutionKind = (typeof PlanResolution)[keyof typeof PlanResolution]
+
+/**
+ * Payload schema for `plan.resolved` events (`surface = 'append'`).
+ */
+export interface PlanResolvedPayload {
+  readonly planId: string
+  readonly resolution: PlanResolutionKind
+  readonly resolvedAt: number
+}
+
+/**
  * Options controlling pure message projection in `deriveMessages()`.
  */
 export interface DeriveMessagesOptions {
@@ -368,17 +425,38 @@ function assertNonEmptyRouteLabel(fieldName: string, rawValue: string): string {
 }
 
 /**
+ * Validate and extract a frozen {@link PrincipalRef} from an untrusted persisted event payload field.
+ *
+ * @param rawValue - Untrusted value parsed from an event payload.
+ * @returns Frozen {@link PrincipalRef}, or `null` when structurally invalid.
+ */
+export function parsePrincipalRef(rawValue: unknown): PrincipalRef | null {
+  if (!isPlainRecord(rawValue)) return null
+  if (
+    (rawValue.userId !== null && typeof rawValue.userId !== 'string') ||
+    typeof rawValue.displayName !== 'string' ||
+    typeof rawValue.role !== 'string' ||
+    typeof rawValue.isAdmin !== 'boolean'
+  ) {
+    return null
+  }
+  return Object.freeze({
+    userId: rawValue.userId,
+    displayName: rawValue.displayName,
+    role: rawValue.role,
+    isAdmin: rawValue.isAdmin,
+  })
+}
+
+/**
  * Validate and construct a frozen opaque {@link DeliveryRoute} value object.
  *
  * @param input - Opaque routing fields supplied by the caller or persistence row.
  * @returns Frozen {@link DeliveryRoute} instance.
  */
 export function createDeliveryRoute(input: DeliveryRouteInput): DeliveryRoute {
-  const rawThreadId = input.threadId
-  const normalizedThreadId =
-    rawThreadId !== undefined && rawThreadId !== null && rawThreadId.trim().length > 0
-      ? rawThreadId.trim()
-      : null
+  const trimmedThreadId = input.threadId?.trim() ?? ''
+  const normalizedThreadId = trimmedThreadId.length > 0 ? trimmedThreadId : null
 
   return Object.freeze({
     platform: assertNonEmptyRouteLabel('platform', input.platform),

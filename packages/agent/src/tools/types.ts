@@ -148,6 +148,8 @@ export interface ToolResolveContext {
   readonly loadedSkills: ReadonlySet<string>
   /** Optional workspace root used to resolve relative paths safely. */
   readonly workspaceRoot?: string
+  /** Optional session-scoped working directory overriding the default workspace root. */
+  readonly workingDirectory?: string
 }
 
 /**
@@ -172,6 +174,12 @@ export interface ToolRunContext {
   readonly sandbox?: SandboxBackend
   /** Optional canonical workspace root bound to the Agent tool pipeline. */
   readonly workspaceRoot?: string
+  /** Optional session-scoped working directory forwarded from Turn execution tuning. */
+  readonly workingDirectory?: string
+  /** Effective tool approval mode active when this tool invocation executes. */
+  readonly approvalMode?: ToolApprovalMode
+  /** Effective execution mode active when this tool invocation executes. */
+  readonly executionMode?: TurnExecutionMode
   /** Whether this invocation is running under a one-shot approved escalation. */
   readonly escalated: boolean
   /** Scoped structured logger for tool diagnostics. */
@@ -303,6 +311,12 @@ export interface ToolExecutionContext {
   readonly signal: AbortSignal
   /** Active sandbox mode for this execution. */
   readonly sandboxMode: SandboxMode
+  /** Optional session-scoped working directory forwarded from Turn execution tuning. */
+  readonly workingDirectory?: string
+  /** Effective tool approval mode active when this tool invocation executes. */
+  readonly approvalMode?: ToolApprovalMode
+  /** Effective execution mode active when this tool invocation executes. */
+  readonly executionMode?: TurnExecutionMode
   /** Whether this call is running under an escalated approval. */
   readonly isEscalated: boolean
   /** Effective G4 execution timeout in milliseconds. */
