@@ -14,12 +14,14 @@ import {
   PLUGIN_PACKAGE_MCP,
   PLUGIN_PACKAGE_MEMORY,
   PLUGIN_PACKAGE_RUNTIME,
+  PLUGIN_PACKAGE_SUPER_AGENT,
   resolveDefaultTabId,
   SCOPE_TAB_LABEL,
   TAB_CONFIG,
   TAB_INSPECTOR,
   TAB_LLM_MODELS,
   TAB_SCOPE,
+  TAB_SUPER_AGENT_TOWER,
 } from '../../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage } from '../../lib/router.ts'
 
@@ -41,6 +43,7 @@ const CONFIG_TAB_LABEL = '插件配置'
 const RUNTIME_CONFIG_TAB_LABEL = '基础配置'
 const MCP_INSPECTOR_TAB_LABEL = 'MCP 服务与工具检查器'
 const LLM_MODELS_TAB_LABEL = '可用模型'
+const SUPER_AGENT_TOWER_TAB_LABEL = '自治控制塔'
 const FALLBACK_IMPACT_LABEL = '变更已计算'
 const DISABLED_STATUS_LABEL = '已停用'
 const STARTING_STATUS_LABEL = '启动中'
@@ -77,6 +80,34 @@ const BADGE_TONE_BY_LUNAR_TONE: Readonly<Record<LunarTone, StudioBadgeTone>> = {
 const SCOPE_TAB_DESCRIPTOR: WorkbenchTabDescriptor = {
   id: TAB_SCOPE,
   label: SCOPE_TAB_LABEL,
+}
+
+interface BuiltinPluginTabLayout {
+  readonly primaryTab: WorkbenchTabDescriptor
+  readonly shouldIncludeScopeTab: boolean
+}
+
+const BUILTIN_PLUGIN_TAB_LAYOUTS: Readonly<Record<string, BuiltinPluginTabLayout>> = {
+  [PLUGIN_PACKAGE_RUNTIME]: {
+    primaryTab: { id: TAB_CONFIG, label: RUNTIME_CONFIG_TAB_LABEL },
+    shouldIncludeScopeTab: false,
+  },
+  [PLUGIN_PACKAGE_MCP]: {
+    primaryTab: { id: TAB_INSPECTOR, label: MCP_INSPECTOR_TAB_LABEL },
+    shouldIncludeScopeTab: true,
+  },
+  [PLUGIN_PACKAGE_MEMORY]: {
+    primaryTab: { id: TAB_CONFIG, label: CONFIG_TAB_LABEL },
+    shouldIncludeScopeTab: true,
+  },
+  [PLUGIN_PACKAGE_LLM]: {
+    primaryTab: { id: TAB_LLM_MODELS, label: LLM_MODELS_TAB_LABEL },
+    shouldIncludeScopeTab: false,
+  },
+  [PLUGIN_PACKAGE_SUPER_AGENT]: {
+    primaryTab: { id: TAB_SUPER_AGENT_TOWER, label: SUPER_AGENT_TOWER_TAB_LABEL },
+    shouldIncludeScopeTab: false,
+  },
 }
 
 /** Descriptor for a rendered workbench tab. */
@@ -197,44 +228,19 @@ export function buildWorkbenchTabs(
   })
   const optionalScopeTabs = hasScopeTab ? [SCOPE_TAB_DESCRIPTOR] : []
   const defaultTabId = resolveDefaultTabId(detail.packageName)
-  if (detail.packageName === PLUGIN_PACKAGE_RUNTIME) {
+  const builtinLayout = BUILTIN_PLUGIN_TAB_LAYOUTS[detail.packageName]
+
+  if (builtinLayout !== undefined) {
     return {
       defaultTabId,
       tabs: [
-        { id: TAB_CONFIG, label: RUNTIME_CONFIG_TAB_LABEL },
-        ...toShortcutTabDescriptors(PLUGIN_PACKAGE_RUNTIME),
+        builtinLayout.primaryTab,
+        ...toShortcutTabDescriptors(detail.packageName),
+        ...(builtinLayout.shouldIncludeScopeTab ? optionalScopeTabs : []),
       ],
     }
   }
-  if (detail.packageName === PLUGIN_PACKAGE_MCP) {
-    return {
-      defaultTabId,
-      tabs: [
-        { id: TAB_INSPECTOR, label: MCP_INSPECTOR_TAB_LABEL },
-        ...toShortcutTabDescriptors(PLUGIN_PACKAGE_MCP),
-        ...optionalScopeTabs,
-      ],
-    }
-  }
-  if (detail.packageName === PLUGIN_PACKAGE_MEMORY) {
-    return {
-      defaultTabId,
-      tabs: [
-        { id: TAB_CONFIG, label: CONFIG_TAB_LABEL },
-        ...toShortcutTabDescriptors(PLUGIN_PACKAGE_MEMORY),
-        ...optionalScopeTabs,
-      ],
-    }
-  }
-  if (detail.packageName === PLUGIN_PACKAGE_LLM) {
-    return {
-      defaultTabId,
-      tabs: [
-        { id: TAB_LLM_MODELS, label: LLM_MODELS_TAB_LABEL },
-        ...toShortcutTabDescriptors(PLUGIN_PACKAGE_LLM),
-      ],
-    }
-  }
+
   return {
     defaultTabId,
     tabs: [

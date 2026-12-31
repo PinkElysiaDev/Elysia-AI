@@ -20,6 +20,8 @@ import {
   TAB_MEMORY,
   TAB_PERMISSIONS,
   TAB_SCOPE,
+  TAB_SUPER_AGENT_AUTOMATIONS,
+  TAB_SUPER_AGENT_TOWER,
 } from '../../lib/plugin-workbench-tabs.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import { ChannelsPage } from '../ChannelsPage.tsx'
@@ -31,9 +33,14 @@ import {
 } from '../llm/index.ts'
 import { MemoryPage } from '../MemoryPage.tsx'
 import { PermissionsPage } from '../PermissionsPage.tsx'
+import { SuperAgentWorkbenchPane } from '../super-agent/SuperAgentWorkbenchPane.tsx'
 import type { WorkbenchTabDescriptor } from './helpers.ts'
 
+const ACTIVE_ENTRY_STATUS = 'active'
+const PLUGIN_DETAIL_PAGE_TEST_ID = 'plugin-detail-page'
 const PLUGIN_NOT_FOUND_FALLBACK = '未找到该插件'
+const LOADING_PLUGIN_LABEL = '正在加载插件…'
+const LOAD_PLUGIN_ERROR_PREFIX = '加载插件失败：'
 
 /** Render built-in composite tabs owned by `runtime`, `mcp`, and `memory` plugins. */
 export function renderStandaloneCompositeTab(params: {
@@ -116,6 +123,20 @@ export function WorkbenchTabContent(props: {
   if (props.activeTabId === TAB_LLM_PROTOCOLS) {
     return <LlmProtocolDesignerPane rpcClient={props.rpcClient} isReadOnly={props.isReadOnly} />
   }
+  if (
+    props.activeTabId === TAB_SUPER_AGENT_TOWER ||
+    props.activeTabId === TAB_SUPER_AGENT_AUTOMATIONS
+  ) {
+    return (
+      <SuperAgentWorkbenchPane
+        mode={props.activeTabId === TAB_SUPER_AGENT_TOWER ? 'tower' : 'automations'}
+        rpcClient={props.rpcClient}
+        isReadOnly={props.isReadOnly}
+        isPluginActive={props.activeEntry?.status === ACTIVE_ENTRY_STATUS}
+        onOpenRoute={props.onOpenRoute}
+      />
+    )
+  }
   const compositeView = renderStandaloneCompositeTab({
     tabId: props.activeTabId,
     rpcClient: props.rpcClient,
@@ -154,11 +175,11 @@ export function WorkbenchTabContent(props: {
 export function PluginWorkbenchLoadingView(): JSX.Element {
   return (
     <div
-      data-testid="plugin-detail-page"
+      data-testid={PLUGIN_DETAIL_PAGE_TEST_ID}
       className={`${STUDIO_PAGE_MAX_WIDTH_CLASS} py-12 flex items-center justify-center gap-2 text-xs text-[var(--studio-ink-muted)]`}
     >
       <Loader2 className="w-4 h-4 animate-spin text-[var(--studio-accent)]" />
-      正在加载插件…
+      {LOADING_PLUGIN_LABEL}
     </div>
   )
 }
@@ -166,12 +187,13 @@ export function PluginWorkbenchLoadingView(): JSX.Element {
 /** Error alert rendered when plugin detail lookup fails without a composite tab fallback. */
 export function PluginWorkbenchErrorView(props: { readonly error: unknown }): JSX.Element {
   return (
-    <div data-testid="plugin-detail-page" className={`${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`}>
+    <div data-testid={PLUGIN_DETAIL_PAGE_TEST_ID} className={`${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`}>
       <div
         role="alert"
         className="p-4 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)]"
       >
-        加载插件失败：{extractErrorMessage(props.error, PLUGIN_NOT_FOUND_FALLBACK)}
+        {LOAD_PLUGIN_ERROR_PREFIX}
+        {extractErrorMessage(props.error, PLUGIN_NOT_FOUND_FALLBACK)}
       </div>
     </div>
   )

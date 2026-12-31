@@ -1,5 +1,6 @@
 import {
   Brain,
+  Clock,
   FileCode2,
   Filter,
   Network,
@@ -21,7 +22,17 @@ export const PLUGIN_PACKAGE_MCP = '@elysia-ai/plugin-mcp'
 /** Canonical package name of the unified LLM protocol gateway plugin. */
 export const PLUGIN_PACKAGE_LLM = '@elysia-ai/plugin-llm'
 
+/** Canonical package name of the Harness coding/interaction toolpack plugin. */
+export const PLUGIN_PACKAGE_HARNESS = '@elysia-ai/plugin-harness'
+
+/** Canonical package name of the Super Agent autonomous control tower plugin. */
+export const PLUGIN_PACKAGE_SUPER_AGENT = '@elysia-ai/plugin-super-agent'
+
+const PLUGIN_PACKAGE_WEBUI = '@elysia-ai/plugin-webui'
+const PLUGIN_PACKAGE_DATABASE = '@elysia-ai/plugin-database'
+const PLUGIN_PACKAGE_AGENT = '@elysia-ai/plugin-agent'
 const LLM_PLUGIN_CATEGORY = 'llm'
+const EMPTY_SUB_SHORTCUTS: readonly SubShortcutDefinition[] = []
 
 /** Label shared by the workbench tab and sidebar sub-shortcut for scope & filter settings. */
 export const SCOPE_TAB_LABEL = '生效范围与过滤'
@@ -31,10 +42,12 @@ export const APP_TAB_PREFIX = 'app:'
 
 /** Infrastructure plugin packages excluded from per-channel scope filtering by default. */
 export const INFRASTRUCTURE_PLUGIN_PACKAGES: ReadonlySet<string> = new Set([
-  '@elysia-ai/plugin-webui',
-  '@elysia-ai/plugin-database',
+  PLUGIN_PACKAGE_WEBUI,
+  PLUGIN_PACKAGE_DATABASE,
   PLUGIN_PACKAGE_RUNTIME,
-  '@elysia-ai/plugin-agent',
+  PLUGIN_PACKAGE_AGENT,
+  PLUGIN_PACKAGE_HARNESS,
+  PLUGIN_PACKAGE_SUPER_AGENT,
 ])
 
 /** Default workbench tab ID for standard configuration views. */
@@ -67,6 +80,12 @@ export const TAB_LLM_SOURCES = 'sources'
 /** Workbench tab ID for the custom protocol designer (`plugin-llm`). */
 export const TAB_LLM_PROTOCOLS = 'protocols'
 
+/** Workbench tab ID for the Super Agent control tower (`plugin-super-agent`). */
+export const TAB_SUPER_AGENT_TOWER = 'tower'
+
+/** Workbench tab ID for Super Agent scheduled and event automations (`plugin-super-agent`). */
+export const TAB_SUPER_AGENT_AUTOMATIONS = 'automations'
+
 /** Sidebar child shortcut targeting a dedicated sub-tab inside a plugin workbench. */
 export interface SubShortcutDefinition {
   /** Stable unique identifier used as React list key. */
@@ -86,6 +105,7 @@ export interface SubShortcutDefinition {
 const DEFAULT_TAB_BY_PACKAGE: Readonly<Record<string, string>> = {
   [PLUGIN_PACKAGE_MCP]: TAB_INSPECTOR,
   [PLUGIN_PACKAGE_LLM]: TAB_LLM_MODELS,
+  [PLUGIN_PACKAGE_SUPER_AGENT]: TAB_SUPER_AGENT_TOWER,
 }
 
 /**
@@ -155,13 +175,29 @@ export const PLUGIN_SUB_SHORTCUTS: Readonly<Record<string, readonly SubShortcutD
       tab: TAB_LLM_PROTOCOLS,
     },
   ],
+  [PLUGIN_PACKAGE_SUPER_AGENT]: [
+    {
+      id: 'super-agent-automations',
+      label: '定时与事件自动化',
+      icon: Clock,
+      packageName: PLUGIN_PACKAGE_SUPER_AGENT,
+      tab: TAB_SUPER_AGENT_AUTOMATIONS,
+    },
+    {
+      id: 'super-agent-config',
+      label: '基础配置',
+      icon: SlidersHorizontal,
+      packageName: PLUGIN_PACKAGE_SUPER_AGENT,
+      tab: TAB_CONFIG,
+    },
+  ],
 }
 
 /**
  * Resolve the default workbench tab ID for a plugin when no `?tab=` query parameter is set.
  *
  * @param packageName - Canonical plugin package name.
- * @returns Default tab identifier (`'inspector'` for `@elysia-ai/plugin-mcp`, `'models'` for `@elysia-ai/plugin-llm`, otherwise `'config'`).
+ * @returns Default tab identifier (`'inspector'` for `@elysia-ai/plugin-mcp`, `'models'` for `@elysia-ai/plugin-llm`, `'tower'` for `@elysia-ai/plugin-super-agent`, otherwise `'config'`).
  */
 export function resolveDefaultTabId(packageName: string): string {
   return DEFAULT_TAB_BY_PACKAGE[packageName] ?? TAB_CONFIG
@@ -174,7 +210,7 @@ export function resolveDefaultTabId(packageName: string): string {
  * @returns Ordered sub-shortcut definitions, or an empty array when none are registered.
  */
 export function getPluginSubShortcuts(packageName: string): readonly SubShortcutDefinition[] {
-  return PLUGIN_SUB_SHORTCUTS[packageName] ?? []
+  return PLUGIN_SUB_SHORTCUTS[packageName] ?? EMPTY_SUB_SHORTCUTS
 }
 
 /**
