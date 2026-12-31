@@ -4,6 +4,9 @@ import { hasExplicitWrapperSizing, joinClassNames, type StudioIconComponent } fr
 const INPUT_BASE_CLASS = 'studio-input'
 const MONO_FONT_CLASS = 'studio-mono'
 const INPUT_WRAPPER_CLASS = 'relative flex min-w-0 items-center'
+const DEFAULT_WRAPPER_WIDTH_CLASS = 'w-full'
+const LEADING_ICON_PADDING_CLASS = 'pl-9'
+const TRAILING_SLOT_PADDING_CLASS = 'pr-9'
 const LEADING_ICON_CLASS =
   'pointer-events-none absolute left-3 h-4 w-4 text-[var(--studio-ink-muted)]'
 const TRAILING_SLOT_CLASS = 'absolute right-2 flex items-center'
@@ -12,6 +15,8 @@ const TEXTAREA_BASE_CLASS =
 
 /** Height and typography scale of a {@link StudioInput}. */
 export type StudioInputSize = 'xs' | 'sm' | 'md'
+
+const DEFAULT_INPUT_SIZE: StudioInputSize = 'md'
 
 const INPUT_SIZE_CLASS: Readonly<Record<StudioInputSize, string>> = {
   xs: 'h-7 px-2.5 text-[11px]',
@@ -39,7 +44,7 @@ export interface StudioInputProps extends Omit<InputHTMLAttributes<HTMLInputElem
  */
 export function StudioInput(props: StudioInputProps): JSX.Element {
   const {
-    size = 'md',
+    size = DEFAULT_INPUT_SIZE,
     icon: Icon,
     trailing,
     isMono = false,
@@ -54,13 +59,13 @@ export function StudioInput(props: StudioInputProps): JSX.Element {
   const inputElement = (
     <input
       {...inputProps}
-      data-testid={testId}
+      {...(testId !== undefined ? { 'data-testid': testId } : {})}
       className={joinClassNames(
         INPUT_BASE_CLASS,
         INPUT_SIZE_CLASS[size],
         isMono && MONO_FONT_CLASS,
-        hasIcon && 'pl-9',
-        hasTrailing && 'pr-9',
+        hasIcon && LEADING_ICON_PADDING_CLASS,
+        hasTrailing && TRAILING_SLOT_PADDING_CLASS,
         className,
       )}
     />
@@ -72,7 +77,7 @@ export function StudioInput(props: StudioInputProps): JSX.Element {
     <div
       className={joinClassNames(
         INPUT_WRAPPER_CLASS,
-        !hasExplicitWrapperSizing(wrapperClassName) && 'w-full',
+        !hasExplicitWrapperSizing(wrapperClassName) && DEFAULT_WRAPPER_WIDTH_CLASS,
         wrapperClassName,
       )}
     >
@@ -99,7 +104,7 @@ export function StudioTextarea(props: StudioTextareaProps): JSX.Element {
   return (
     <textarea
       {...textareaProps}
-      data-testid={testId}
+      {...(testId !== undefined ? { 'data-testid': testId } : {})}
       className={joinClassNames(TEXTAREA_BASE_CLASS, isMono && MONO_FONT_CLASS, className)}
     />
   )
