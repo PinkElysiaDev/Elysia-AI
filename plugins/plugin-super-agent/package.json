@@ -1,0 +1,61 @@
+{
+  "name": "@elysia-ai/plugin-super-agent",
+  "version": "0.1.0",
+  "description": "Autonomous scheduling, multi-round goal driving, cross-session orchestration, and host self-diagnostics/self-configuration plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "extension",
+    "category": "agent",
+    "displayName": "Super Agent 全域自治中枢",
+    "description": "提供跨时间定时与事件自治调度、长程多轮目标推进、跨会话编排与宿主系统自诊断自配置能力",
+    "icon": "sparkles",
+    "bootStage": "business",
+    "protected": false,
+    "reusable": false,
+    "minEngineVersion": ">=0.1.0",
+    "ownedTables": [],
+    "services": {
+      "provide": [],
+      "inject": [
+        "agent"
+      ],
+      "optional": [
+        "config",
+        "loader",
+        "permissions",
+        "runtime",
+        "scheduler",
+        "webui"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/agent": "file:../../packages/agent",
+    "@elysia-ai/kernel": "file:../../packages/kernel",
+    "@elysia-ai/protocol": "file:../../packages/protocol",
+    "@elysia-ai/runtime": "file:../../packages/runtime",
+    "zod": "^4.6.7"
+  },
+  "license": "Apache-2.0"
+}
