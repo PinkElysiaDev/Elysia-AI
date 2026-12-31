@@ -4,6 +4,7 @@ import { ContentBlockType } from '../llm/types.ts'
 import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import {
   ToolApprovalPolicy,
+  ToolCategory,
   type ToolEntry,
   type ToolExecutionResult,
   ToolRiskLevel,
@@ -224,6 +225,7 @@ function createSubagentLaunchTool(
     ]),
     needsApproval: ToolApprovalPolicy.AUTO,
     deferred: false,
+    category: ToolCategory.SUBAGENT,
     tags: SUBAGENT_TOOL_TAGS,
     execute(resolvedInput, runCtx): Promise<ToolExecutionResult> {
       return executeSubagentLaunchTool(manager, mode, resolvedInput, runCtx, options)
@@ -282,6 +284,7 @@ export function createSubagentStatusTool(
     requiredCapabilities: Object.freeze([SUBAGENT_STATUS_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.NEVER,
     deferred: false,
+    category: ToolCategory.SUBAGENT,
     tags: SUBAGENT_TOOL_TAGS,
     async execute(resolvedInput, runCtx): Promise<ToolExecutionResult> {
       runCtx.signal.throwIfAborted()
@@ -335,6 +338,7 @@ export function createSubagentCancelTool(
     requiredCapabilities: Object.freeze([SUBAGENT_CANCEL_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.NEVER,
     deferred: false,
+    category: ToolCategory.SUBAGENT,
     tags: SUBAGENT_TOOL_TAGS,
     async execute(resolvedInput, runCtx): Promise<ToolExecutionResult> {
       runCtx.signal.throwIfAborted()

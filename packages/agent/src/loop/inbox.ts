@@ -212,7 +212,14 @@ function extractStringArray(value: unknown): string[] | undefined {
   return value.filter((entry): entry is string => typeof entry === 'string')
 }
 
+function parseOptionalTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): TurnExecutionTuning {
+  const profileId = parseOptionalTrimmedString(payload.profileId)
   const temperature =
     typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)
       ? payload.temperature
@@ -234,6 +241,7 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
     VALID_EXECUTION_MODES,
   )
   return pickTurnExecutionTuning({
+    profileId,
     temperature,
     maxOutputTokens,
     reasoningEffort,

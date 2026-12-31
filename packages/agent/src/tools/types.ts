@@ -6,6 +6,23 @@ import type { PrincipalRef } from '../session/types.ts'
 import type { SandboxBackend } from './sandbox/types.ts'
 
 /**
+ * High-level semantic category classifying registered Agent tools for profile filtering.
+ */
+export const ToolCategory = {
+  CORE: 'core',
+  HARNESS: 'harness',
+  IM: 'im',
+  SUPER_AGENT: 'super-agent',
+  MCP: 'mcp',
+  MEDIA: 'media',
+  SUBAGENT: 'subagent',
+  CUSTOM: 'custom',
+} as const
+
+/** Union of valid {@link ToolCategory} string values. */
+export type ToolCategory = (typeof ToolCategory)[keyof typeof ToolCategory]
+
+/**
  * Static risk classification for a registered Agent tool.
  */
 export const ToolRiskLevel = {
@@ -214,6 +231,13 @@ export interface ToolEntry<TInput = unknown, TResolved = TInput> {
   readonly stopTurnOnSuccess?: boolean
   /** When `true`, tool schema is deferred and activated on demand via `tool_search`. */
   readonly deferred?: boolean
+  /** Optional semantic category used by {@link AgentProfileToolPolicy} allow/deny rules. */
+  readonly category?: ToolCategory
+  /**
+   * Optional tool-owned prompt guidance injected into `PromptSectionSlot.TOOLS` ONLY when
+   * this tool is active in the current step's visible tool snapshot.
+   */
+  readonly guidance?: string
   /** Optional categorization tags for search and filtering. */
   readonly tags?: readonly string[]
   /** Optional per-tool G4 execution timeout override in milliseconds. */

@@ -3,6 +3,7 @@ import {
   AgentService,
   type AgentServiceOptions,
   createSandboxBackend,
+  HostDirectSandboxBackend,
   LlmService,
   type LlmServiceOptions,
   SandboxMode,
@@ -115,16 +116,21 @@ async function resolveAgentSandboxOptions(
   rootDir: string,
 ): Promise<Pick<AgentServiceOptions, 'sandboxMode' | 'sandboxPolicy' | 'sandboxBackend'>> {
   const sandbox = agentConfig.toolsSecurity?.sandbox
-  if (sandbox === undefined) return {}
+  const mode = parseSandboxMode(sandbox?.mode) ?? SandboxMode.OFF
+  const workspaceRoot = sandbox?.workspaceRoot ?? rootDir
 
-  const mode = parseSandboxMode(sandbox.mode)
-  if (mode === undefined || mode === SandboxMode.OFF) {
-    return mode === SandboxMode.OFF ? { sandboxMode: SandboxMode.OFF } : {}
+  if (sandbox === undefined || mode === SandboxMode.OFF) {
+    const sandboxBackend = new HostDirectSandboxBackend({
+      workspaceRoot,
+      deniedPaths: sandbox?.deniedPaths,
+      envAllowlist: sandbox?.envAllowlist,
+    })
+    return { sandboxMode: SandboxMode.OFF, sandboxBackend }
   }
 
   const policy: SandboxPolicy = {
     mode,
-    workspaceRoot: sandbox.workspaceRoot ?? rootDir,
+    workspaceRoot,
     ...(sandbox.allowNetwork !== undefined ? { isNetworkAllowed: sandbox.allowNetwork } : {}),
     ...(sandbox.allowEscalationApproval !== undefined
       ? { isEscalationApprovalAllowed: sandbox.allowEscalationApproval }

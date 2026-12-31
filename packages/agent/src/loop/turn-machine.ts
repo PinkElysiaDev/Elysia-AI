@@ -13,6 +13,7 @@ import {
   FinishReason,
   LlmErrorCode,
   type LlmMessage,
+  LlmMessageRole,
   LlmReasoningEffort,
   type LlmServiceApi,
   type LlmStreamChunk,
@@ -24,11 +25,25 @@ import {
 import type { McpProvider } from '../mcp/types.ts'
 import { type CompactionEngine, isContextOverflowError } from '../memory/compaction.ts'
 import {
+  buildMemoryScopeQuery,
+  MemoryScene,
+  type MemoryServiceApi,
+  toMemoryPromptSlotItems,
+} from '../memory/spi.ts'
+import {
+  formatMemoryContextSection,
   type PromptComposeInput,
   type PromptComposer,
   type PromptSection,
   PromptSectionSlot,
 } from '../prompt/composer.ts'
+import {
+  type AgentProfileDefinition,
+  type AgentProfileRegistry,
+  type AgentProfileResolveContext,
+  type AgentProfileToolPolicy,
+  isToolAllowedByProfilePolicy,
+} from '../prompt/profiles.ts'
 import { extractLoadedSkillsFromMessages, type SkillRegistry } from '../prompt/skills.ts'
 import { deriveMessages } from '../session/projection.ts'
 import { type EventAppender, generateUuidV7 } from '../session/store.ts'
@@ -48,9 +63,13 @@ import {
   ToolApprovalMode,
   type ToolBatchExecutionItem,
   type ToolCallRequest,
+  type ToolEntryMetadata,
   ToolErrorCode,
+  type ToolExecutionContext,
   type ToolExecutionResult,
   type ToolFilterContext,
+  ToolGuardAction,
+  type ToolPreExecuteDecision,
   TurnExecutionMode,
 } from '../tools/types.ts'
 import type { DurableInbox } from './inbox.ts'
@@ -96,6 +115,16 @@ const COMPACTION_STATUS_COMPACTED = 'compacted'
 const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
 const DEFERRED_TOOL_CATALOG_SECTION_ID = 'm4:deferred-tools-catalog'
 const DEFERRED_TOOL_CATALOG_TITLE = 'Deferred Tools'
+const TOOL_GUIDANCE_SECTION_ID = 'core:tool-guidance'
+const TOOL_GUIDANCE_TITLE = 'Tool Guidance'
+const MEMORY_CONTEXT_OPEN_TAG = '<memory-context>'
+const ENABLE_MEMORY_METADATA_KEY = 'enableMemory'
+const TOOL_SORT_LOCALE = 'en-US'
+const FILTER_SCENE_DIRECT = 'direct'
+const FILTER_SCENE_WEBUI = 'webui'
+const FILTER_SCENE_CHANNEL = 'channel'
+const FILTER_SCENE_GROUP = 'group'
+const DIRECT_FILTER_SCENES: ReadonlySet<string> = new Set([FILTER_SCENE_DIRECT, FILTER_SCENE_WEBUI])
 const STREAM_DISCARD_REASON_ERROR = 'stream_failed'
 const STREAM_DISCARD_REASON_MALFORMED = 'malformed_tool_json'
 const STREAM_DISCARD_REASON_NO_TOOLS = 'no_tool_calls'
@@ -142,6 +171,12 @@ export interface TurnMachineOptions extends TurnExecutionTuning {
   readonly skillRegistry?: SkillRegistry
   /** Optional M4 MCP lifecycle manager deferring generational swaps until safe turn boundaries. */
   readonly mcpManager?: McpProvider
+  /** Optional declarative source profile registry governing prompt, memory, and tool policy. */
+  readonly profileRegistry?: AgentProfileRegistry
+  /** Optional lazy accessor returning the attached long-term memory service for auto-recall. */
+  readonly getMemoryService?: () => MemoryServiceApi | null
+  /** When `false`, skips automatic memory recall for this Turn. */
+  readonly isMemoryEnabled?: boolean
   /** Optional fallback context window token ceiling when `llm.getModelInfo` omits metadata. */
   readonly defaultContextWindow?: number
   /** Target Agent session identifier. */
@@ -289,9 +324,107 @@ function buildExtraPromptSections(rawSections: readonly string[] | undefined): P
   }))
 }
 
-function buildTurnPromptComposeInput(options: TurnMachineOptions): PromptComposeInput {
+function buildProfileResolveContext(options: TurnMachineOptions): AgentProfileResolveContext {
+  return {
+    sessionId: options.sessionId,
+    turnId: options.turnId,
+    principal: options.principal,
+    ...(options.filterContext !== undefined ? { filterContext: options.filterContext } : {}),
+    ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+  }
+}
+
+function resolveSuppressedSlots(
+  activeProfile: AgentProfileDefinition | undefined,
+): readonly PromptSectionSlot[] {
+  if (activeProfile === undefined) return []
+  const suppressed: PromptSectionSlot[] = []
+  const isExclusive = activeProfile.isExclusivePersona === true
+  if (isExclusive) {
+    suppressed.push(PromptSectionSlot.IDENTITY)
+  }
+  const shouldIncludeRuntime = activeProfile.shouldIncludeRuntimeContext ?? !isExclusive
+  if (!shouldIncludeRuntime) {
+    suppressed.push(PromptSectionSlot.RUNTIME_CONTEXT)
+  }
+  return suppressed
+}
+
+function buildActiveToolGuidanceSection(
+  registry: ToolRegistry,
+  visibleTools: readonly LlmToolDefinition[],
+): PromptSection | null {
+  const lines: string[] = []
+  for (const toolDef of visibleTools) {
+    const guidance = registry.getMetadata(toolDef.name)?.guidance?.trim()
+    if (guidance !== undefined && guidance.length > 0) {
+      lines.push(`- **${toolDef.name}**: ${guidance}`)
+    }
+  }
+  if (lines.length === 0) return null
+  return {
+    id: TOOL_GUIDANCE_SECTION_ID,
+    slot: PromptSectionSlot.TOOLS,
+    title: TOOL_GUIDANCE_TITLE,
+    content: lines.join('\n'),
+    isCacheable: true,
+  }
+}
+
+function extractLatestUserMessageText(messages: readonly LlmMessage[]): string {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role !== LlmMessageRole.USER) continue
+    const textParts: string[] = []
+    for (const block of message.content) {
+      if (block.type === ContentBlockType.TEXT && block.text.trim().length > 0) {
+        textParts.push(block.text.trim())
+      }
+    }
+    if (textParts.length > 0) {
+      return textParts.join('\n')
+    }
+  }
+  return ''
+}
+
+function resolveMemorySceneForFilterContext(
+  filterContext: ToolFilterContext | undefined,
+): MemoryScene {
+  if (
+    filterContext?.isDirect === true ||
+    (typeof filterContext?.scene === 'string' && DIRECT_FILTER_SCENES.has(filterContext.scene))
+  ) {
+    return MemoryScene.DIRECT
+  }
+  if (filterContext?.scene === FILTER_SCENE_CHANNEL) {
+    return MemoryScene.CHANNEL
+  }
+  if (typeof filterContext?.guildId === 'string' && filterContext.guildId.trim().length > 0) {
+    return MemoryScene.GROUP
+  }
+  return filterContext?.scene === FILTER_SCENE_GROUP ? MemoryScene.GROUP : MemoryScene.CHANNEL
+}
+
+function buildTurnPromptComposeInput(
+  options: TurnMachineOptions,
+  params: {
+    readonly activeProfile: AgentProfileDefinition | undefined
+    readonly resolveCtx: AgentProfileResolveContext
+    readonly visibleTools: readonly LlmToolDefinition[]
+    readonly shouldIncludeDeferredTool: (tool: ToolEntryMetadata) => boolean
+  },
+): PromptComposeInput {
   const isPlanMode = options.executionMode === TurnExecutionMode.PLAN
-  const extraSections = buildExtraPromptSections(options.systemSections)
+  const profileSections = params.activeProfile?.resolveSystemSections?.(params.resolveCtx) ?? []
+  const extraSections: PromptSection[] = [
+    ...profileSections,
+    ...buildExtraPromptSections(options.systemSections),
+  ]
+  const toolGuidance = buildActiveToolGuidanceSection(options.registry, params.visibleTools)
+  if (toolGuidance !== null) {
+    extraSections.push(toolGuidance)
+  }
   if (isPlanMode) {
     extraSections.push({
       id: PLAN_MODE_SECTION_ID,
@@ -300,10 +433,8 @@ function buildTurnPromptComposeInput(options: TurnMachineOptions): PromptCompose
     })
   }
   const deferredCatalog =
-    options.toolSearch?.formatDeferredCatalogSummary(
-      undefined,
-      isPlanMode ? isReadOnlyToolEntry : undefined,
-    ) ?? ''
+    options.toolSearch?.formatDeferredCatalogSummary(undefined, params.shouldIncludeDeferredTool) ??
+    ''
   if (deferredCatalog.length > 0) {
     extraSections.push({
       id: DEFERRED_TOOL_CATALOG_SECTION_ID,
@@ -314,9 +445,11 @@ function buildTurnPromptComposeInput(options: TurnMachineOptions): PromptCompose
     })
   }
   const skillsCatalog = options.skillRegistry?.toCatalogSlotItems()
+  const suppressedSlots = resolveSuppressedSlots(params.activeProfile)
   return {
     skillsCatalog: skillsCatalog && skillsCatalog.length > 0 ? skillsCatalog : undefined,
     extraSections,
+    ...(suppressedSlots.length > 0 ? { suppressedSlots } : {}),
   }
 }
 
@@ -669,6 +802,9 @@ export class TurnMachine {
   async run(): Promise<TurnOutcome> {
     const startedAt = this.now()
     const releaseMcpTurn = this.options.mcpManager?.beginTurn?.()
+    const offProfileGuard = this.options.ctx.on(AgentEventName.TOOLS_PRE_EXECUTE, (toolCtx, next) =>
+      this.guardProfileToolPreExecute(toolCtx, next),
+    )
     try {
       this.options.signal.throwIfAborted()
       await this.initializeTurn(startedAt)
@@ -691,6 +827,7 @@ export class TurnMachine {
         errorMessage: formatErrorMessage(error),
       })
     } finally {
+      offProfileGuard()
       releaseMcpTurn?.()
     }
   }
@@ -807,12 +944,35 @@ export class TurnMachine {
       await this.appendPendingStepInputs(stepId)
     }
 
+    const activeProfile = this.resolveActiveProfile()
+    const resolveCtx = buildProfileResolveContext(this.options)
+    const profilePolicy = activeProfile?.resolveToolPolicy?.(resolveCtx)
+
+    // Stage A: load active window and resolve deterministic visible tool snapshot first.
+    let activeEvents = await this.options.appender.loadEventsFromLatestReplace(
+      this.options.sessionId,
+    )
+    let tools = this.resolveVisibleStepTools(activeEvents, profilePolicy)
+
+    // Stage B: compose prompt with tool-owned guidance strictly from active visible tools.
     const composedPrompt = this.options.promptComposer.compose(
-      buildTurnPromptComposeInput(this.options),
+      buildTurnPromptComposeInput(this.options, {
+        activeProfile,
+        resolveCtx,
+        visibleTools: tools,
+        shouldIncludeDeferredTool: (tool) => this.isStepToolAllowed(tool.name, tool, profilePolicy),
+      }),
     )
-    const { messages, tools } = await this.prepareStepMessagesAndTools(
-      composedPrompt.estimatedTokens,
-    )
+
+    const prepared = await this.prepareStepMessages(activeEvents, composedPrompt.estimatedTokens)
+    const messages = prepared.messages
+    if (prepared.didCompact) {
+      activeEvents = prepared.activeEvents
+      tools = this.resolveVisibleStepTools(activeEvents, profilePolicy)
+    }
+
+    const systemSections = [...composedPrompt.blocks]
+    await this.maybeRecallMemorySection(activeProfile, messages, systemSections)
 
     const stepCtx: AgentStepContext = {
       sessionId: this.options.sessionId,
@@ -822,7 +982,7 @@ export class TurnMachine {
       modelId: this.options.modelId,
       principal: this.options.principal,
       signal: this.options.signal,
-      systemSections: [...composedPrompt.blocks],
+      systemSections,
       messages,
       tools,
       metadata: this.options.metadata,
@@ -835,34 +995,117 @@ export class TurnMachine {
     return stepResult
   }
 
-  private async prepareStepMessagesAndTools(systemPromptTokens: number): Promise<{
-    readonly messages: readonly LlmMessage[]
-    readonly tools: readonly LlmToolDefinition[]
-  }> {
-    let activeEvents = await this.options.appender.loadEventsFromLatestReplace(
-      this.options.sessionId,
-    )
-    let messages: readonly LlmMessage[]
+  private resolveActiveProfile(): AgentProfileDefinition | undefined {
+    const profileId = this.options.profileId
+    if (profileId === undefined || profileId.length === 0) return undefined
+    return this.options.profileRegistry?.get(profileId)
+  }
 
-    if (this.options.compaction) {
-      const autoResult = await this.options.compaction.autoCompact({
-        sessionId: this.options.sessionId,
-        turnId: this.options.turnId,
-        contextWindow: resolveStepContextWindow(this.options, this.options.modelId),
-        systemPromptTokens,
-        signal: this.options.signal,
-      })
-      messages = autoResult.messages
-      if (autoResult.status === COMPACTION_STATUS_COMPACTED) {
-        activeEvents = await this.options.appender.loadEventsFromLatestReplace(
-          this.options.sessionId,
-        )
-      }
-    } else {
-      messages = deriveMessages(activeEvents)
+  private resolveCurrentProfilePolicy(): AgentProfileToolPolicy | undefined {
+    const activeProfile = this.resolveActiveProfile()
+    if (activeProfile?.resolveToolPolicy === undefined) return undefined
+    return activeProfile.resolveToolPolicy(buildProfileResolveContext(this.options))
+  }
+
+  private async guardProfileToolPreExecute(
+    toolCtx: ToolExecutionContext,
+    next: () => Promise<ToolPreExecuteDecision>,
+  ): Promise<ToolPreExecuteDecision> {
+    const innerDecision = await next()
+    if (innerDecision.action === ToolGuardAction.DENY || toolCtx.turnId !== this.options.turnId) {
+      return innerDecision
+    }
+    const activeProfile = this.resolveActiveProfile()
+    const profilePolicy = activeProfile?.resolveToolPolicy?.(
+      buildProfileResolveContext(this.options),
+    )
+    if (
+      activeProfile === undefined ||
+      isToolAllowedByProfilePolicy(toolCtx.toolName, toolCtx.entry, profilePolicy)
+    ) {
+      return innerDecision
+    }
+    return {
+      action: ToolGuardAction.DENY,
+      errorCode: ToolErrorCode.GUARD_DENIED,
+      reason: `Tool "${toolCtx.toolName}" is not permitted by profile "${activeProfile.id}"`,
+    }
+  }
+
+  private async maybeRecallMemorySection(
+    activeProfile: AgentProfileDefinition | undefined,
+    messages: readonly LlmMessage[],
+    systemSections: string[],
+  ): Promise<void> {
+    if (
+      this.options.isMemoryEnabled === false ||
+      this.options.metadata?.[ENABLE_MEMORY_METADATA_KEY] === false ||
+      activeProfile?.shouldAutoRecallMemory === false ||
+      systemSections.some((block) => block.includes(MEMORY_CONTEXT_OPEN_TAG))
+    ) {
+      return
+    }
+    const memoryService = this.options.getMemoryService?.() ?? null
+    if (memoryService === null || typeof memoryService.recall !== 'function') {
+      return
     }
 
-    return { messages, tools: this.resolveVisibleStepTools(activeEvents) }
+    const filterContext = this.options.filterContext
+    const scene = resolveMemorySceneForFilterContext(filterContext)
+    try {
+      const scopeQuery = buildMemoryScopeQuery({
+        scene,
+        queryText: extractLatestUserMessageText(messages),
+        platform: filterContext?.platform ?? undefined,
+        guildId: filterContext?.guildId ?? undefined,
+        channelId: filterContext?.channelId ?? undefined,
+        userId: filterContext?.userId ?? this.options.principal.userId,
+      })
+      const recalled = await memoryService.recall(scopeQuery)
+      if (recalled.length === 0) return
+      const formatted = formatMemoryContextSection(toMemoryPromptSlotItems(recalled))
+      if (formatted.length > 0) {
+        systemSections.push(formatted)
+      }
+    } catch (error: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .warn(
+          { err: error, sessionId: this.options.sessionId, turnId: this.options.turnId },
+          'automatic scene-scoped memory recall failed',
+        )
+    }
+  }
+
+  private async prepareStepMessages(
+    initialEvents: readonly AgentEventRecord[],
+    systemPromptTokens: number,
+  ): Promise<{
+    readonly messages: readonly LlmMessage[]
+    readonly activeEvents: readonly AgentEventRecord[]
+    readonly didCompact: boolean
+  }> {
+    if (!this.options.compaction) {
+      return {
+        messages: deriveMessages(initialEvents),
+        activeEvents: initialEvents,
+        didCompact: false,
+      }
+    }
+    const autoResult = await this.options.compaction.autoCompact({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      contextWindow: resolveStepContextWindow(this.options, this.options.modelId),
+      systemPromptTokens,
+      signal: this.options.signal,
+    })
+    if (autoResult.status === COMPACTION_STATUS_COMPACTED) {
+      const refreshedEvents = await this.options.appender.loadEventsFromLatestReplace(
+        this.options.sessionId,
+      )
+      return { messages: autoResult.messages, activeEvents: refreshedEvents, didCompact: true }
+    }
+    return { messages: autoResult.messages, activeEvents: initialEvents, didCompact: false }
   }
 
   private isToolPermitted(toolName: string): boolean {
@@ -873,11 +1116,30 @@ export class TurnMachine {
   }
 
   private hasActiveToolRestriction(): boolean {
-    return this.allowedToolSet !== null || this.disabledToolSet.size > 0
+    return (
+      this.allowedToolSet !== null ||
+      this.disabledToolSet.size > 0 ||
+      this.resolveCurrentProfilePolicy() !== undefined
+    )
+  }
+
+  private isStepToolAllowed(
+    toolName: string,
+    metadata: ToolEntryMetadata | undefined,
+    profilePolicy: AgentProfileToolPolicy | undefined,
+  ): boolean {
+    if (this.options.executionMode === TurnExecutionMode.PLAN && !isReadOnlyToolEntry(metadata)) {
+      return false
+    }
+    if (!isToolAllowedByProfilePolicy(toolName, metadata, profilePolicy)) {
+      return false
+    }
+    return this.isToolPermitted(toolName)
   }
 
   private resolveVisibleStepTools(
     activeEvents: readonly AgentEventRecord[],
+    profilePolicy: AgentProfileToolPolicy | undefined,
   ): readonly LlmToolDefinition[] {
     let visibleTools: readonly LlmToolDefinition[]
     if (this.options.toolSearch) {
@@ -892,15 +1154,19 @@ export class TurnMachine {
       })
     }
 
-    if (this.options.executionMode === TurnExecutionMode.PLAN) {
-      visibleTools = visibleTools.filter((tool) =>
-        isReadOnlyToolEntry(this.options.registry.getMetadata(tool.name)),
-      )
-    }
+    const filteredTools = visibleTools.filter((tool) =>
+      this.isStepToolAllowed(
+        tool.name,
+        this.options.registry.getMetadata(tool.name),
+        profilePolicy,
+      ),
+    )
 
-    return this.hasActiveToolRestriction()
-      ? visibleTools.filter((tool) => this.isToolPermitted(tool.name))
-      : visibleTools
+    return Object.freeze(
+      [...filteredTools].sort((left, right) =>
+        left.name.localeCompare(right.name, TOOL_SORT_LOCALE),
+      ),
+    )
   }
 
   private async appendPendingStepInputs(stepId: string): Promise<void> {
@@ -1061,7 +1327,10 @@ export class TurnMachine {
       const refreshedEvents = await this.options.appender.loadEventsFromLatestReplace(
         stepCtx.sessionId,
       )
-      stepCtx.tools = this.resolveVisibleStepTools(refreshedEvents)
+      stepCtx.tools = this.resolveVisibleStepTools(
+        refreshedEvents,
+        this.resolveCurrentProfilePolicy(),
+      )
     }
   }
 

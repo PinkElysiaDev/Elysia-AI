@@ -6,6 +6,7 @@ import { type AgentEventRecord, AgentEventType } from '../session/types.ts'
 import type { ToolRegistry } from './registry.ts'
 import {
   ToolApprovalPolicy,
+  ToolCategory,
   type ToolEntry,
   type ToolEntryMetadata,
   type ToolExecutionResult,
@@ -550,6 +551,7 @@ export class ToolSearch {
       requiredCapabilities: [],
       needsApproval: ToolApprovalPolicy.NEVER,
       deferred: false,
+      category: ToolCategory.CORE,
       tags: TOOL_SEARCH_TAGS,
       execute: async (input, ctx): Promise<ToolExecutionResult> => {
         ctx.signal.throwIfAborted()

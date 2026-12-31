@@ -320,6 +320,14 @@ export {
   type SkillCatalogSlotItem,
 } from './prompt/composer.ts'
 export {
+  type AgentProfileDefinition,
+  AgentProfileRegistry,
+  type AgentProfileResolveContext,
+  type AgentProfileToolPolicy,
+  createAgentProfileRegistry,
+  isToolAllowedByProfilePolicy,
+} from './prompt/profiles.ts'
+export {
   assertSkillGate428,
   type CreateSkillReadToolOptions,
   checkSkillGate428,
@@ -574,6 +582,8 @@ export {
   defaultSandboxSpawn,
   escapeSeatbeltString,
   getSandboxPathModule,
+  HostDirectSandboxBackend,
+  type HostDirectSandboxOptions,
   hasWindowsAlternateDataStream,
   hasWindowsUncOrDevicePrefix,
   isPathInsideDeniedPaths,
@@ -636,6 +646,7 @@ export {
   ToolApprovalPolicy,
   type ToolBatchExecutionItem,
   type ToolCallRequest,
+  ToolCategory,
   type ToolEntry,
   type ToolEntryMetadata,
   ToolErrorCode,

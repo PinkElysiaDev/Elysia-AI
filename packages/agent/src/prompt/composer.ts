@@ -48,6 +48,14 @@ const SLOT_RANK_MAP: ReadonlyMap<PromptSectionSlot, number> = new Map(
 const DEFAULT_SECTION_PRIORITY = 100
 const SECTION_BLOCK_SEPARATOR = '\n\n'
 const TRUNCATION_MARKER = '\n...[truncated]'
+const CORE_IDENTITY_SECTION_ID = 'core:identity'
+const CORE_SAFETY_SECTION_ID = 'core:safety'
+const CORE_SAFETY_SECTION_TITLE = 'Safety & Boundaries'
+const CORE_TOOLS_SECTION_ID = 'core:tools'
+const CORE_TOOLS_SECTION_TITLE = 'Tool Usage'
+const M4_SKILLS_CATALOG_SECTION_ID = 'm4:skills-catalog'
+const M4_MEMORY_CONTEXT_SECTION_ID = 'm4:memory-context'
+const CORE_RUNTIME_CONTEXT_SECTION_ID = 'core:runtime-context'
 
 /**
  * Single ordered section participating in system prompt assembly.
@@ -106,6 +114,12 @@ export interface PromptComposeInput {
   readonly extraSections?: readonly PromptSection[]
   /** Optional total character ceiling applied cleanly from tail sections backward. */
   readonly maxChars?: number
+  /**
+   * Optional slots whose static registered sections and slot contributors are suppressed
+   * (for example `identity` and `runtime_context` under `isExclusivePersona` profiles).
+   * Explicitly supplied `extraSections` are never suppressed.
+   */
+  readonly suppressedSlots?: readonly PromptSectionSlot[]
 }
 
 /**
@@ -176,7 +190,7 @@ function buildCorePromptSections(input: PromptComposeInput): PromptSection[] {
   const sections: PromptSection[] = []
   if (input.baseIdentity && input.baseIdentity.trim().length > 0) {
     sections.push({
-      id: 'core:identity',
+      id: CORE_IDENTITY_SECTION_ID,
       slot: PromptSectionSlot.IDENTITY,
       content: input.baseIdentity,
       isCacheable: true,
@@ -190,9 +204,9 @@ function buildCorePromptSections(input: PromptComposeInput): PromptSection[] {
       .join('\n')
     if (rulesBody.length > 0) {
       sections.push({
-        id: 'core:safety',
+        id: CORE_SAFETY_SECTION_ID,
         slot: PromptSectionSlot.SAFETY,
-        title: 'Safety & Boundaries',
+        title: CORE_SAFETY_SECTION_TITLE,
         content: rulesBody,
         isCacheable: true,
       })
@@ -200,9 +214,9 @@ function buildCorePromptSections(input: PromptComposeInput): PromptSection[] {
   }
   if (input.toolInstructions && input.toolInstructions.trim().length > 0) {
     sections.push({
-      id: 'core:tools',
+      id: CORE_TOOLS_SECTION_ID,
       slot: PromptSectionSlot.TOOLS,
-      title: 'Tool Usage',
+      title: CORE_TOOLS_SECTION_TITLE,
       content: input.toolInstructions,
       isCacheable: true,
     })
@@ -216,7 +230,7 @@ function buildDynamicAndReservedSections(input: PromptComposeInput): PromptSecti
     const formatted = formatSkillsCatalogSection(input.skillsCatalog)
     if (formatted.length > 0) {
       sections.push({
-        id: 'm4:skills-catalog',
+        id: M4_SKILLS_CATALOG_SECTION_ID,
         slot: PromptSectionSlot.SKILLS_CATALOG,
         content: formatted,
         isCacheable: true,
@@ -227,7 +241,7 @@ function buildDynamicAndReservedSections(input: PromptComposeInput): PromptSecti
     const formatted = formatMemoryContextSection(input.memories)
     if (formatted.length > 0) {
       sections.push({
-        id: 'm4:memory-context',
+        id: M4_MEMORY_CONTEXT_SECTION_ID,
         slot: PromptSectionSlot.MEMORY_CONTEXT,
         content: formatted,
         isCacheable: false,
@@ -236,7 +250,7 @@ function buildDynamicAndReservedSections(input: PromptComposeInput): PromptSecti
   }
   if (input.runtimeContext && input.runtimeContext.trim().length > 0) {
     sections.push({
-      id: 'core:runtime-context',
+      id: CORE_RUNTIME_CONTEXT_SECTION_ID,
       slot: PromptSectionSlot.RUNTIME_CONTEXT,
       content: input.runtimeContext,
       isCacheable: false,
@@ -398,8 +412,15 @@ export class PromptComposer {
    * @returns Frozen {@link ComposedPrompt}.
    */
   compose(input: PromptComposeInput = {}): ComposedPrompt {
-    const mergedSections: PromptSection[] = [...this.#staticSections.values()]
+    const suppressedSet =
+      input.suppressedSlots !== undefined && input.suppressedSlots.length > 0
+        ? new Set(input.suppressedSlots)
+        : null
+    const mergedSections: PromptSection[] = [...this.#staticSections.values()].filter(
+      (section) => suppressedSet === null || !suppressedSet.has(section.slot),
+    )
     for (const slot of PROMPT_SLOT_ORDER) {
+      if (suppressedSet?.has(slot)) continue
       mergedSections.push(...this.#collectSlotSections(slot, input))
     }
     mergedSections.push(...buildInputSections(input))

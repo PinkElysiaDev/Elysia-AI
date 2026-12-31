@@ -37,6 +37,11 @@ import type {
 import { createSpillStore, type SpillConfig, type SpillStore } from '../memory/spill.ts'
 import { PromptComposer } from '../prompt/composer.ts'
 import {
+  type AgentProfileDefinition,
+  type AgentProfileRegistry,
+  createAgentProfileRegistry,
+} from '../prompt/profiles.ts'
+import {
   createSkillReadTool,
   extractLoadedSkillsFromMessages,
   SKILL_READ_TOOL_NAME,
@@ -163,6 +168,7 @@ const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const IDENTITY_SERVICE_KEY = 'identity' as const
 const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
+const AGENT_PROFILE_EFFECT_PREFIX = 'agent:profile:'
 const IDENTITY_USERS_MERGED_EVENT = 'identity/users-merged' as const
 const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const IDENTITY_MERGE_LISTENER_NAME = 'agent:sessions'
@@ -612,6 +618,7 @@ export class AgentService extends Service implements AgentServiceApi {
   private readonly options: AgentServiceOptions
   private readonly now: () => number
   private readonly toolRegistry: ToolRegistry
+  private readonly profileRegistry: AgentProfileRegistry
   private readonly composer: PromptComposer
 
   private activeRuntime: ActiveAgentRuntime | null = null
@@ -650,6 +657,7 @@ export class AgentService extends Service implements AgentServiceApi {
       matchesFilterContext: (ownerCtx, filterContext) =>
         this.matchesToolOwnerFilter(ownerCtx, filterContext),
     })
+    this.profileRegistry = createAgentProfileRegistry()
     this.composer = options?.promptComposer ?? new PromptComposer()
   }
 
@@ -757,6 +765,44 @@ export class AgentService extends Service implements AgentServiceApi {
     }
   }
 
+  /**
+   * Register a declarative source profile scoped to the calling plugin's lifecycle.
+   *
+   * @param profile - Declarative {@link AgentProfileDefinition} controlling prompt, memory, and tools.
+   * @returns Idempotent {@link Disposable} unregistering the profile.
+   */
+  registerProfile(profile: AgentProfileDefinition): Disposable {
+    const ownerCtx = this.ctx
+    let disposeInner: Disposable | undefined
+    const disposeEffect = ownerCtx.effect(() => {
+      disposeInner = this.profileRegistry.register(profile)
+      return disposeInner
+    }, `${AGENT_PROFILE_EFFECT_PREFIX}${profile.id}`)
+    return () => {
+      disposeInner?.()
+      disposeEffect()
+    }
+  }
+
+  /**
+   * Look up a registered source profile by exact `profileId`.
+   *
+   * @param profileId - Exact profile identifier.
+   * @returns Matching {@link AgentProfileDefinition}, or `undefined` when not registered.
+   */
+  getProfile(profileId: string): AgentProfileDefinition | undefined {
+    return this.profileRegistry.get(profileId)
+  }
+
+  /**
+   * List all registered source profiles sorted deterministically by `id` (`en-US`).
+   *
+   * @returns Frozen list of {@link AgentProfileDefinition} entries.
+   */
+  listProfiles(): readonly AgentProfileDefinition[] {
+    return this.profileRegistry.list()
+  }
+
   /** Return whether any Agent turn is currently active (used for MCP turn-boundary swaps). */
   isInActiveTurn(): boolean {
     return this.activeTurnsBySession.size > 0
@@ -839,6 +885,7 @@ export class AgentService extends Service implements AgentServiceApi {
       self.activeRuntime = runtime
       yield async () => {
         runtime.subagentManager.dispose()
+        self.profileRegistry.clear()
         self.toolRegistry.clear()
         runtime.skillRegistry.clear()
         await runtime.appender.flushAndClose()
@@ -2196,6 +2243,9 @@ export class AgentService extends Service implements AgentServiceApi {
       tokenMeter: runtime.tokenMeter,
       skillRegistry: runtime.skillRegistry,
       mcpManager: this.attachedMcpProvider ?? undefined,
+      profileRegistry: this.profileRegistry,
+      getMemoryService: () => this.memory,
+      isMemoryEnabled: params.metadata?.[ENABLE_MEMORY_METADATA_KEY] !== false,
       defaultContextWindow: this.options.defaultContextWindow,
       sessionId: params.session.id,
       turnId: params.turnId,

@@ -19,6 +19,7 @@ import {
 } from '../llm/types.ts'
 import {
   ToolApprovalPolicy,
+  ToolCategory,
   type ToolEntry,
   type ToolExecutionResult,
   type ToolLogger,
@@ -1430,6 +1431,7 @@ export function createSkillReadTool(
     requiredCapabilities: Object.freeze([SKILL_READ_CAPABILITY]),
     needsApproval: ToolApprovalPolicy.NEVER,
     deferred: false,
+    category: ToolCategory.CORE,
     tags: SKILL_TOOL_TAGS,
     execute(resolvedInput, runCtx): Promise<ToolExecutionResult> {
       return executeSkillRead(skillRegistry, options, resolvedInput, runCtx)

@@ -20,6 +20,7 @@ import type {
   MemoryProviderBundle,
 } from '../memory/spi.ts'
 import type { SpillStore } from '../memory/spill.ts'
+import type { AgentProfileDefinition } from '../prompt/profiles.ts'
 import type {
   AgentEventRecord,
   AgentSessionRecord,
@@ -172,6 +173,8 @@ export type AgentEventName = (typeof AgentEventName)[keyof typeof AgentEventName
  * Optional per-turn inference and tool execution tuning overrides.
  */
 export interface TurnExecutionTuning {
+  /** Optional registered {@link AgentProfileDefinition} ID controlling prompt, memory, and tool policy. */
+  readonly profileId?: string
   /** Optional sampling temperature override (omitted when thinking is active). */
   readonly temperature?: number
   /** Optional upper bound on generated output tokens for this Turn. */
@@ -200,7 +203,12 @@ export interface TurnExecutionTuning {
  * @returns Clean {@link TurnExecutionTuning} subset containing only active overrides.
  */
 export function pickTurnExecutionTuning(source: TurnExecutionTuning): TurnExecutionTuning {
+  const profileId =
+    source.profileId !== undefined && source.profileId.trim().length > 0
+      ? source.profileId.trim()
+      : undefined
   return {
+    ...(profileId !== undefined ? { profileId } : {}),
     ...(source.temperature !== undefined ? { temperature: source.temperature } : {}),
     ...(source.maxOutputTokens !== undefined ? { maxOutputTokens: source.maxOutputTokens } : {}),
     ...(source.reasoningEffort !== undefined ? { reasoningEffort: source.reasoningEffort } : {}),
@@ -694,6 +702,12 @@ export interface AgentServiceApi extends ToolRegistryApi {
   attachMcpProvider?(provider: McpProvider): Disposable
   /** Register a pre-step system-context contributor (memory recall, RAG, domain context). */
   registerContextContributor?(contributor: AgentContextContributor): Disposable
+  /** Register a declarative source profile controlling prompt, memory, and tool category policy. */
+  registerProfile?(profile: AgentProfileDefinition): Disposable
+  /** Look up a registered source profile by exact `profileId`. */
+  getProfile?(profileId: string): AgentProfileDefinition | undefined
+  /** List all registered source profiles sorted deterministically by `id`. */
+  listProfiles?(): readonly AgentProfileDefinition[]
   /** Return whether any Agent turn is currently active (used by MCP turn-boundary swaps). */
   isInActiveTurn?(): boolean
   /** Return the authoritative {@link ToolRegistry} backing `ctx.agent` (for generational MCP swaps). */

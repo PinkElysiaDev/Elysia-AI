@@ -10,6 +10,7 @@ export {
   probeHostSandbox,
   type SandboxDetectionResult,
 } from './factory.ts'
+export { HostDirectSandboxBackend, type HostDirectSandboxOptions } from './host-direct.ts'
 export {
   buildBwrapArgs,
   DEFAULT_BWRAP_BINARY,
