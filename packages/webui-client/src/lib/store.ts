@@ -16,14 +16,14 @@ const MAX_STREAMING_DRAFTS_PER_SESSION = 20
 const MAX_PLUGIN_INSTALL_LOGS = 500
 const THEME_STORAGE_KEY = 'elysia:ui:theme'
 const SIDEBAR_STORAGE_KEY = 'elysia:ui:sidebarCollapsed'
-const COMPANION_WIDTH_STORAGE_KEY = 'elysia:ui:companionWidth'
+const COMPANION_WIDTH_STORAGE_KEY = 'elysia:ui:companionWidth:v2'
 
 /** Default width (px) of the docked Agent companion split pane. */
-export const DEFAULT_AGENT_COMPANION_WIDTH_PX = 430
+export const DEFAULT_AGENT_COMPANION_WIDTH_PX = 560
 /** Minimum resizable width (px) of the docked Agent companion split pane. */
-export const MIN_AGENT_COMPANION_WIDTH_PX = 360
+export const MIN_AGENT_COMPANION_WIDTH_PX = 400
 /** Maximum resizable width (px) of the docked Agent companion split pane. */
-export const MAX_AGENT_COMPANION_WIDTH_PX = 680
+export const MAX_AGENT_COMPANION_WIDTH_PX = 920
 
 const DEFAULT_THEME: StudioTheme = 'light'
 const DARK_THEME: StudioTheme = 'dark'

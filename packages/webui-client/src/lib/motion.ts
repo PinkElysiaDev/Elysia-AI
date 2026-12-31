@@ -30,6 +30,7 @@ const MODAL_EXIT_SCALE = 0.988
 const MODAL_ENTER_BLUR = 'blur(6px)'
 const MODAL_SETTLED_BLUR = 'blur(0px)'
 const MODAL_EXIT_BLUR = 'blur(4px)'
+const SLIDE_OVER_HIDDEN_X = '100%'
 const SLIDE_OVER_HIDDEN_OPACITY = 0.6
 const TOAST_TRAVEL_PX = 12
 const TOAST_EXIT_TRAVEL_PX = 24
@@ -88,7 +89,8 @@ export const TRANSITION_LABEL_FADE: Transition = {
 /** Zero-duration transition applied when the operator prefers reduced motion. */
 export const INSTANT_TRANSITION: Transition = { duration: 0 }
 
-const VEIL_EXIT_TRANSITION: Transition = { duration: VEIL_EXIT_SECONDS, ease: EASE_VEIL_IN }
+/** Quick accelerating exit transition used when drawers, panes, and overlays dissolve. */
+export const VEIL_EXIT_TRANSITION: Transition = { duration: VEIL_EXIT_SECONDS, ease: EASE_VEIL_IN }
 
 /** Route-level arrival for top-level pages and plugin workbenches. */
 export const PAGE_TRANSITION_VARIANTS: Variants = {
@@ -155,7 +157,11 @@ export const MODAL_PANEL_VARIANTS: Variants = {
 
 /** Right-edge slide-over drawer. */
 export const SLIDE_OVER_VARIANTS: Variants = {
-  hidden: { x: '100%', opacity: SLIDE_OVER_HIDDEN_OPACITY, transition: VEIL_EXIT_TRANSITION },
+  hidden: {
+    x: SLIDE_OVER_HIDDEN_X,
+    opacity: SLIDE_OVER_HIDDEN_OPACITY,
+    transition: VEIL_EXIT_TRANSITION,
+  },
   visible: { x: 0, opacity: 1, transition: SPRING_WING_UNFOLD },
 }
 

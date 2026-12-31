@@ -16,6 +16,11 @@ const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const QUICK_NAV_LABEL = '快速导航'
 const QUICK_NAV_KEY_HINT = 'K'
 const QUICK_NAV_TEST_ID = 'topbar-quick-nav-btn'
+const QUICK_NAV_LABEL_KEY = 'label'
+const QUICK_NAV_SHORTCUT_KEY = 'shortcut'
+const FOCUS_VISIBLE_SELECTOR = ':focus-visible'
+const TOP_BAR_TOOLTIP_SIDE = 'bottom' as const
+const INSPECTOR_DRAWER_KEY = 'studio-inspector'
 const COMPANION_TOGGLE_TEST_ID = 'topbar-agent-companion-btn'
 const COMPANION_TOOLTIP_LABEL = '侧栏对话 (Ctrl+J)'
 const COMPANION_ARIA_LABEL = '伴随式 Agent 对话'
@@ -57,14 +62,14 @@ function QuickNavButton(props: { readonly onClick: () => void }): JSX.Element {
       onClick={props.onClick}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
-      onFocus={(event) => setIsFocused(event.currentTarget.matches(':focus-visible'))}
+      onFocus={(event) => setIsFocused(event.currentTarget.matches(FOCUS_VISIBLE_SELECTOR))}
       onBlur={() => setIsFocused(false)}
       className={QUICK_NAV_BUTTON_CLASS}
     >
       <Command className="w-3.5 h-3.5 shrink-0" />
       <AnimatePresence mode="wait" initial={false}>
         <motion.span
-          key={isExpanded ? 'label' : 'shortcut'}
+          key={isExpanded ? QUICK_NAV_LABEL_KEY : QUICK_NAV_SHORTCUT_KEY}
           initial={FADE_HIDDEN_STATE}
           animate={FADE_VISIBLE_STATE}
           exit={FADE_HIDDEN_STATE}
@@ -89,7 +94,7 @@ function TopBarIconActions(props: {
   return (
     <>
       {props.onToggleCompanion && (
-        <StudioTooltip label={COMPANION_TOOLTIP_LABEL} side="bottom">
+        <StudioTooltip label={COMPANION_TOOLTIP_LABEL} side={TOP_BAR_TOOLTIP_SIDE}>
           <StudioButton
             variant="ghost"
             size="sm"
@@ -103,7 +108,7 @@ function TopBarIconActions(props: {
           />
         </StudioTooltip>
       )}
-      <StudioTooltip label={nextThemeLabel} side="bottom">
+      <StudioTooltip label={nextThemeLabel} side={TOP_BAR_TOOLTIP_SIDE}>
         <StudioButton
           variant="ghost"
           size="sm"
@@ -170,7 +175,7 @@ export function InspectorDrawer(props: {
     <AnimatePresence initial={false}>
       {props.isOpen && (
         <motion.aside
-          key="studio-inspector"
+          key={INSPECTOR_DRAWER_KEY}
           aria-label={INSPECTOR_DRAWER_ARIA_LABEL}
           variants={props.isReducedMotion ? REDUCED_SLIDE_OVER_VARIANTS : SLIDE_OVER_VARIANTS}
           initial="hidden"

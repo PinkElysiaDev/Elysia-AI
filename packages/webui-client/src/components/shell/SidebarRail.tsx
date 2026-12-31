@@ -48,6 +48,11 @@ const MIDDLE_EXPANDED_KEY = 'expanded-tree'
 const MIDDLE_COLLAPSED_KEY = 'collapsed-icons'
 const TOGGLE_ICON_KEY_COLLAPSED = 'collapsed'
 const TOGGLE_ICON_KEY_EXPANDED = 'expanded'
+const SIDEBAR_TOGGLE_TEST_ID = 'sidebar-toggle-btn'
+const SIDEBAR_SUB_TEST_ID_PREFIX = 'sidebar-sub-'
+const SIDEBAR_PLUGIN_TEST_ID_PREFIX = 'sidebar-plugin-'
+const SIDEBAR_COLLAPSED_PLUGIN_TEST_ID_PREFIX = 'sidebar-collapsed-plugin-'
+const EMPTY_CONFIGURED_PLUGINS: readonly ControlPlaneInstalledPluginSummary[] = []
 const SLOT_NAV_SIDEBAR = 'nav.sidebar'
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const BRAND_LABEL = 'Elysia-AI Studio'
@@ -180,7 +185,7 @@ function SidebarHeader(props: {
     : TOGGLE_ICON_KEY_EXPANDED
 
   return (
-    <div className="h-11 px-2 flex items-center studio-hairline-b shrink-0 overflow-hidden">
+    <div className="h-11 px-2 flex items-center shrink-0 overflow-hidden">
       <motion.div
         initial={false}
         animate={{
@@ -200,7 +205,7 @@ function SidebarHeader(props: {
           <StudioButton
             variant="ghost"
             size="md"
-            data-testid="sidebar-toggle-btn"
+            data-testid={SIDEBAR_TOGGLE_TEST_ID}
             aria-label={toggleLabel}
             onClick={props.onToggleSidebar}
             className="w-10 px-0"
@@ -247,7 +252,7 @@ function PluginSubShortcutList(props: {
             isCollapsed={false}
             isReducedMotion={props.isReducedMotion}
             isSubRow
-            testId={`sidebar-sub-${shortcut.packageName}-${shortcut.tab}`}
+            testId={`${SIDEBAR_SUB_TEST_ID_PREFIX}${shortcut.packageName}-${shortcut.tab}`}
             onSelect={() => props.onNavigatePlugin(shortcut.packageName, shortcut.tab)}
           />
         )
@@ -288,7 +293,7 @@ function ConfiguredPluginRow(props: {
         isActive={isPluginActive}
         isCollapsed={false}
         isReducedMotion={props.isReducedMotion}
-        testId={`sidebar-plugin-${plugin.packageName}`}
+        testId={`${SIDEBAR_PLUGIN_TEST_ID_PREFIX}${plugin.packageName}`}
         onSelect={() => props.onNavigatePlugin(plugin.packageName)}
       />
       {shortcuts.length > 0 && (
@@ -413,7 +418,7 @@ function SidebarNavGroup(props: {
             pillLayoutId={props.pillLayoutId}
             testId={
               navItem.plugin !== undefined
-                ? `sidebar-collapsed-plugin-${navItem.plugin.packageName}`
+                ? `${SIDEBAR_COLLAPSED_PLUGIN_TEST_ID_PREFIX}${navItem.plugin.packageName}`
                 : undefined
             }
             onSelect={() => props.onNavigateItem(navItem)}
@@ -552,7 +557,7 @@ function dispatchSidebarPluginNavigation(
  * @returns Animated sidebar `<aside>` landmark.
  */
 export function SidebarRail(props: SidebarRailProps): JSX.Element {
-  const configuredPlugins = props.configuredPlugins ?? []
+  const configuredPlugins = props.configuredPlugins ?? EMPTY_CONFIGURED_PLUGINS
   const widthTransition = pickTransition(props.isReducedMotion, SPRING_WING_UNFOLD)
   const shouldShowExtensions = shouldShowExtensionsNavItem({
     configuredPlugins: props.configuredPlugins,
@@ -582,7 +587,7 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
         width: props.isSidebarCollapsed ? COLLAPSED_SIDEBAR_WIDTH_PX : EXPANDED_SIDEBAR_WIDTH_PX,
       }}
       transition={widthTransition}
-      className="shrink-0 flex flex-col overflow-hidden bg-[var(--studio-chrome)] studio-hairline-r"
+      className="shrink-0 flex flex-col overflow-hidden bg-[var(--studio-chrome)]"
     >
       <SidebarHeader
         isSidebarCollapsed={props.isSidebarCollapsed}
