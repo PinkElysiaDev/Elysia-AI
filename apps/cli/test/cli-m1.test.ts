@@ -973,7 +973,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       const offPlan = await buildCoreBusinessMountPlan(kernel as KernelHandle, tempRoot)
       const offAgentSpec = offPlan.find((spec) => spec.plugin === (AgentService as unknown))
       expect(offAgentSpec?.config?.sandboxMode).toBe(SandboxMode.OFF)
-      expect(offAgentSpec?.config?.sandboxBackend?.id).toBe(SandboxMode.OFF)
+      expect(offAgentSpec?.config?.sandboxBackend).toMatchObject({ id: SandboxMode.OFF })
 
       // Canonical ElysiaRootConfigSchema.parse() snapshot must map flat kernel keys to strict Agent subconfigs.
       const canonicalSnapshot = ElysiaRootConfigSchema.parse({

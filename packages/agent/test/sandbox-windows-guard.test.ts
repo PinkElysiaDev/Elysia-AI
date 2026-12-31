@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
@@ -9,7 +10,6 @@ import {
   type ValidatedSandboxPaths,
 } from '../src/tools/sandbox/shared.ts'
 import {
-  type SandboxChildProcess,
   SandboxErrorCode,
   type SandboxFsAdapter,
   SandboxMode,
@@ -124,7 +124,7 @@ function createMockSpawnFn(stdoutText: string, exitCode = 0): SandboxSpawnFn {
       stdout,
       stderr,
       kill: () => true,
-    }) as unknown as SandboxChildProcess
+    }) as unknown as ChildProcess
     queueMicrotask(() => {
       stdout.end(stdoutText)
       stderr.end('')
