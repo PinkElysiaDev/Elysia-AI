@@ -4,7 +4,9 @@ import {
   atomicWriteFile,
   computeSha256Hex,
   createHarnessError,
+  ERRNO_ENOENT,
   readErrnoCode,
+  resolveWorkingRoot,
   UTF8_ENCODING,
 } from '../tool-helpers.ts'
 
@@ -22,7 +24,6 @@ export const MAX_REWIND_SNAPSHOT_BYTES = 512 * 1024
 
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_PRECONDITION_REQUIRED = 428
-const ERRNO_ENOENT = 'ENOENT' as const
 const CACHE_KEY_SEPARATOR = '\0' as const
 
 /** Observed disk version metadata recorded after a read or write in a session. */
@@ -52,6 +53,7 @@ export interface FileRewindSnapshot {
 
 interface SessionStateBucket {
   cwd: string
+  lastConfiguredWorkingDir?: string
   readonly observations: Map<string, FileObservation>
   readonly readRanges: Map<string, ReadRangeCacheEntry>
   readonly rewindHistory: FileRewindSnapshot[]
@@ -86,6 +88,24 @@ export class SessionFileStateStore {
   /** Update the active persistent `cwd` for `sessionId`. */
   setCwd(sessionId: string, nextCwd: string): void {
     this.getOrCreateBucket(sessionId).cwd = nextCwd
+  }
+
+  /**
+   * Resolve the effective `cwd` for `sessionId`, syncing to a newly configured
+   * `workingDirectory` while preserving explicit in-session `cd` changes when
+   * the configured directory has not changed.
+   */
+  resolveEffectiveCwd(sessionId: string, workingDirectory?: string): string {
+    const bucket = this.getOrCreateBucket(sessionId)
+    const resolvedWorkingDir = resolveWorkingRoot(this.defaultCwd, workingDirectory)
+    if (
+      resolvedWorkingDir !== undefined &&
+      bucket.lastConfiguredWorkingDir !== resolvedWorkingDir
+    ) {
+      bucket.lastConfiguredWorkingDir = resolvedWorkingDir
+      bucket.cwd = resolvedWorkingDir
+    }
+    return bucket.cwd
   }
 
   /** Record a file observation after a successful read or write. */
@@ -188,8 +208,9 @@ export class SessionFileStateStore {
     const cached = this.buckets
       .get(sessionId)
       ?.readRanges.get(buildRangeCacheKey(realPath, offset, limit))
-    if (cached === undefined) return undefined
-    if (cached.mtimeMs !== mtimeMs || cached.sizeBytes !== sizeBytes) return undefined
+    if (cached === undefined || cached.mtimeMs !== mtimeMs || cached.sizeBytes !== sizeBytes) {
+      return undefined
+    }
     return cached
   }
 

@@ -12,24 +12,30 @@ import {
 import { z } from 'zod'
 import { HARNESS_FS_READ_CAPABILITY } from '../capabilities.ts'
 import {
+  assertSessionAllowedPath,
   createErrorResult,
   createTextResult,
   errorToToolResult,
+  IS_WINDOWS,
+  LF,
+  LINE_SPLIT_PATTERN,
   UTF8_ENCODING,
 } from '../tool-helpers.ts'
 import type { SessionFileStateStore } from './file-state.ts'
 import type { HarnessPathGuard } from './path-guard.ts'
 
-const IS_WINDOWS = process.platform === 'win32'
 const DEFAULT_MAX_SEARCH_RESULTS = 100
 const MAX_ALLOWED_SEARCH_RESULTS = 500
 const DEFAULT_GREP_CONTEXT_LINES = 0
 const MAX_CONTEXT_LINES = 5
+const GREP_OUTPUT_MODES = ['content', 'files_with_matches', 'count'] as const
 const DEFAULT_GREP_OUTPUT_MODE = 'content' as const
 const BINARY_PROBE_BYTES = 8192
 const MAX_SCANNABLE_FILE_BYTES = 5 * 1024 * 1024
-const LINE_SPLIT_PATTERN = /\r?\n/
 const REGEX_META_CHAR_PATTERN = /[\\^$+?.()|[\]{}]/
+const BACKSLASH_PATTERN = /\\/g
+const LEADING_DOT_SLASH_PATTERN = /^\.\//
+const POSIX_SEP = '/' as const
 const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
   '.git',
   'node_modules',
@@ -71,7 +77,7 @@ export const GrepToolInputSchema = z
       .optional()
       .describe('Surrounding context lines per match in content mode (0-5)'),
     outputMode: z
-      .enum(['content', 'files_with_matches', 'count'])
+      .enum(GREP_OUTPUT_MODES)
       .optional()
       .describe('Output format mode (default content)'),
     maxResults: z
@@ -91,51 +97,51 @@ function escapeRegexChar(ch: string): string {
   return REGEX_META_CHAR_PATTERN.test(ch) ? `\\${ch}` : ch
 }
 
+function consumeGlobToken(
+  normalized: string,
+  index: number,
+): { readonly fragment: string; readonly nextIndex: number } {
+  const ch = normalized[index] ?? ''
+  if (ch === '*') {
+    if (normalized[index + 1] !== '*') {
+      return { fragment: '[^/]*', nextIndex: index + 1 }
+    }
+    if (normalized[index + 2] === POSIX_SEP) {
+      return { fragment: '(?:.*/)?', nextIndex: index + 3 }
+    }
+    return { fragment: '.*', nextIndex: index + 2 }
+  }
+  if (ch === '?') {
+    return { fragment: '[^/]', nextIndex: index + 1 }
+  }
+  if (ch === '{') {
+    const closeIndex = normalized.indexOf('}', index + 1)
+    if (closeIndex !== -1) {
+      const alternatives = normalized
+        .slice(index + 1, closeIndex)
+        .split(',')
+        .map((alt) => alt.split('').map(escapeRegexChar).join(''))
+      return { fragment: `(?:${alternatives.join('|')})`, nextIndex: closeIndex + 1 }
+    }
+  }
+  return { fragment: escapeRegexChar(ch), nextIndex: index + 1 }
+}
+
 /**
  * Compile a glob pattern (`**`, `*`, `?`, `{a,b}`) into an anchored RegExp matching
  * forward-slash-normalized relative paths.
  */
 export function compileGlobToRegExp(rawPattern: string): RegExp {
-  const normalized = rawPattern.replace(/\\/g, '/').replace(/^\.\//, '')
+  const normalized = rawPattern
+    .replace(BACKSLASH_PATTERN, POSIX_SEP)
+    .replace(LEADING_DOT_SLASH_PATTERN, '')
   let regexSource = '^'
-  let i = 0
+  let index = 0
 
-  while (i < normalized.length) {
-    const ch = normalized[i] ?? ''
-    if (ch === '*') {
-      if (normalized[i + 1] === '*') {
-        if (normalized[i + 2] === '/') {
-          regexSource += '(?:.*/)?'
-          i += 3
-        } else {
-          regexSource += '.*'
-          i += 2
-        }
-      } else {
-        regexSource += '[^/]*'
-        i += 1
-      }
-      continue
-    }
-    if (ch === '?') {
-      regexSource += '[^/]'
-      i += 1
-      continue
-    }
-    if (ch === '{') {
-      const closeIndex = normalized.indexOf('}', i + 1)
-      if (closeIndex !== -1) {
-        const alternatives = normalized
-          .slice(i + 1, closeIndex)
-          .split(',')
-          .map((alt) => alt.split('').map(escapeRegexChar).join(''))
-        regexSource += `(?:${alternatives.join('|')})`
-        i = closeIndex + 1
-        continue
-      }
-    }
-    regexSource += escapeRegexChar(ch)
-    i += 1
+  while (index < normalized.length) {
+    const token = consumeGlobToken(normalized, index)
+    regexSource += token.fragment
+    index = token.nextIndex
   }
 
   regexSource += '$'
@@ -155,6 +161,24 @@ interface DiscoveredFile {
   readonly relPath: string
   readonly mtimeMs: number
   readonly sizeBytes: number
+}
+
+async function readDiscoveredFileMeta(
+  fullPath: string,
+  realPath: string,
+  rootRealPath: string,
+): Promise<DiscoveredFile | null> {
+  try {
+    const stat = await fs.stat(fullPath)
+    return {
+      realPath,
+      relPath: path.relative(rootRealPath, fullPath).replace(BACKSLASH_PATTERN, POSIX_SEP),
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+    }
+  } catch {
+    return null
+  }
 }
 
 async function walkWorkspaceFiles(
@@ -185,19 +209,12 @@ async function walkWorkspaceFiles(
 
       if (entry.isDirectory()) {
         stack.push(fullPath)
-      } else if (entry.isFile()) {
-        try {
-          const stat = await fs.stat(fullPath)
-          const relPath = path.relative(rootRealPath, fullPath).replace(/\\/g, '/')
-          results.push({
-            realPath: check.realPath,
-            relPath,
-            mtimeMs: stat.mtimeMs,
-            sizeBytes: stat.size,
-          })
-        } catch {
-          // Ignore transient files deleted mid-walk.
-        }
+        continue
+      }
+      if (!entry.isFile()) continue
+      const discovered = await readDiscoveredFileMeta(fullPath, check.realPath, rootRealPath)
+      if (discovered !== null) {
+        results.push(discovered)
       }
     }
   }
@@ -258,9 +275,7 @@ export function createGlobTool(deps: SearchToolsDeps): ToolEntry<GlobToolInput> 
     tags: ['harness', 'fs', 'search', 'glob'],
     async execute(input, ctx): Promise<ToolExecutionResult> {
       try {
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
-        const targetDir = input.path ?? sessionCwd
-        const check = await deps.pathGuard.assertAllowedPath(targetDir, sessionCwd)
+        const check = await assertSessionAllowedPath(deps, ctx, input.path)
         const maxResults = input.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS
 
         const patternRegex = compileGlobToRegExp(input.pattern)
@@ -284,9 +299,9 @@ export function createGlobTool(deps: SearchToolsDeps): ToolEntry<GlobToolInput> 
         const lines = visible.map((file) => file.relPath)
         const suffix =
           matched.length > maxResults
-            ? `\n... (${String(matched.length - maxResults)} more matches omitted)`
+            ? `${LF}... (${String(matched.length - maxResults)} more matches omitted)`
             : ''
-        return createTextResult(`${lines.join('\n')}${suffix}`, {
+        return createTextResult(`${lines.join(LF)}${suffix}`, {
           kind: 'glob_results',
           count: matched.length,
           matches: lines,
@@ -360,6 +375,58 @@ function appendGrepContentMatches(
   return matchesConsumed
 }
 
+async function scanFilesForGrepMatches(params: {
+  readonly candidateFiles: readonly DiscoveredFile[]
+  readonly matcher: (line: string) => boolean
+  readonly outputMode: (typeof GREP_OUTPUT_MODES)[number]
+  readonly contextLines: number
+  readonly maxResults: number
+  readonly signal: AbortSignal
+}): Promise<{ readonly outputChunks: readonly string[]; readonly totalMatchedCount: number }> {
+  const outputChunks: string[] = []
+  let totalMatchedCount = 0
+
+  for (const file of params.candidateFiles) {
+    params.signal.throwIfAborted()
+    if (file.sizeBytes > MAX_SCANNABLE_FILE_BYTES) continue
+    if (totalMatchedCount >= params.maxResults) break
+
+    let buffer: Buffer
+    try {
+      buffer = await fs.readFile(file.realPath)
+    } catch {
+      continue
+    }
+    if (isBinaryBuffer(buffer)) continue
+
+    const lines = buffer.toString(UTF8_ENCODING).split(LINE_SPLIT_PATTERN)
+    const matchLineIndices = findMatchingLineIndices(lines, params.matcher)
+    if (matchLineIndices.length === 0) continue
+
+    if (params.outputMode === 'files_with_matches') {
+      outputChunks.push(file.relPath)
+      totalMatchedCount += 1
+      continue
+    }
+    if (params.outputMode === 'count') {
+      outputChunks.push(`${file.relPath}: ${String(matchLineIndices.length)}`)
+      totalMatchedCount += 1
+      continue
+    }
+
+    totalMatchedCount += appendGrepContentMatches(
+      file.relPath,
+      lines,
+      matchLineIndices,
+      params.contextLines,
+      params.maxResults - totalMatchedCount,
+      outputChunks,
+    )
+  }
+
+  return { outputChunks, totalMatchedCount }
+}
+
 /**
  * Create the `grep` harness tool scanning UTF-8 text files while skipping binary files and ignored dirs.
  */
@@ -381,9 +448,7 @@ export function createGrepTool(deps: SearchToolsDeps): ToolEntry<GrepToolInput> 
     tags: ['harness', 'fs', 'search', 'grep'],
     async execute(input, ctx): Promise<ToolExecutionResult> {
       try {
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
-        const targetPath = input.path ?? sessionCwd
-        const check = await deps.pathGuard.assertAllowedPath(targetPath, sessionCwd)
+        const check = await assertSessionAllowedPath(deps, ctx, input.path)
         const maxResults = input.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS
         const contextLines = input.contextLines ?? DEFAULT_GREP_CONTEXT_LINES
         const outputMode = input.outputMode ?? DEFAULT_GREP_OUTPUT_MODE
@@ -404,47 +469,14 @@ export function createGrepTool(deps: SearchToolsDeps): ToolEntry<GrepToolInput> 
           globFilter,
           ctx.signal,
         )
-
-        const outputChunks: string[] = []
-        let totalMatchedCount = 0
-
-        for (const file of candidateFiles) {
-          ctx.signal.throwIfAborted()
-          if (file.sizeBytes > MAX_SCANNABLE_FILE_BYTES) continue
-          if (totalMatchedCount >= maxResults) break
-
-          let buffer: Buffer
-          try {
-            buffer = await fs.readFile(file.realPath)
-          } catch {
-            continue
-          }
-          if (isBinaryBuffer(buffer)) continue
-
-          const lines = buffer.toString(UTF8_ENCODING).split(LINE_SPLIT_PATTERN)
-          const matchLineIndices = findMatchingLineIndices(lines, matcherOutcome.matcher)
-          if (matchLineIndices.length === 0) continue
-
-          if (outputMode === 'files_with_matches') {
-            outputChunks.push(file.relPath)
-            totalMatchedCount += 1
-            continue
-          }
-          if (outputMode === 'count') {
-            outputChunks.push(`${file.relPath}: ${String(matchLineIndices.length)}`)
-            totalMatchedCount += 1
-            continue
-          }
-
-          totalMatchedCount += appendGrepContentMatches(
-            file.relPath,
-            lines,
-            matchLineIndices,
-            contextLines,
-            maxResults - totalMatchedCount,
-            outputChunks,
-          )
-        }
+        const { outputChunks, totalMatchedCount } = await scanFilesForGrepMatches({
+          candidateFiles,
+          matcher: matcherOutcome.matcher,
+          outputMode,
+          contextLines,
+          maxResults,
+          signal: ctx.signal,
+        })
 
         if (outputChunks.length === 0) {
           return createTextResult(
@@ -457,7 +489,7 @@ export function createGrepTool(deps: SearchToolsDeps): ToolEntry<GrepToolInput> 
           )
         }
 
-        return createTextResult(outputChunks.join('\n'), {
+        return createTextResult(outputChunks.join(LF), {
           kind: 'grep_results',
           outputMode,
           matchCount: totalMatchedCount,

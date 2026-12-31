@@ -18,9 +18,11 @@ import {
   generateUnifiedDiff,
   LF,
   normalizeToLf,
+  resolveSessionPathScope,
+  type SessionPathScope,
   UTF8_ENCODING,
 } from '../tool-helpers.ts'
-import type { SessionFileStateStore } from './file-state.ts'
+import type { FileRewindSnapshot, SessionFileStateStore } from './file-state.ts'
 import type { HarnessPathGuard } from './path-guard.ts'
 
 const BEGIN_PATCH_MARKER = '*** Begin Patch'
@@ -107,6 +109,14 @@ function parseAddFileOperation(
   return { ok: true, operation: { kind: 'add', filePath, lines: addLines }, nextIndex: idx }
 }
 
+function parseHunkLine(entry: string): PatchHunkLine | null {
+  if (entry.startsWith(HUNK_CONTEXT_PREFIX)) return { kind: 'context', text: entry.slice(1) }
+  if (entry.startsWith(HUNK_REMOVE_PREFIX)) return { kind: 'remove', text: entry.slice(1) }
+  if (entry.startsWith(HUNK_ADD_PREFIX)) return { kind: 'add', text: entry.slice(1) }
+  if (entry.length === 0) return { kind: 'context', text: '' }
+  return null
+}
+
 function parseUpdateFileOperation(
   bodyLines: readonly string[],
   startIndex: number,
@@ -129,23 +139,15 @@ function parseUpdateFileOperation(
       idx += 1
       continue
     }
-    if (currentLines === null) {
-      currentLines = []
-    }
-    if (entry.startsWith(HUNK_CONTEXT_PREFIX)) {
-      currentLines.push({ kind: 'context', text: entry.slice(1) })
-    } else if (entry.startsWith(HUNK_REMOVE_PREFIX)) {
-      currentLines.push({ kind: 'remove', text: entry.slice(1) })
-    } else if (entry.startsWith(HUNK_ADD_PREFIX)) {
-      currentLines.push({ kind: 'add', text: entry.slice(1) })
-    } else if (entry.length === 0) {
-      currentLines.push({ kind: 'context', text: '' })
-    } else {
+    const parsedLine = parseHunkLine(entry)
+    if (parsedLine === null) {
       return {
         ok: false,
         error: `Invalid hunk line in "${filePath}": "${entry}". Expected leading " ", "-", "+", or "@@".`,
       }
     }
+    currentLines ??= []
+    currentLines.push(parsedLine)
     idx += 1
   }
 
@@ -289,78 +291,66 @@ function applyHunksToContent(
   return { ok: true, result: hasTrailingNewline ? `${joined}${LF}` : joined }
 }
 
-async function planPatchOperation(
-  deps: ApplyPatchToolDeps,
-  sessionId: string,
-  sessionCwd: string,
-  op: PatchOperation,
-): Promise<
+type PlanOperationResult =
   | { readonly ok: true; readonly action: PlannedPatchAction }
   | { readonly ok: false; readonly result: ToolExecutionResult }
-> {
-  const check = await deps.pathGuard.assertAllowedPath(op.filePath, sessionCwd)
-  const hasExistingFile = await deps.fileState.assertObservedAndFresh(
-    sessionId,
-    check.realPath,
-    op.kind === 'add' ? false : deps.enforceReadBeforeWrite,
-    op.filePath,
-  )
 
-  if (op.kind === 'add') {
-    if (hasExistingFile) {
-      return {
-        ok: false,
-        result: createErrorResult(
-          ToolErrorCode.EXECUTION_FAILED,
-          `Patch pre-flight failed: cannot Add File "${op.filePath}" because it already exists.`,
-        ),
-      }
-    }
-    const nextContent = op.lines.length > 0 ? `${op.lines.join(LF)}${LF}` : ''
-    return {
-      ok: true,
-      action: {
-        kind: 'add',
-        displayPath: op.filePath,
-        realPath: check.realPath,
-        hasExistingFile: false,
-        previousContent: '',
-        nextContent,
-        linesAdded: op.lines.length,
-        linesRemoved: 0,
-      },
-    }
-  }
-
-  if (!hasExistingFile) {
+function planAddPatchAction(
+  op: Extract<PatchOperation, { readonly kind: 'add' }>,
+  realPath: string,
+  hasExistingFile: boolean,
+): PlanOperationResult {
+  if (hasExistingFile) {
     return {
       ok: false,
       result: createErrorResult(
         ToolErrorCode.EXECUTION_FAILED,
-        `Patch pre-flight failed: target file "${op.filePath}" does not exist.`,
+        `Patch pre-flight failed: cannot Add File "${op.filePath}" because it already exists.`,
       ),
     }
   }
-
-  const previousContent = await fs.readFile(check.realPath, UTF8_ENCODING)
-  if (op.kind === 'delete') {
-    const removedLines =
-      previousContent.length === 0 ? 0 : normalizeToLf(previousContent).split(LF).length
-    return {
-      ok: true,
-      action: {
-        kind: 'delete',
-        displayPath: op.filePath,
-        realPath: check.realPath,
-        hasExistingFile: true,
-        previousContent,
-        nextContent: null,
-        linesAdded: 0,
-        linesRemoved: removedLines,
-      },
-    }
+  return {
+    ok: true,
+    action: {
+      kind: 'add',
+      displayPath: op.filePath,
+      realPath,
+      hasExistingFile: false,
+      previousContent: '',
+      nextContent: op.lines.length > 0 ? `${op.lines.join(LF)}${LF}` : '',
+      linesAdded: op.lines.length,
+      linesRemoved: 0,
+    },
   }
+}
 
+function planDeletePatchAction(
+  displayPath: string,
+  realPath: string,
+  previousContent: string,
+): PlanOperationResult {
+  const removedLines =
+    previousContent.length === 0 ? 0 : normalizeToLf(previousContent).split(LF).length
+  return {
+    ok: true,
+    action: {
+      kind: 'delete',
+      displayPath,
+      realPath,
+      hasExistingFile: true,
+      previousContent,
+      nextContent: null,
+      linesAdded: 0,
+      linesRemoved: removedLines,
+    },
+  }
+}
+
+function planUpdatePatchAction(
+  op: Extract<PatchOperation, { readonly kind: 'update' }>,
+  realPath: string,
+  previousContent: string,
+): PlanOperationResult {
   const lineEnding = detectLineEnding(previousContent)
   const applied = applyHunksToContent(op.filePath, normalizeToLf(previousContent), op.hunks)
   if (!applied.ok) {
@@ -373,7 +363,7 @@ async function planPatchOperation(
     action: {
       kind: 'update',
       displayPath: op.filePath,
-      realPath: check.realPath,
+      realPath,
       hasExistingFile: true,
       previousContent,
       nextContent,
@@ -381,6 +371,52 @@ async function planPatchOperation(
       linesRemoved: diff.linesRemoved,
     },
   }
+}
+
+async function planPatchOperation(
+  deps: ApplyPatchToolDeps,
+  sessionId: string,
+  pathScope: SessionPathScope,
+  op: PatchOperation,
+): Promise<PlanOperationResult> {
+  const check = await deps.pathGuard.assertAllowedPath(
+    op.filePath,
+    pathScope.sessionCwd,
+    pathScope.extraAuthorizedRoot,
+  )
+  const hasExistingFile = await deps.fileState.assertObservedAndFresh(
+    sessionId,
+    check.realPath,
+    op.kind === 'add' ? false : deps.enforceReadBeforeWrite,
+    op.filePath,
+  )
+
+  if (op.kind === 'add') {
+    return planAddPatchAction(op, check.realPath, hasExistingFile)
+  }
+  if (!hasExistingFile) {
+    return {
+      ok: false,
+      result: createErrorResult(
+        ToolErrorCode.EXECUTION_FAILED,
+        `Patch pre-flight failed: target file "${op.filePath}" does not exist.`,
+      ),
+    }
+  }
+
+  const previousContent = await fs.readFile(check.realPath, UTF8_ENCODING)
+  if (op.kind === 'delete') {
+    return planDeletePatchAction(op.filePath, check.realPath, previousContent)
+  }
+  return planUpdatePatchAction(op, check.realPath, previousContent)
+}
+
+const PATCH_REWIND_OPERATION: Readonly<
+  Record<PlannedPatchAction['kind'], FileRewindSnapshot['operation']>
+> = {
+  add: 'patch_add',
+  delete: 'patch_delete',
+  update: 'patch_update',
 }
 
 async function commitPlannedPatchActions(
@@ -396,12 +432,7 @@ async function commitPlannedPatchActions(
       content: action.hasExistingFile ? action.previousContent : null,
       existed: action.hasExistingFile,
       capturedAt: Date.now(),
-      operation:
-        action.kind === 'add'
-          ? 'patch_add'
-          : action.kind === 'delete'
-            ? 'patch_delete'
-            : 'patch_update',
+      operation: PATCH_REWIND_OPERATION[action.kind],
     })
 
     if (action.kind === 'delete') {
@@ -440,9 +471,9 @@ export function createApplyPatchTool(deps: ApplyPatchToolDeps): ToolEntry<ApplyP
       'Atomically apply a multi-file patch (Add/Update/Delete) with full pre-flight validation before writing.',
     inputSchema: ApplyPatchToolInputSchema,
     readOnly: false,
-    destructive: true,
+    destructive: false,
     concurrencySafe: false,
-    riskLevel: ToolRiskLevel.HIGH,
+    riskLevel: ToolRiskLevel.MEDIUM,
     requiredCapabilities: [HARNESS_FS_WRITE_CAPABILITY],
     needsApproval: ToolApprovalPolicy.AUTO,
     category: ToolCategory.HARNESS,
@@ -456,12 +487,12 @@ export function createApplyPatchTool(deps: ApplyPatchToolDeps): ToolEntry<ApplyP
           return createErrorResult(ToolErrorCode.INVALID_INPUT, parsed.error)
         }
 
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
+        const pathScope = resolveSessionPathScope(deps, ctx)
         const plannedActions: PlannedPatchAction[] = []
 
         // Phase 1: pre-flight validate every path, freshness, and hunk in memory.
         for (const op of parsed.operations) {
-          const planned = await planPatchOperation(deps, ctx.sessionId, sessionCwd, op)
+          const planned = await planPatchOperation(deps, ctx.sessionId, pathScope, op)
           if (!planned.ok) {
             return planned.result
           }

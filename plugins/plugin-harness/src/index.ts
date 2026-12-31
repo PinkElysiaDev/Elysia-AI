@@ -8,6 +8,7 @@
 import {
   type AgentServiceApi,
   TOOL_GUARD_ACTION_RANK,
+  ToolApprovalMode,
   ToolErrorCode,
   type ToolExecutionContext,
   ToolGuardAction,
@@ -19,6 +20,7 @@ import {
   definePlugin,
   HOST_RUNTIME_SERVICE_KEY,
   type HostRuntimeContext,
+  isPlainRecord,
   type PluginDefinition,
 } from '@elysia-ai/kernel'
 import { registerHarnessCapabilities } from './capabilities.ts'
@@ -32,8 +34,6 @@ import { createGlobTool, createGrepTool } from './fs/search-tools.ts'
 import { createWriteTool } from './fs/write-tool.ts'
 import {
   createAskUserQuestionTool,
-  createEnterPlanModeTool,
-  createExitPlanModeTool,
   createTodoWriteTool,
   SessionTodoStore,
 } from './interaction/interaction-tools.ts'
@@ -46,6 +46,7 @@ import {
   createJobOutputTool,
   createShellTool,
 } from './shell/shell-tools.ts'
+import { resolveSessionPathScope } from './tool-helpers.ts'
 import { createWebSearchTool } from './web/web-search-tool.ts'
 
 /** Canonical workspace package identifier for `@elysia-ai/plugin-harness`. */
@@ -69,9 +70,7 @@ function disposeAll(disposers: Disposable[]): void {
 }
 
 function asInputRecord(value: unknown): Readonly<Record<string, unknown>> | null {
-  return value !== null && typeof value === 'object'
-    ? (value as Readonly<Record<string, unknown>>)
-    : null
+  return isPlainRecord(value) ? value : null
 }
 
 function tightenDecision(
@@ -111,14 +110,23 @@ function extractTargetPaths(
   return []
 }
 
-async function evaluatePathGuards(
-  pathGuard: HarnessPathGuard,
-  targetPaths: readonly string[],
-  sessionCwd: string,
-  downstream: ToolPreExecuteDecision,
-): Promise<ToolPreExecuteDecision | null> {
-  for (const targetPath of targetPaths) {
-    const check = await pathGuard.inspectPath(targetPath, sessionCwd)
+async function evaluatePathGuards(params: {
+  readonly pathGuard: HarnessPathGuard
+  readonly targetPaths: readonly string[]
+  readonly sessionCwd: string
+  readonly extraAuthorizedRoot: string | undefined
+  readonly approvalMode: ToolApprovalMode | undefined
+  readonly isReadOnlyTool: boolean
+  readonly downstream: ToolPreExecuteDecision
+}): Promise<ToolPreExecuteDecision | null> {
+  let pendingApprovalDecision: ToolPreExecuteDecision | null = null
+
+  for (const targetPath of params.targetPaths) {
+    const check = await params.pathGuard.inspectPath(
+      targetPath,
+      params.sessionCwd,
+      params.extraAuthorizedRoot,
+    )
     if (check.matchedDeniedPattern !== undefined) {
       return {
         action: ToolGuardAction.DENY,
@@ -126,29 +134,38 @@ async function evaluatePathGuards(
         reason: `Access to sensitive path "${targetPath}" is hard-denied (matched "${check.matchedDeniedPattern}").`,
       }
     }
-    if (check.isOutsideWorkspace) {
-      if (!pathGuard.canApproveOutsideWorkspace()) {
-        return {
-          action: ToolGuardAction.DENY,
-          errorCode: ToolErrorCode.GUARD_DENIED,
-          reason: `Path "${targetPath}" is outside configured workspace roots and outside access is disabled.`,
-        }
-      }
-      return tightenDecision(downstream, {
-        action: ToolGuardAction.REQUIRE_APPROVAL,
-        reason: `Path "${targetPath}" is outside configured workspace roots and requires approval.`,
-      })
+    if (!check.isOutsideWorkspace) {
+      continue
     }
+    if (!params.pathGuard.canApproveOutsideWorkspace()) {
+      return {
+        action: ToolGuardAction.DENY,
+        errorCode: ToolErrorCode.GUARD_DENIED,
+        reason: `Path "${targetPath}" is outside configured workspace roots and outside access is disabled.`,
+      }
+    }
+    if (params.approvalMode === ToolApprovalMode.FULL_CONTROL || params.isReadOnlyTool) {
+      continue
+    }
+    pendingApprovalDecision ??= tightenDecision(params.downstream, {
+      action: ToolGuardAction.REQUIRE_APPROVAL,
+      reason: `Path "${targetPath}" is outside configured workspace roots and requires approval.`,
+    })
   }
-  return null
+  return pendingApprovalDecision
 }
 
 function evaluateShellCommandGuard(
   toolCtx: ToolExecutionContext,
   shellToolName: string | null,
+  approvalMode: ToolApprovalMode | undefined,
   downstream: ToolPreExecuteDecision,
 ): ToolPreExecuteDecision {
-  if (shellToolName === null || toolCtx.toolName !== shellToolName) {
+  if (
+    shellToolName === null ||
+    toolCtx.toolName !== shellToolName ||
+    approvalMode === ToolApprovalMode.FULL_CONTROL
+  ) {
     return downstream
   }
   const input = asInputRecord(toolCtx.resolvedInput)
@@ -180,19 +197,27 @@ function createHarnessPreExecuteHook(params: {
       return downstream
     }
 
-    const sessionCwd = params.fileState.getCwd(toolCtx.sessionId)
+    const { sessionCwd, extraAuthorizedRoot } = resolveSessionPathScope(params, toolCtx)
     const targetPaths = extractTargetPaths(toolCtx, params.shellToolName)
-    const pathDecision = await evaluatePathGuards(
-      params.pathGuard,
+    const pathDecision = await evaluatePathGuards({
+      pathGuard: params.pathGuard,
       targetPaths,
       sessionCwd,
+      extraAuthorizedRoot,
+      approvalMode: toolCtx.approvalMode,
+      isReadOnlyTool: toolCtx.entry.readOnly,
       downstream,
-    )
+    })
     if (pathDecision !== null) {
       return pathDecision
     }
 
-    return evaluateShellCommandGuard(toolCtx, params.shellToolName, downstream)
+    return evaluateShellCommandGuard(
+      toolCtx,
+      params.shellToolName,
+      toolCtx.approvalMode,
+      downstream,
+    )
   }
 }
 
@@ -239,8 +264,6 @@ function registerHarnessTools(params: {
   }
 
   disposers.push(agent.registerTool(createTodoWriteTool(todoStore)))
-  disposers.push(agent.registerTool(createEnterPlanModeTool()))
-  disposers.push(agent.registerTool(createExitPlanModeTool()))
   disposers.push(agent.registerTool(createAskUserQuestionTool()))
 
   if (config.webSearch.enabled) {
@@ -388,11 +411,7 @@ export {
 export {
   AskUserQuestionInputSchema,
   createAskUserQuestionTool,
-  createEnterPlanModeTool,
-  createExitPlanModeTool,
   createTodoWriteTool,
-  EnterPlanModeInputSchema,
-  ExitPlanModeInputSchema,
   SessionTodoStore,
   type TodoItem,
   TodoItemSchema,

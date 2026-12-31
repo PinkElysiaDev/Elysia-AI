@@ -11,6 +11,7 @@ import { z } from 'zod'
 import { HARNESS_FS_WRITE_CAPABILITY } from '../capabilities.ts'
 import {
   applyLineEnding,
+  assertSessionAllowedPath,
   createTextResult,
   detectLineEnding,
   errorToToolResult,
@@ -62,8 +63,7 @@ export function createWriteTool(deps: WriteToolDeps): ToolEntry<WriteToolInput> 
     tags: ['harness', 'fs', 'write'],
     async execute(input, ctx): Promise<ToolExecutionResult> {
       try {
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
-        const check = await deps.pathGuard.assertAllowedPath(input.filePath, sessionCwd)
+        const check = await assertSessionAllowedPath(deps, ctx, input.filePath)
         const hasExistingFile = await deps.fileState.assertObservedAndFresh(
           ctx.sessionId,
           check.realPath,
@@ -93,7 +93,7 @@ export function createWriteTool(deps: WriteToolDeps): ToolEntry<WriteToolInput> 
         const diffSummary = generateUnifiedDiff(fileLabel, previousContent, finalContent)
         const verb = hasExistingFile ? 'Updated' : 'Created'
         const header = `${verb} ${check.realPath} (+${String(diffSummary.linesAdded)}/-${String(diffSummary.linesRemoved)} lines)`
-        const body = diffSummary.diff.length > 0 ? `${header}\n${diffSummary.diff}` : header
+        const body = diffSummary.diff.length > 0 ? `${header}${LF}${diffSummary.diff}` : header
 
         return createTextResult(body, {
           kind: 'file_mutation',

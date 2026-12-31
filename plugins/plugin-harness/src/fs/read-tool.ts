@@ -13,10 +13,14 @@ import {
 import { z } from 'zod'
 import { HARNESS_FS_READ_CAPABILITY } from '../capabilities.ts'
 import {
+  assertSessionAllowedPath,
   computeSha256Hex,
   createErrorResult,
   createTextResult,
+  ERRNO_ENOENT,
   errorToToolResult,
+  LF,
+  LINE_SPLIT_PATTERN,
   readErrnoCode,
   UTF8_ENCODING,
 } from '../tool-helpers.ts'
@@ -33,9 +37,8 @@ const MAX_ENOENT_SUGGESTIONS = 3
 const MAX_EDIT_DISTANCE_THRESHOLD = 4
 const SUGGESTION_NAME_RATIO_DIVISOR = 2
 const MAX_DIRECTORY_ENTRIES = 200
-const ERRNO_ENOENT = 'ENOENT' as const
 const BASE64_ENCODING = 'base64' as const
-const LINE_SPLIT_PATTERN = /\r?\n/
+const TAB_CHAR = '\t' as const
 
 const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -70,25 +73,25 @@ export const ReadToolInputSchema = z
 /** Parsed input for the `read` tool. */
 export type ReadToolInput = z.infer<typeof ReadToolInputSchema>
 
-function computeLevenshteinDistance(a: string, b: string): number {
-  const m = a.length
-  const n = b.length
-  const prev = new Array<number>(n + 1)
-  const curr = new Array<number>(n + 1)
-  for (let j = 0; j <= n; j += 1) prev[j] = j
+function computeLevenshteinDistance(source: string, target: string): number {
+  const sourceLen = source.length
+  const targetLen = target.length
+  const prevRow = new Array<number>(targetLen + 1)
+  const currRow = new Array<number>(targetLen + 1)
+  for (let col = 0; col <= targetLen; col += 1) prevRow[col] = col
 
-  for (let i = 1; i <= m; i += 1) {
-    curr[0] = i
-    for (let j = 1; j <= n; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1
-      const del = (prev[j] ?? 0) + 1
-      const ins = (curr[j - 1] ?? 0) + 1
-      const sub = (prev[j - 1] ?? 0) + cost
-      curr[j] = Math.min(del, ins, sub)
+  for (let row = 1; row <= sourceLen; row += 1) {
+    currRow[0] = row
+    for (let col = 1; col <= targetLen; col += 1) {
+      const cost = source[row - 1] === target[col - 1] ? 0 : 1
+      const deleteCost = (prevRow[col] ?? 0) + 1
+      const insertCost = (currRow[col - 1] ?? 0) + 1
+      const substituteCost = (prevRow[col - 1] ?? 0) + cost
+      currRow[col] = Math.min(deleteCost, insertCost, substituteCost)
     }
-    for (let j = 0; j <= n; j += 1) prev[j] = curr[j] ?? 0
+    for (let col = 0; col <= targetLen; col += 1) prevRow[col] = currRow[col] ?? 0
   }
-  return prev[n] ?? m
+  return prevRow[targetLen] ?? sourceLen
 }
 
 async function suggestSimilarFilenames(targetPath: string): Promise<readonly string[]> {
@@ -124,9 +127,9 @@ async function formatDirectoryListing(dirPath: string): Promise<ToolExecutionRes
   const isTruncated = sorted.length > MAX_DIRECTORY_ENTRIES
   const visible = isTruncated ? sorted.slice(0, MAX_DIRECTORY_ENTRIES) : sorted
   const footer = isTruncated
-    ? `\n... (${String(sorted.length - MAX_DIRECTORY_ENTRIES)} more entries omitted)`
+    ? `${LF}... (${String(sorted.length - MAX_DIRECTORY_ENTRIES)} more entries omitted)`
     : ''
-  return createTextResult(`Directory listing for ${dirPath}:\n${visible.join('\n')}${footer}`, {
+  return createTextResult(`Directory listing for ${dirPath}:${LF}${visible.join(LF)}${footer}`, {
     kind: 'directory_listing',
     filePath: dirPath,
     entryCount: sorted.length,
@@ -167,7 +170,7 @@ function formatNumberedTextWindow(
       rawLine.length > MAX_LINE_CHARS
         ? `${rawLine.slice(0, MAX_LINE_CHARS)} ... [line truncated at ${String(MAX_LINE_CHARS)} chars]`
         : rawLine
-    const formattedLine = `${String(i + 1).padStart(LINE_NUMBER_WIDTH, ' ')}\t${displayLine}`
+    const formattedLine = `${String(i + 1).padStart(LINE_NUMBER_WIDTH, ' ')}${TAB_CHAR}${displayLine}`
     const lineBytes = Buffer.byteLength(formattedLine, UTF8_ENCODING) + 1
 
     if (outputLines.length > 0 && byteCount + lineBytes > MAX_READ_BYTES) {
@@ -181,11 +184,11 @@ function formatNumberedTextWindow(
   }
 
   const hasMore = lastLineShown < totalLines
-  let body = outputLines.join('\n')
+  let body = outputLines.join(LF)
   if (isTruncatedByBytes) {
-    body += `\n[Output capped at ${String(MAX_READ_BYTES)} bytes; continue with offset=${String(lastLineShown + 1)}]`
+    body += `${LF}[Output capped at ${String(MAX_READ_BYTES)} bytes; continue with offset=${String(lastLineShown + 1)}]`
   } else if (hasMore) {
-    body += `\n[Showing lines ${String(offset)}-${String(lastLineShown)} of ${String(totalLines)}; continue with offset=${String(lastLineShown + 1)}]`
+    body += `${LF}[Showing lines ${String(offset)}-${String(lastLineShown)} of ${String(totalLines)}; continue with offset=${String(lastLineShown + 1)}]`
   }
 
   return { formatted: body, totalLines, endLine: lastLineShown, isTruncatedByBytes }
@@ -290,6 +293,31 @@ async function readTextFileWithCache(
   })
 }
 
+async function statFileOrNotFoundResult(
+  realPath: string,
+  displayPath: string,
+): Promise<
+  | { readonly ok: true; readonly stat: Stats }
+  | { readonly ok: false; readonly result: ToolExecutionResult }
+> {
+  try {
+    return { ok: true, stat: await fs.stat(realPath) }
+  } catch (error: unknown) {
+    if (readErrnoCode(error) !== ERRNO_ENOENT) {
+      throw error
+    }
+    const suggestions = await suggestSimilarFilenames(realPath)
+    const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(', ')}?` : ''
+    return {
+      ok: false,
+      result: createErrorResult(
+        ToolErrorCode.EXECUTION_FAILED,
+        `File not found: ${displayPath}.${hint}`,
+      ),
+    }
+  }
+}
+
 /** Dependencies required to construct the `read` tool. */
 export interface ReadToolDeps {
   readonly pathGuard: HarnessPathGuard
@@ -318,31 +346,17 @@ export function createReadTool(deps: ReadToolDeps): ToolEntry<ReadToolInput> {
     tags: ['harness', 'fs', 'read'],
     async execute(input, ctx): Promise<ToolExecutionResult> {
       try {
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
-        const check = await deps.pathGuard.assertAllowedPath(input.filePath, sessionCwd)
-        const offset = input.offset ?? DEFAULT_READ_OFFSET
-        const limit = input.limit ?? DEFAULT_READ_LIMIT
-
-        let stat: Stats
-        try {
-          stat = await fs.stat(check.realPath)
-        } catch (error: unknown) {
-          if (readErrnoCode(error) === ERRNO_ENOENT) {
-            const suggestions = await suggestSimilarFilenames(check.realPath)
-            const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(', ')}?` : ''
-            return createErrorResult(
-              ToolErrorCode.EXECUTION_FAILED,
-              `File not found: ${input.filePath}.${hint}`,
-            )
-          }
-          throw error
+        const check = await assertSessionAllowedPath(deps, ctx, input.filePath)
+        const statOutcome = await statFileOrNotFoundResult(check.realPath, input.filePath)
+        if (!statOutcome.ok) {
+          return statOutcome.result
         }
 
-        if (stat.isDirectory()) {
+        if (statOutcome.stat.isDirectory()) {
           return await formatDirectoryListing(check.realPath)
         }
 
-        const binaryResult = await tryReadBinaryAttachment(check.realPath, stat.size)
+        const binaryResult = await tryReadBinaryAttachment(check.realPath, statOutcome.stat.size)
         if (binaryResult !== null) {
           return binaryResult
         }
@@ -351,9 +365,9 @@ export function createReadTool(deps: ReadToolDeps): ToolEntry<ReadToolInput> {
           deps,
           ctx.sessionId,
           check.realPath,
-          stat,
-          offset,
-          limit,
+          statOutcome.stat,
+          input.offset ?? DEFAULT_READ_OFFSET,
+          input.limit ?? DEFAULT_READ_LIMIT,
           input.forceRefresh === true,
         )
       } catch (error: unknown) {

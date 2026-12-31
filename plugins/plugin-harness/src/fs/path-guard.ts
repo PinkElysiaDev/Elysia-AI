@@ -1,14 +1,14 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { ToolErrorCode } from '@elysia-ai/agent'
-import { createHarnessError, readErrnoCode } from '../tool-helpers.ts'
+import { createHarnessError, ERRNO_ENOENT, IS_WINDOWS, readErrnoCode } from '../tool-helpers.ts'
 
 const HTTP_STATUS_FORBIDDEN = 403
-const IS_WINDOWS = process.platform === 'win32'
-const ERRNO_ENOENT = 'ENOENT' as const
 const ERRNO_ENOTDIR = 'ENOTDIR' as const
 const NUL_CHAR = '\0' as const
 const POSIX_SEP = '/' as const
+const BACKSLASH_PATTERN = /\\/g
+const EDGE_SLASHES_PATTERN = /^\/+|\/+$/g
 
 /** Result of resolving and checking a filesystem path against harness policies. */
 export interface ResolvedPathCheck {
@@ -37,15 +37,15 @@ export interface HarnessPathGuardOptions {
 }
 
 function normalizeForComparison(filePath: string): string {
-  const posix = path.resolve(filePath).replace(/\\/g, '/')
+  const posix = path.resolve(filePath).replace(BACKSLASH_PATTERN, POSIX_SEP)
   return IS_WINDOWS ? posix.toLowerCase() : posix
 }
 
 function normalizePattern(pattern: string): string {
   const trimmed = pattern
     .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\/+|\/+$/g, '')
+    .replace(BACKSLASH_PATTERN, POSIX_SEP)
+    .replace(EDGE_SLASHES_PATTERN, '')
   return IS_WINDOWS ? trimmed.toLowerCase() : trimmed
 }
 
@@ -54,15 +54,15 @@ function matchesDeniedPattern(
   normalizedPatterns: readonly string[],
 ): string | undefined {
   const normalized = normalizeForComparison(candidatePath)
-  const segments = normalized.split('/').filter((segment) => segment.length > 0)
+  const segments = normalized.split(POSIX_SEP).filter((segment) => segment.length > 0)
 
   for (const pattern of normalizedPatterns) {
     if (pattern.length === 0) continue
-    if (pattern.includes('/')) {
+    if (pattern.includes(POSIX_SEP)) {
       if (
         normalized === pattern ||
-        normalized.endsWith(`/${pattern}`) ||
-        normalized.includes(`/${pattern}/`)
+        normalized.endsWith(`${POSIX_SEP}${pattern}`) ||
+        normalized.includes(`${POSIX_SEP}${pattern}${POSIX_SEP}`)
       ) {
         return pattern
       }
@@ -158,7 +158,11 @@ export class HarnessPathGuard {
    * Resolve `inputPath` relative to `baseCwd` (or primary root) and return canonical
    * path plus denied/outside-workspace flags without throwing on policy violations.
    */
-  async inspectPath(inputPath: string, baseCwd?: string): Promise<ResolvedPathCheck> {
+  async inspectPath(
+    inputPath: string,
+    baseCwd?: string,
+    extraAuthorizedRoot?: string,
+  ): Promise<ResolvedPathCheck> {
     if (inputPath.includes(NUL_CHAR)) {
       throw createHarnessError(
         ToolErrorCode.GUARD_DENIED,
@@ -177,7 +181,7 @@ export class HarnessPathGuard {
     const matchedDeniedPattern =
       matchesDeniedPattern(realPath, this.normalizedDeniedPatterns) ??
       matchesDeniedPattern(logicalPath, this.normalizedDeniedPatterns)
-    const isOutsideWorkspace = await this.isOutsideWorkspace(realPath)
+    const isOutsideWorkspace = await this.isOutsideWorkspace(realPath, extraAuthorizedRoot)
 
     return {
       realPath,
@@ -188,18 +192,30 @@ export class HarnessPathGuard {
     }
   }
 
-  /** Check whether a canonical `realPath` lies outside every configured workspace root. */
-  async isOutsideWorkspace(realPath: string): Promise<boolean> {
+  /** Check whether a canonical `realPath` lies outside every authorized workspace root. */
+  async isOutsideWorkspace(realPath: string, extraAuthorizedRoot?: string): Promise<boolean> {
     const roots = await this.getCanonicalRoots()
-    return !roots.some((root) => isPathWithinRoot(realPath, root))
+    if (roots.some((root) => isPathWithinRoot(realPath, root))) {
+      return false
+    }
+    const trimmedExtra = extraAuthorizedRoot?.trim()
+    if (trimmedExtra === undefined || trimmedExtra.length === 0) {
+      return true
+    }
+    const resolvedExtra = await resolveRealPathThroughAncestors(path.resolve(trimmedExtra))
+    return !isPathWithinRoot(realPath, resolvedExtra)
   }
 
   /**
    * Resolve `inputPath` and hard-throw `ToolErrorCode.GUARD_DENIED` if it matches
    * `deniedPaths` (or lies outside workspace when approval fallback is disabled).
    */
-  async assertAllowedPath(inputPath: string, baseCwd?: string): Promise<ResolvedPathCheck> {
-    const check = await this.inspectPath(inputPath, baseCwd)
+  async assertAllowedPath(
+    inputPath: string,
+    baseCwd?: string,
+    extraAuthorizedRoot?: string,
+  ): Promise<ResolvedPathCheck> {
+    const check = await this.inspectPath(inputPath, baseCwd, extraAuthorizedRoot)
     if (check.matchedDeniedPattern !== undefined) {
       throw createHarnessError(
         ToolErrorCode.GUARD_DENIED,

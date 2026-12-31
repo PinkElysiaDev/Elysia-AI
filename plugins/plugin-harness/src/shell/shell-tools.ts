@@ -18,20 +18,22 @@ import { type HarnessShellConfig, MAX_SHELL_TIMEOUT_MS, MIN_SHELL_TIMEOUT_MS } f
 import type { SessionFileStateStore } from '../fs/file-state.ts'
 import type { HarnessPathGuard } from '../fs/path-guard.ts'
 import {
+  assertSessionAllowedPath,
   createErrorResult,
   createTextResult,
   errorToToolResult,
+  HEX_ENCODING,
+  IS_WINDOWS,
+  LF,
   UTF8_ENCODING,
 } from '../tool-helpers.ts'
 import { type BackgroundJobManager, killProcessTree } from './job-manager.ts'
 import { buildShellInvocationArgs, type ResolvedShellSpec } from './shell-provider.ts'
 
-const IS_WINDOWS = process.platform === 'win32'
 const MAX_FOREGROUND_OUTPUT_CHARS = 128 * 1024
 const SENTINEL_RANDOM_BYTES = 6
 const SENTINEL_PREFIX = 'elysia-cwd-'
 const SENTINEL_SUFFIX = '.tmp'
-const HEX_ENCODING = 'hex' as const
 const BOM_PREFIX_PATTERN = /^\uFEFF/
 const SPAWN_ERROR_EXIT_CODE = 1
 
@@ -267,6 +269,70 @@ async function resolvePostCommandCwd(
   return checkNext.realPath
 }
 
+function createCwdSentinelPath(): string {
+  return path.join(
+    os.tmpdir(),
+    `${SENTINEL_PREFIX}${crypto.randomBytes(SENTINEL_RANDOM_BYTES).toString(HEX_ENCODING)}${SENTINEL_SUFFIX}`,
+  )
+}
+
+function promoteProcessToBackground(params: {
+  readonly deps: ShellToolsDeps
+  readonly child: ChildProcess
+  readonly input: ShellToolInput
+  readonly resolvedCwd: string
+  readonly effectiveTimeoutMs: number
+  readonly sentinelPath: string
+  readonly partialOutput: string
+}): ToolExecutionResult {
+  const snapshot = params.deps.jobManager.trackChildProcess({
+    child: params.child,
+    command: params.input.command,
+    cwd: params.resolvedCwd,
+    description: params.input.description,
+    initialOutput: params.partialOutput,
+  })
+  // Remove sentinel asynchronously once we no longer wait for foreground exit.
+  void fs.unlink(params.sentinelPath).catch(() => undefined)
+  const preview =
+    params.partialOutput.length > 0 ? `${LF}${LF}Partial output:${LF}${params.partialOutput}` : ''
+  return createTextResult(
+    `Command exceeded ${String(params.effectiveTimeoutMs)}ms and was promoted to background job ${snapshot.jobId} (pid=${String(snapshot.pid ?? 'unknown')}). Use \`job_output\` with jobId="${snapshot.jobId}" to continue monitoring or \`job_kill\` to stop it.${preview}`,
+    {
+      kind: 'shell_promoted_background',
+      jobId: snapshot.jobId,
+      pid: snapshot.pid,
+      promotedToBackground: true,
+      cwd: params.resolvedCwd,
+    },
+  )
+}
+
+function formatForegroundCompletionResult(
+  shellToolName: string,
+  activeCwd: string,
+  outcome: ForegroundRunOutcome,
+): ToolExecutionResult {
+  const exitCode = outcome.exitCode ?? 0
+  const truncatedSuffix = outcome.isTruncated
+    ? `${LF}[Output truncated at ${String(MAX_FOREGROUND_OUTPUT_CHARS)} characters]`
+    : ''
+  const text = `[exit=${String(exitCode)} cwd=${activeCwd}]${LF}${outcome.output}${truncatedSuffix}`
+
+  return {
+    ok: exitCode === 0,
+    ...(exitCode !== 0 ? { errorCode: ToolErrorCode.EXECUTION_FAILED } : {}),
+    content: [{ type: ContentBlockType.TEXT, text }],
+    metadata: {
+      kind: 'shell_exec',
+      shell: shellToolName,
+      exitCode,
+      cwd: activeCwd,
+      isTruncated: outcome.isTruncated,
+    },
+  }
+}
+
 /**
  * Create the primary shell execution tool honestly named `'pwsh'` or `'bash'`
  * based on the resolved host shell binary.
@@ -287,8 +353,7 @@ export function createShellTool(deps: ShellToolsDeps): ToolEntry<ShellToolInput>
     tags: ['harness', 'shell', deps.shell.toolName],
     async execute(input, ctx): Promise<ToolExecutionResult> {
       try {
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
-        const cwdCheck = await deps.pathGuard.assertAllowedPath(input.cwd ?? sessionCwd, sessionCwd)
+        const cwdCheck = await assertSessionAllowedPath(deps, ctx, input.cwd)
         const resolvedCwd = cwdCheck.realPath
 
         if (input.runInBackground === true) {
@@ -296,10 +361,7 @@ export function createShellTool(deps: ShellToolsDeps): ToolEntry<ShellToolInput>
         }
 
         const effectiveTimeoutMs = input.timeoutMs ?? deps.config.defaultTimeoutMs
-        const sentinelPath = path.join(
-          os.tmpdir(),
-          `${SENTINEL_PREFIX}${crypto.randomBytes(SENTINEL_RANDOM_BYTES).toString(HEX_ENCODING)}${SENTINEL_SUFFIX}`,
-        )
+        const sentinelPath = createCwdSentinelPath()
         const args = buildShellInvocationArgs(deps.shell, input.command, sentinelPath)
         const child = spawnShellProcess(deps.shell, args, resolvedCwd)
 
@@ -311,38 +373,27 @@ export function createShellTool(deps: ShellToolsDeps): ToolEntry<ShellToolInput>
         )
 
         if (outcome.isPromoted) {
-          const snapshot = deps.jobManager.trackChildProcess({
+          return promoteProcessToBackground({
+            deps,
             child,
-            command: input.command,
-            cwd: resolvedCwd,
-            description: input.description,
-            initialOutput: outcome.output,
+            input,
+            resolvedCwd,
+            effectiveTimeoutMs,
+            sentinelPath,
+            partialOutput: outcome.output,
           })
-          // Remove sentinel asynchronously once we no longer wait for foreground exit.
-          void fs.unlink(sentinelPath).catch(() => undefined)
-          const preview = outcome.output.length > 0 ? `\n\nPartial output:\n${outcome.output}` : ''
-          return createTextResult(
-            `Command exceeded ${String(effectiveTimeoutMs)}ms and was promoted to background job ${snapshot.jobId} (pid=${String(snapshot.pid ?? 'unknown')}). Use \`job_output\` with jobId="${snapshot.jobId}" to continue monitoring or \`job_kill\` to stop it.${preview}`,
-            {
-              kind: 'shell_promoted_background',
-              jobId: snapshot.jobId,
-              pid: snapshot.pid,
-              promotedToBackground: true,
-              cwd: resolvedCwd,
-            },
-          )
         }
 
         if (outcome.isAborted) {
           await fs.unlink(sentinelPath).catch(() => undefined)
-          return createErrorResult(ToolErrorCode.ABORTED, `Command aborted.\n${outcome.output}`)
+          return createErrorResult(ToolErrorCode.ABORTED, `Command aborted.${LF}${outcome.output}`)
         }
 
         if (outcome.isTimedOut) {
           await fs.unlink(sentinelPath).catch(() => undefined)
           return createErrorResult(
             ToolErrorCode.EXECUTION_TIMEOUT,
-            `Command timed out after ${String(effectiveTimeoutMs)}ms and was terminated.\n${outcome.output}`,
+            `Command timed out after ${String(effectiveTimeoutMs)}ms and was terminated.${LF}${outcome.output}`,
           )
         }
 
@@ -352,24 +403,7 @@ export function createShellTool(deps: ShellToolsDeps): ToolEntry<ShellToolInput>
           resolvedCwd,
           sentinelPath,
         )
-        const exitCode = outcome.exitCode ?? 0
-        const truncatedSuffix = outcome.isTruncated
-          ? `\n[Output truncated at ${String(MAX_FOREGROUND_OUTPUT_CHARS)} characters]`
-          : ''
-        const text = `[exit=${String(exitCode)} cwd=${activeCwd}]\n${outcome.output}${truncatedSuffix}`
-
-        return {
-          ok: exitCode === 0,
-          ...(exitCode !== 0 ? { errorCode: ToolErrorCode.EXECUTION_FAILED } : {}),
-          content: [{ type: ContentBlockType.TEXT, text }],
-          metadata: {
-            kind: 'shell_exec',
-            shell: deps.shell.toolName,
-            exitCode,
-            cwd: activeCwd,
-            isTruncated: outcome.isTruncated,
-          },
-        }
+        return formatForegroundCompletionResult(deps.shell.toolName, activeCwd, outcome)
       } catch (error: unknown) {
         return errorToToolResult(error)
       }
@@ -405,7 +439,7 @@ export function createJobListTool(jobManager: BackgroundJobManager): ToolEntry<J
         (job) =>
           `- ${job.jobId} [${job.status}] pid=${String(job.pid ?? '-')} exit=${String(job.exitCode ?? '-')} cmd=${job.command}`,
       )
-      return createTextResult(lines.join('\n'), {
+      return createTextResult(lines.join(LF), {
         kind: 'job_list',
         jobs,
       })
@@ -437,9 +471,11 @@ export function createJobOutputTool(jobManager: BackgroundJobManager): ToolEntry
           `Background job "${input.jobId}" was not found.`,
         )
       }
-      const truncatedNote = slice.isTruncated ? '\n[Earlier output rolled off the ring buffer]' : ''
+      const truncatedNote = slice.isTruncated
+        ? `${LF}[Earlier output rolled off the ring buffer]`
+        : ''
       const header = `[job=${slice.jobId} status=${slice.status} exit=${String(slice.exitCode ?? '-')} nextOffset=${String(slice.nextOffset)}]`
-      return createTextResult(`${header}${truncatedNote}\n${slice.output}`, {
+      return createTextResult(`${header}${truncatedNote}${LF}${slice.output}`, {
         kind: 'job_output',
         ...slice,
       })

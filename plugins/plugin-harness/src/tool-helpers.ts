@@ -1,18 +1,38 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { ContentBlockType, ToolErrorCode, type ToolExecutionResult } from '@elysia-ai/agent'
+import {
+  ContentBlockType,
+  ToolErrorCode,
+  type ToolExecutionContext,
+  type ToolExecutionResult,
+} from '@elysia-ai/agent'
 import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+import type { SessionFileStateStore } from './fs/file-state.ts'
+import type { HarnessPathGuard, ResolvedPathCheck } from './fs/path-guard.ts'
 
 const DEFAULT_DIFF_CONTEXT_LINES = 3
 const MAX_DIFF_LINES = 200
 const TEMP_FILE_RANDOM_BYTES = 6
 const DEFAULT_HARNESS_ERROR_HTTP_STATUS = 400
 const SHA256_ALGORITHM = 'sha256' as const
-const HEX_ENCODING = 'hex' as const
+const CRLF_GLOBAL_PATTERN = /\r\n/g
+const LF_GLOBAL_PATTERN = /\n/g
+
+/** Whether the current host runtime is Windows (`win32`). */
+export const IS_WINDOWS = process.platform === 'win32'
+
+/** Canonical Node.js errno code for missing files or directories. */
+export const ERRNO_ENOENT = 'ENOENT' as const
 
 /** Canonical UTF-8 encoding identifier shared across harness filesystem helpers. */
 export const UTF8_ENCODING = 'utf8' as const
+
+/** Canonical hexadecimal encoding identifier shared across digest and temp-name helpers. */
+export const HEX_ENCODING = 'hex' as const
+
+/** Regular expression splitting CRLF or LF line breaks. */
+export const LINE_SPLIT_PATTERN = /\r?\n/
 
 /** Canonical LF line ending string. */
 export const LF = '\n' as const
@@ -22,6 +42,20 @@ export const CRLF = '\r\n' as const
 
 /** Detected line-ending style of a text file. */
 export type LineEndingStyle = typeof CRLF | typeof LF
+
+/** Resolved per-call session working directory and optional extra authorized root. */
+export interface SessionPathScope {
+  /** Active persistent session working directory. */
+  readonly sessionCwd: string
+  /** Optional Turn-level working directory authorized alongside configured workspace roots. */
+  readonly extraAuthorizedRoot: string | undefined
+}
+
+/** Dependencies required to resolve and guard session-scoped paths. */
+export interface SessionPathDeps {
+  readonly pathGuard: HarnessPathGuard
+  readonly fileState: SessionFileStateStore
+}
 
 /** Summary returned by {@link generateUnifiedDiff}. */
 export interface UnifiedDiffSummary {
@@ -103,6 +137,43 @@ export function computeSha256Hex(content: Buffer | string): string {
   return crypto.createHash(SHA256_ALGORITHM).update(content).digest(HEX_ENCODING)
 }
 
+/** Resolve an optional session `workingDirectory` against `defaultRoot`. */
+export function resolveWorkingRoot(
+  defaultRoot: string,
+  workingDirectory?: string,
+): string | undefined {
+  const trimmed = workingDirectory?.trim()
+  if (trimmed === undefined || trimmed.length === 0) return undefined
+  return path.resolve(defaultRoot, trimmed)
+}
+
+/**
+ * Resolve the effective session `cwd` and optional extra authorized root
+ * from the active {@link ToolExecutionContext}.
+ */
+export function resolveSessionPathScope(
+  deps: SessionPathDeps,
+  ctx: Pick<ToolExecutionContext, 'sessionId' | 'workingDirectory'>,
+): SessionPathScope {
+  return {
+    sessionCwd: deps.fileState.resolveEffectiveCwd(ctx.sessionId, ctx.workingDirectory),
+    extraAuthorizedRoot: resolveWorkingRoot(deps.pathGuard.getPrimaryRoot(), ctx.workingDirectory),
+  }
+}
+
+/**
+ * Resolve session path scope and verify that `targetPath` (or the active session `cwd`
+ * when omitted) passes all {@link HarnessPathGuard} checks.
+ */
+export function assertSessionAllowedPath(
+  deps: SessionPathDeps,
+  ctx: Pick<ToolExecutionContext, 'sessionId' | 'workingDirectory'>,
+  targetPath?: string,
+): Promise<ResolvedPathCheck> {
+  const { sessionCwd, extraAuthorizedRoot } = resolveSessionPathScope(deps, ctx)
+  return deps.pathGuard.assertAllowedPath(targetPath ?? sessionCwd, sessionCwd, extraAuthorizedRoot)
+}
+
 /** Detect dominant line ending style (`\r\n` vs `\n`) from existing text. */
 export function detectLineEnding(text: string): LineEndingStyle {
   return text.includes(CRLF) ? CRLF : LF
@@ -110,13 +181,13 @@ export function detectLineEnding(text: string): LineEndingStyle {
 
 /** Normalize line endings in `text` to LF (`\n`). */
 export function normalizeToLf(text: string): string {
-  return text.replace(/\r\n/g, LF)
+  return text.replace(CRLF_GLOBAL_PATTERN, LF)
 }
 
 /** Apply a target {@link LineEndingStyle} to LF-normalized text. */
 export function applyLineEnding(lfText: string, style: LineEndingStyle): string {
   if (style === LF) return lfText
-  return lfText.replace(/\n/g, CRLF)
+  return lfText.replace(LF_GLOBAL_PATTERN, CRLF)
 }
 
 /**
@@ -141,7 +212,7 @@ export async function atomicWriteFile(filePath: string, content: string): Promis
 function splitDiffLines(text: string): string[] {
   if (text.length === 0) return []
   const normalized = normalizeToLf(text)
-  const lines = normalized.split('\n')
+  const lines = normalized.split(LF)
   if (lines.length > 0 && lines[lines.length - 1] === '') {
     lines.pop()
   }
@@ -198,29 +269,29 @@ export function generateUnifiedDiff(
   const oldCtxEnd = Math.min(oldLines.length, oldMidEnd + contextLines)
   const newCtxEnd = Math.min(newLines.length, newMidEnd + contextLines)
 
-  const out: string[] = [
+  const diffLines: string[] = [
     `--- a/${fileLabel}`,
     `+++ b/${fileLabel}`,
     formatHunkHeader(ctxStart + 1, oldCtxEnd - ctxStart, ctxStart + 1, newCtxEnd - ctxStart),
   ]
 
   for (let i = ctxStart; i < prefixLen; i += 1) {
-    out.push(` ${oldLines[i] ?? ''}`)
+    diffLines.push(` ${oldLines[i] ?? ''}`)
   }
   for (let i = prefixLen; i < oldMidEnd; i += 1) {
-    out.push(`-${oldLines[i] ?? ''}`)
+    diffLines.push(`-${oldLines[i] ?? ''}`)
   }
   for (let i = prefixLen; i < newMidEnd; i += 1) {
-    out.push(`+${newLines[i] ?? ''}`)
+    diffLines.push(`+${newLines[i] ?? ''}`)
   }
   for (let i = oldMidEnd; i < oldCtxEnd; i += 1) {
-    out.push(` ${oldLines[i] ?? ''}`)
+    diffLines.push(` ${oldLines[i] ?? ''}`)
   }
 
   const diffText =
-    out.length > MAX_DIFF_LINES
-      ? `${out.slice(0, MAX_DIFF_LINES).join('\n')}\n... (${String(out.length - MAX_DIFF_LINES)} more diff lines truncated)`
-      : out.join('\n')
+    diffLines.length > MAX_DIFF_LINES
+      ? `${diffLines.slice(0, MAX_DIFF_LINES).join(LF)}${LF}... (${String(diffLines.length - MAX_DIFF_LINES)} more diff lines truncated)`
+      : diffLines.join(LF)
 
   return { diff: diffText, linesAdded, linesRemoved }
 }

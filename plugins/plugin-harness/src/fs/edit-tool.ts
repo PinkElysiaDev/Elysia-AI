@@ -12,11 +12,13 @@ import { z } from 'zod'
 import { HARNESS_FS_WRITE_CAPABILITY } from '../capabilities.ts'
 import {
   applyLineEnding,
+  assertSessionAllowedPath,
   createErrorResult,
   createTextResult,
   detectLineEnding,
   errorToToolResult,
   generateUnifiedDiff,
+  LF,
   UTF8_ENCODING,
 } from '../tool-helpers.ts'
 import { applyCascadingEditMatch } from './edit-matchers.ts'
@@ -75,8 +77,7 @@ export function createEditTool(deps: EditToolDeps): ToolEntry<EditToolInput> {
           )
         }
 
-        const sessionCwd = deps.fileState.getCwd(ctx.sessionId)
-        const check = await deps.pathGuard.assertAllowedPath(input.filePath, sessionCwd)
+        const check = await assertSessionAllowedPath(deps, ctx, input.filePath)
         const hasExistingFile = await deps.fileState.assertObservedAndFresh(
           ctx.sessionId,
           check.realPath,
@@ -121,7 +122,7 @@ export function createEditTool(deps: EditToolDeps): ToolEntry<EditToolInput> {
         const fileLabel = path.basename(check.realPath)
         const diffSummary = generateUnifiedDiff(fileLabel, previousContent, finalContent)
         const header = `Edited ${check.realPath} using ${matchResult.strategy} match (${String(matchResult.replacements)} replacement(s), +${String(diffSummary.linesAdded)}/-${String(diffSummary.linesRemoved)} lines)`
-        const body = diffSummary.diff.length > 0 ? `${header}\n${diffSummary.diff}` : header
+        const body = diffSummary.diff.length > 0 ? `${header}${LF}${diffSummary.diff}` : header
 
         return createTextResult(body, {
           kind: 'file_mutation',
