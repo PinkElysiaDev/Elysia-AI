@@ -4,6 +4,7 @@ import path from 'node:path'
 import {
   ContentBlockType,
   SandboxMode,
+  ToolApprovalMode,
   ToolCategory,
   type ToolEntry,
   ToolErrorCode,
@@ -19,8 +20,6 @@ import {
   createApplyPatchTool,
   createAskUserQuestionTool,
   createEditTool,
-  createEnterPlanModeTool,
-  createExitPlanModeTool,
   createGlobTool,
   createGrepTool,
   createJobKillTool,
@@ -46,6 +45,20 @@ import {
   SessionFileStateStore,
   SessionTodoStore,
 } from '../src/index.ts'
+
+const WORKSPACE_TEMP_PREFIX = 'elysia-harness-ws-'
+const OUTSIDE_TEMP_PREFIX = 'elysia-harness-out-'
+const RM_MAX_RETRIES = 15
+const RM_RETRY_DELAY_MS = 100
+const RM_OPTIONS = {
+  recursive: true,
+  force: true,
+  maxRetries: RM_MAX_RETRIES,
+  retryDelay: RM_RETRY_DELAY_MS,
+} as const
+const TEST_TIMEOUT_MS = 10_000
+const BACKGROUND_OUTPUT_WAIT_MS = 600
+const MAX_SEARCH_HITS = 5
 
 function createMockRunContext(sessionId = 'sess-1'): ToolRunContext {
   const controller = new AbortController()
@@ -75,19 +88,19 @@ function getFirstText(
 }
 
 describe('@elysia-ai/plugin-harness', () => {
-  let tmpRoot: string
+  let workspaceRoot: string
   let outsideRoot: string
   let pathGuard: HarnessPathGuard
   let fileState: SessionFileStateStore
   let jobManager: BackgroundJobManager
 
   beforeEach(async () => {
-    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-harness-ws-'))
-    outsideRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-harness-out-'))
+    workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), WORKSPACE_TEMP_PREFIX))
+    outsideRoot = await fs.mkdtemp(path.join(os.tmpdir(), OUTSIDE_TEMP_PREFIX))
     const defaults = HarnessPluginConfigSchema.parse({})
     pathGuard = new HarnessPathGuard({
-      workspaceRoots: [tmpRoot],
-      fallbackRoot: tmpRoot,
+      workspaceRoots: [workspaceRoot],
+      fallbackRoot: workspaceRoot,
       deniedPaths: defaults.deniedPaths,
       allowOutsideWorkspaceWithApproval: defaults.allowOutsideWorkspaceWithApproval,
     })
@@ -97,13 +110,13 @@ describe('@elysia-ai/plugin-harness', () => {
 
   afterEach(async () => {
     jobManager.dispose()
-    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })
-    await fs.rm(outsideRoot, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })
+    await fs.rm(workspaceRoot, RM_OPTIONS)
+    await fs.rm(outsideRoot, RM_OPTIONS)
   })
 
   describe('read tool', () => {
     it('formats line numbers, deduplicates unchanged reads, and supports forceRefresh', async () => {
-      const target = path.join(tmpRoot, 'notes.txt')
+      const target = path.join(workspaceRoot, 'notes.txt')
       await fs.writeFile(target, 'alpha\nbeta\ngamma\n', 'utf8')
       const readTool = createReadTool({ pathGuard, fileState })
       const ctx = createMockRunContext()
@@ -125,23 +138,23 @@ describe('@elysia-ai/plugin-harness', () => {
 
     it('returns IMAGE block for PNG files and PDF FILE block', async () => {
       const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-      await fs.writeFile(path.join(tmpRoot, 'icon.png'), pngBytes)
-      await fs.writeFile(path.join(tmpRoot, 'doc.pdf'), Buffer.from('%PDF-1.4\n'))
+      await fs.writeFile(path.join(workspaceRoot, 'icon.png'), pngBytes)
+      await fs.writeFile(path.join(workspaceRoot, 'doc.pdf'), Buffer.from('%PDF-1.4\n'))
       const readTool = createReadTool({ pathGuard, fileState })
       const ctx = createMockRunContext()
 
-      const imgRes = await readTool.execute({ filePath: 'icon.png' }, ctx)
-      expect(imgRes.ok).toBe(true)
-      const imgBlock = imgRes.content[0]
-      expect(imgBlock?.type).toBe(ContentBlockType.IMAGE)
-      if (imgBlock?.type === ContentBlockType.IMAGE) {
-        expect(imgBlock.mimeType).toBe('image/png')
-        expect(imgBlock.dataBase64).toBe(pngBytes.toString('base64'))
+      const imageResult = await readTool.execute({ filePath: 'icon.png' }, ctx)
+      expect(imageResult.ok).toBe(true)
+      const imageBlock = imageResult.content[0]
+      expect(imageBlock?.type).toBe(ContentBlockType.IMAGE)
+      if (imageBlock?.type === ContentBlockType.IMAGE) {
+        expect(imageBlock.mimeType).toBe('image/png')
+        expect(imageBlock.dataBase64).toBe(pngBytes.toString('base64'))
       }
 
-      const pdfRes = await readTool.execute({ filePath: 'doc.pdf' }, ctx)
-      expect(pdfRes.ok).toBe(true)
-      const pdfBlock = pdfRes.content[0]
+      const pdfResult = await readTool.execute({ filePath: 'doc.pdf' }, ctx)
+      expect(pdfResult.ok).toBe(true)
+      const pdfBlock = pdfResult.content[0]
       expect(pdfBlock?.type).toBe(ContentBlockType.FILE)
       if (pdfBlock?.type === ContentBlockType.FILE) {
         expect(pdfBlock.mimeType).toBe('application/pdf')
@@ -150,8 +163,8 @@ describe('@elysia-ai/plugin-harness', () => {
     })
 
     it('suggests closest sibling filenames on ENOENT and lists directory on EISDIR', async () => {
-      await fs.writeFile(path.join(tmpRoot, 'config.json'), '{}', 'utf8')
-      await fs.writeFile(path.join(tmpRoot, 'tsconfig.json'), '{}', 'utf8')
+      await fs.writeFile(path.join(workspaceRoot, 'config.json'), '{}', 'utf8')
+      await fs.writeFile(path.join(workspaceRoot, 'tsconfig.json'), '{}', 'utf8')
       const readTool = createReadTool({ pathGuard, fileState })
       const ctx = createMockRunContext()
 
@@ -159,19 +172,19 @@ describe('@elysia-ai/plugin-harness', () => {
       expect(missing.ok).toBe(false)
       expect(getFirstText(missing.content)).toContain('config.json')
 
-      const dirRes = await readTool.execute({ filePath: tmpRoot }, ctx)
-      expect(dirRes.ok).toBe(true)
-      expect(dirRes.metadata?.kind).toBe('directory_listing')
-      expect(getFirstText(dirRes.content)).toContain('config.json')
+      const directoryResult = await readTool.execute({ filePath: workspaceRoot }, ctx)
+      expect(directoryResult.ok).toBe(true)
+      expect(directoryResult.metadata?.kind).toBe('directory_listing')
+      expect(getFirstText(directoryResult.content)).toContain('config.json')
     })
   })
 
   describe('write tool', () => {
     it('blocks unread overwrites, stale external changes, and denied secrets.json', async () => {
-      const secretsDir = path.join(tmpRoot, 'data')
+      const secretsDir = path.join(workspaceRoot, 'data')
       await fs.mkdir(secretsDir, { recursive: true })
       await fs.writeFile(path.join(secretsDir, 'secrets.json'), '{"key":"secret"}', 'utf8')
-      const target = path.join(tmpRoot, 'app.txt')
+      const target = path.join(workspaceRoot, 'app.txt')
       await fs.writeFile(target, 'line1\r\nline2\r\n', 'utf8')
 
       const readTool = createReadTool({ pathGuard, fileState })
@@ -212,7 +225,7 @@ describe('@elysia-ai/plugin-harness', () => {
 
   describe('edit tool', () => {
     it('supports exact and indentation-flexible matching with unified diff metadata', async () => {
-      const target = path.join(tmpRoot, 'sample.ts')
+      const target = path.join(workspaceRoot, 'sample.ts')
       await fs.writeFile(
         target,
         'export function greet() {\n    const msg = "hello"\n    return msg\n}\n',
@@ -256,8 +269,8 @@ describe('@elysia-ai/plugin-harness', () => {
 
   describe('apply_patch tool', () => {
     it('applies transactional Add/Update/Delete and rolls back pre-flight failures cleanly', async () => {
-      await fs.writeFile(path.join(tmpRoot, 'update.txt'), 'one\ntwo\nthree\n', 'utf8')
-      await fs.writeFile(path.join(tmpRoot, 'remove.txt'), 'bye\n', 'utf8')
+      await fs.writeFile(path.join(workspaceRoot, 'update.txt'), 'one\ntwo\nthree\n', 'utf8')
+      await fs.writeFile(path.join(workspaceRoot, 'remove.txt'), 'bye\n', 'utf8')
       const readTool = createReadTool({ pathGuard, fileState })
       const patchTool = createApplyPatchTool({
         pathGuard,
@@ -283,7 +296,7 @@ describe('@elysia-ai/plugin-harness', () => {
       ].join('\n')
       const failed = await patchTool.execute({ patch: failingPatch }, ctx)
       expect(failed.ok).toBe(false)
-      await expect(fs.access(path.join(tmpRoot, 'should-not-exist.txt'))).rejects.toThrow()
+      await expect(fs.access(path.join(workspaceRoot, 'should-not-exist.txt'))).rejects.toThrow()
 
       // Valid patch: adds, updates, and deletes atomically.
       const validPatch = [
@@ -302,27 +315,29 @@ describe('@elysia-ai/plugin-harness', () => {
       const applied = await patchTool.execute({ patch: validPatch }, ctx)
       expect(applied.ok).toBe(true)
       expect(applied.metadata?.kind).toBe('patch_mutation')
-      expect(await fs.readFile(path.join(tmpRoot, 'added.txt'), 'utf8')).toBe('hello patch\n')
-      expect(await fs.readFile(path.join(tmpRoot, 'update.txt'), 'utf8')).toBe('one\nTWO\nthree\n')
-      await expect(fs.access(path.join(tmpRoot, 'remove.txt'))).rejects.toThrow()
+      expect(await fs.readFile(path.join(workspaceRoot, 'added.txt'), 'utf8')).toBe('hello patch\n')
+      expect(await fs.readFile(path.join(workspaceRoot, 'update.txt'), 'utf8')).toBe(
+        'one\nTWO\nthree\n',
+      )
+      await expect(fs.access(path.join(workspaceRoot, 'remove.txt'))).rejects.toThrow()
     })
   })
 
   describe('glob and grep tools', () => {
     it('discovers matching files while skipping node_modules and binary files', async () => {
-      await fs.mkdir(path.join(tmpRoot, 'src'), { recursive: true })
-      await fs.mkdir(path.join(tmpRoot, 'node_modules', 'pkg'), { recursive: true })
+      await fs.mkdir(path.join(workspaceRoot, 'src'), { recursive: true })
+      await fs.mkdir(path.join(workspaceRoot, 'node_modules', 'pkg'), { recursive: true })
       await fs.writeFile(
-        path.join(tmpRoot, 'src', 'a.ts'),
+        path.join(workspaceRoot, 'src', 'a.ts'),
         'export const MAGIC_TOKEN = 42\n',
         'utf8',
       )
       await fs.writeFile(
-        path.join(tmpRoot, 'src', 'bin.dat'),
+        path.join(workspaceRoot, 'src', 'bin.dat'),
         Buffer.from([0x4d, 0x00, 0x41, 0x47]),
       )
       await fs.writeFile(
-        path.join(tmpRoot, 'node_modules', 'pkg', 'index.ts'),
+        path.join(workspaceRoot, 'node_modules', 'pkg', 'index.ts'),
         'MAGIC_TOKEN inside node_modules\n',
         'utf8',
       )
@@ -331,9 +346,9 @@ describe('@elysia-ai/plugin-harness', () => {
       const grepTool = createGrepTool({ pathGuard, fileState })
       const ctx = createMockRunContext()
 
-      const globRes = await globTool.execute({ pattern: '**/*.ts' }, ctx)
-      expect(globRes.ok).toBe(true)
-      expect(getFirstText(globRes.content)).toBe('src/a.ts')
+      const globResult = await globTool.execute({ pattern: '**/*.ts' }, ctx)
+      expect(globResult.ok).toBe(true)
+      expect(getFirstText(globResult.content)).toBe('src/a.ts')
 
       const grepContent = await grepTool.execute({ pattern: 'MAGIC_TOKEN' }, ctx)
       expect(grepContent.ok).toBe(true)
@@ -362,7 +377,7 @@ describe('@elysia-ai/plugin-harness', () => {
     })
 
     it('persists session cwd across commands and manages background jobs', async () => {
-      const subDir = path.join(tmpRoot, 'sub')
+      const subDir = path.join(workspaceRoot, 'sub')
       await fs.mkdir(subDir, { recursive: true })
       const shell = resolveHostShell('auto')
       const shellTool = createShellTool({
@@ -370,7 +385,7 @@ describe('@elysia-ai/plugin-harness', () => {
         config: {
           enabled: true,
           preferredWindowsShell: 'auto',
-          defaultTimeoutMs: 10_000,
+          defaultTimeoutMs: TEST_TIMEOUT_MS,
           promoteOnTimeout: true,
         },
         pathGuard,
@@ -382,50 +397,51 @@ describe('@elysia-ai/plugin-harness', () => {
       const jobKill = createJobKillTool(jobManager)
       const ctx = createMockRunContext('shell-sess')
 
-      const cdCmd = shell.isPowerShell ? 'Set-Location sub' : 'cd sub'
-      const first = await shellTool.execute({ command: cdCmd }, ctx)
+      const cdCommand = shell.isPowerShell ? 'Set-Location sub' : 'cd sub'
+      const first = await shellTool.execute({ command: cdCommand }, ctx)
       expect(first.ok).toBe(true)
       expect(path.resolve(fileState.getCwd('shell-sess')).toLowerCase()).toBe(
         path.resolve(subDir).toLowerCase(),
       )
 
-      const pwdCmd = shell.isPowerShell ? '(Get-Location).Path' : 'pwd'
-      const second = await shellTool.execute({ command: pwdCmd }, ctx)
+      const pwdCommand = shell.isPowerShell ? '(Get-Location).Path' : 'pwd'
+      const second = await shellTool.execute({ command: pwdCommand }, ctx)
       expect(second.ok).toBe(true)
       expect(getFirstText(second.content).toLowerCase()).toContain('sub')
 
-      const bgCmd = shell.isPowerShell
+      const backgroundCommand = shell.isPowerShell
         ? 'Write-Output "bg-start"; Start-Sleep -Seconds 30'
         : 'echo bg-start; sleep 30'
-      const started = await shellTool.execute({ command: bgCmd, runInBackground: true }, ctx)
+      const started = await shellTool.execute(
+        { command: backgroundCommand, runInBackground: true },
+        ctx,
+      )
       expect(started.ok).toBe(true)
       const jobId = String(started.metadata?.jobId ?? '')
       expect(jobId.startsWith('job_')).toBe(true)
 
-      const listRes = await jobList.execute({}, ctx)
-      expect(getFirstText(listRes.content)).toContain(jobId)
+      const listResult = await jobList.execute({}, ctx)
+      expect(getFirstText(listResult.content)).toContain(jobId)
 
-      await new Promise((resolve) => setTimeout(resolve, 600))
-      const outRes = await jobOutput.execute({ jobId }, ctx)
-      expect(outRes.ok).toBe(true)
-      expect(getFirstText(outRes.content)).toContain('bg-start')
+      await new Promise((resolve) => setTimeout(resolve, BACKGROUND_OUTPUT_WAIT_MS))
+      const outputResult = await jobOutput.execute({ jobId }, ctx)
+      expect(outputResult.ok).toBe(true)
+      expect(getFirstText(outputResult.content)).toContain('bg-start')
 
-      const killRes = await jobKill.execute({ jobId }, ctx)
-      expect(killRes.ok).toBe(true)
-      expect(killRes.metadata?.killed).toBe(true)
+      const killResult = await jobKill.execute({ jobId }, ctx)
+      expect(killResult.ok).toBe(true)
+      expect(killResult.metadata?.killed).toBe(true)
     })
   })
 
   describe('interaction & web_search helpers', () => {
-    it('supports todo_write, enter_plan_mode, exit_plan_mode, and ask_user_question', async () => {
+    it('supports todo_write and ask_user_question', async () => {
       const todoStore = new SessionTodoStore()
       const todoTool = createTodoWriteTool(todoStore)
-      const enterPlan = createEnterPlanModeTool()
-      const exitPlan = createExitPlanModeTool()
       const askTool = createAskUserQuestionTool()
       const ctx = createMockRunContext('interact-sess')
 
-      const todoRes = await todoTool.execute(
+      const todoResult = await todoTool.execute(
         {
           todos: [
             { id: '1', content: 'Inspect files', status: 'completed' },
@@ -434,31 +450,19 @@ describe('@elysia-ai/plugin-harness', () => {
         },
         ctx,
       )
-      expect(todoRes.ok).toBe(true)
+      expect(todoResult.ok).toBe(true)
       expect(todoStore.getTodos('interact-sess')).toHaveLength(2)
-      expect(todoRes.metadata?.kind).toBe('todo_list')
-
-      const enterRes = await enterPlan.execute({ reason: 'Need design review' }, ctx)
-      expect(enterRes.metadata?.targetMode).toBe('plan')
-
-      expect(exitPlan.stopTurnOnSuccess).toBe(true)
-      const exitRes = await exitPlan.execute(
-        { title: 'Refactor', summary: 'Split helpers', steps: ['Extract helper', 'Run tests'] },
-        ctx,
-      )
-      expect(exitRes.ok).toBe(true)
-      expect(exitRes.metadata?.kind).toBe('plan_transition')
-      expect(getFirstText(exitRes.content)).toContain('## Refactor')
+      expect(todoResult.metadata?.kind).toBe('todo_list')
 
       expect(askTool.stopTurnOnSuccess).toBe(true)
-      const askRes = await askTool.execute(
+      const askResult = await askTool.execute(
         {
           questions: [{ id: 'q1', question: 'Which shell?', options: ['pwsh', 'bash'] }],
         },
         ctx,
       )
-      expect(askRes.ok).toBe(true)
-      expect(askRes.metadata?.kind).toBe('ask_user_question')
+      expect(askResult.ok).toBe(true)
+      expect(askResult.metadata?.kind).toBe('ask_user_question')
     })
 
     it('parses DuckDuckGo Lite HTML results', () => {
@@ -468,7 +472,7 @@ describe('@elysia-ai/plugin-harness', () => {
           <tr><td class="result-snippet">Fast &lt;reliable&gt; documentation.</td></tr>
         </table>
       `
-      const hits = parseDuckDuckGoLiteHtml(html, 5)
+      const hits = parseDuckDuckGoLiteHtml(html, MAX_SEARCH_HITS)
       expect(hits).toEqual([
         {
           title: 'Example & Docs',
@@ -502,7 +506,7 @@ describe('@elysia-ai/plugin-harness', () => {
         },
       })
 
-      const config = HarnessPluginConfigSchema.parse({ workspaceRoots: [tmpRoot] })
+      const config = HarnessPluginConfigSchema.parse({ workspaceRoots: [workspaceRoot] })
       const fiber = await ctx.plugin(harnessPlugin, config)
 
       expect(registeredCapabilities).toEqual(
@@ -519,10 +523,14 @@ describe('@elysia-ai/plugin-harness', () => {
         expect(tool.guidance?.trim().length).toBeGreaterThan(0)
       }
 
-      const preExecuteListeners = ctx.waterfall as unknown
-      expect(preExecuteListeners).toBeDefined()
-
-      const runGuard = async (toolName: string, resolvedInput: Record<string, unknown>) => {
+      const runGuard = async (
+        toolName: string,
+        resolvedInput: Record<string, unknown>,
+        options?: {
+          readonly approvalMode?: ToolApprovalMode
+          readonly workingDirectory?: string
+        },
+      ) => {
         const entry = registeredTools.get(toolName)
         if (entry === undefined) throw new Error(`Missing tool: ${toolName}`)
         return ctx.waterfall(
@@ -540,22 +548,86 @@ describe('@elysia-ai/plugin-harness', () => {
             signal: new AbortController().signal,
             sandboxMode: SandboxMode.OFF,
             isEscalated: false,
-            timeoutMs: 10_000,
+            timeoutMs: TEST_TIMEOUT_MS,
+            ...(options?.approvalMode !== undefined ? { approvalMode: options.approvalMode } : {}),
+            ...(options?.workingDirectory !== undefined
+              ? { workingDirectory: options.workingDirectory }
+              : {}),
           } as ToolExecutionContext,
           async (): Promise<ToolPreExecuteDecision> => ({ action: ToolGuardAction.ALLOW }),
         )
       }
 
-      const secretCheck = await runGuard('read', { filePath: path.join(tmpRoot, '.env') })
+      // deniedPaths are ALWAYS hard-denied even under full-control.
+      const secretCheck = await runGuard('read', { filePath: path.join(workspaceRoot, '.env') })
       expect(secretCheck.action).toBe(ToolGuardAction.DENY)
       expect(secretCheck.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
 
-      const outsideCheck = await runGuard('read', { filePath: path.join(outsideRoot, 'a.txt') })
-      expect(outsideCheck.action).toBe(ToolGuardAction.REQUIRE_APPROVAL)
+      const secretFullControlCheck = await runGuard(
+        'read',
+        { filePath: path.join(workspaceRoot, 'data', 'secrets.json') },
+        { approvalMode: ToolApprovalMode.FULL_CONTROL },
+      )
+      expect(secretFullControlCheck.action).toBe(ToolGuardAction.DENY)
+      expect(secretFullControlCheck.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
+
+      // Outside-workspace read is allowed under auto-approve; outside-workspace write requires approval
+      // under auto-approve and is allowed without approval under full-control.
+      const outsideReadAuto = await runGuard(
+        'read',
+        { filePath: path.join(outsideRoot, 'a.txt') },
+        { approvalMode: ToolApprovalMode.AUTO_APPROVE },
+      )
+      expect(outsideReadAuto.action).toBe(ToolGuardAction.ALLOW)
+
+      const outsideWriteAuto = await runGuard(
+        'write',
+        { filePath: path.join(outsideRoot, 'a.txt'), content: 'hello' },
+        { approvalMode: ToolApprovalMode.AUTO_APPROVE },
+      )
+      expect(outsideWriteAuto.action).toBe(ToolGuardAction.REQUIRE_APPROVAL)
+
+      const outsideWriteFullControl = await runGuard(
+        'write',
+        { filePath: path.join(outsideRoot, 'a.txt'), content: 'hello' },
+        { approvalMode: ToolApprovalMode.FULL_CONTROL },
+      )
+      expect(outsideWriteFullControl.action).toBe(ToolGuardAction.ALLOW)
+
+      // Session workingDirectory scopes relative paths and authorizes writes inside that directory.
+      const scopedOutsideWrite = await runGuard(
+        'write',
+        { filePath: 'scoped.txt', content: 'ok' },
+        {
+          approvalMode: ToolApprovalMode.AUTO_APPROVE,
+          workingDirectory: outsideRoot,
+        },
+      )
+      expect(scopedOutsideWrite.action).toBe(ToolGuardAction.ALLOW)
+
+      const scopedReadInspect = await pathGuard.inspectPath('scoped.txt', outsideRoot, outsideRoot)
+      expect(scopedReadInspect.isOutsideWorkspace).toBe(false)
+
+      const readTool = registeredTools.get('read')
+      if (readTool === undefined) throw new Error('Missing registered read tool')
+      await fs.writeFile(path.join(outsideRoot, 'scoped-read.txt'), 'from-workdir\n', 'utf8')
+      const scopedReadResult = await readTool.execute(
+        { filePath: 'scoped-read.txt' },
+        { ...createMockRunContext('scoped-sess'), workingDirectory: outsideRoot },
+      )
+      expect(scopedReadResult.ok).toBe(true)
+      expect(getFirstText(scopedReadResult.content)).toContain('from-workdir')
 
       const shellToolName = registeredTools.has('pwsh') ? 'pwsh' : 'bash'
       const dangerCheck = await runGuard(shellToolName, { command: 'rm -rf /tmp/foo' })
       expect(dangerCheck.action).toBe(ToolGuardAction.REQUIRE_APPROVAL)
+
+      const dangerFullControl = await runGuard(
+        shellToolName,
+        { command: 'rm -rf /tmp/foo' },
+        { approvalMode: ToolApprovalMode.FULL_CONTROL },
+      )
+      expect(dangerFullControl.action).toBe(ToolGuardAction.ALLOW)
 
       await fiber.dispose()
     })

@@ -35,6 +35,13 @@ const ONE_HOUR_MS = 3_600_000
 const THIRTY_MINUTES_MS = 1_800_000
 const TWO_HOURS_MS = 7_200_000
 const DEFAULT_MAX_STEPS = 16
+const HARNESS_DIFF_CARD_TEST_ID = 'harness-diff-card'
+const HARNESS_TODO_CARD_TEST_ID = 'harness-todo-card'
+const HARNESS_QUESTION_CARD_TEST_ID = 'harness-question-card'
+const PLAN_CARD_TEST_ID = 'agent-plan-card'
+const OPEN_PLAN_PANE_BTN_TEST_ID = 'agent-open-plan-pane-btn'
+const EXECUTE_PLAN_BTN_TEST_ID = 'agent-execute-plan-btn'
+const PLAN_EXECUTED_BADGE_TEST_ID = 'agent-plan-executed-badge'
 
 function createEvent(
   seq: number,
@@ -72,7 +79,8 @@ function renderTimeline(
   events: readonly ControlPlaneAgentEventItem[],
   callbacks?: {
     readonly onSendPrompt?: (prompt: string) => void
-    readonly onExecutePlan?: () => void
+    readonly onOpenPlan?: (planId: string) => void
+    readonly onExecutePlan?: (planId: string) => void
   },
 ): void {
   renderWithQuery(
@@ -83,6 +91,7 @@ function renderTimeline(
       isReadOnly={false}
       isSubmitting={false}
       onSendPrompt={callbacks?.onSendPrompt ?? vi.fn()}
+      onOpenPlan={callbacks?.onOpenPlan}
       onExecutePlan={callbacks?.onExecutePlan}
     />,
   )
@@ -133,7 +142,7 @@ describe('AgentMessageTimeline Harness rich tool cards', () => {
 
     renderTimeline(events)
 
-    const diffCard = screen.getByTestId('harness-diff-card')
+    const diffCard = screen.getByTestId(HARNESS_DIFF_CARD_TEST_ID)
     expect(diffCard.textContent).toContain('编辑')
     expect(diffCard.textContent).toContain('src/demo.ts')
     expect(diffCard.textContent).toContain('+2')
@@ -159,7 +168,7 @@ describe('AgentMessageTimeline Harness rich tool cards', () => {
 
     renderTimeline(events)
 
-    const diffCard = screen.getByTestId('harness-diff-card')
+    const diffCard = screen.getByTestId(HARNESS_DIFF_CARD_TEST_ID)
     expect(diffCard.textContent).toContain('补丁')
     expect(diffCard.textContent).toContain('a.ts')
     expect(diffCard.textContent).toContain('b.ts')
@@ -189,7 +198,7 @@ describe('AgentMessageTimeline Harness rich tool cards', () => {
 
     renderTimeline(events)
 
-    const todoCard = screen.getByTestId('harness-todo-card')
+    const todoCard = screen.getByTestId(HARNESS_TODO_CARD_TEST_ID)
     expect(todoCard.textContent).toContain('任务清单')
     expect(todoCard.textContent).toContain('已完成 1 / 3')
     expect(todoCard.textContent).toContain('分析代码结构')
@@ -222,26 +231,27 @@ describe('AgentMessageTimeline Harness rich tool cards', () => {
 
     renderTimeline(events, { onSendPrompt })
 
-    const questionCard = screen.getByTestId('harness-question-card')
+    const questionCard = screen.getByTestId(HARNESS_QUESTION_CARD_TEST_ID)
     expect(questionCard.textContent).toContain('偏好哪种测试策略？')
 
     fireEvent.click(screen.getByRole('button', { name: '单元测试' }))
     fireEvent.change(screen.getByPlaceholderText('补充说明…'), {
       target: { value: '优先覆盖核心路径' },
     })
-    const submitBtn = screen.getByRole('button', { name: '提交回答' })
-    fireEvent.click(submitBtn)
+    const submitButton = screen.getByRole('button', { name: '提交回答' })
+    fireEvent.click(submitButton)
 
     expect(onSendPrompt).toHaveBeenCalledTimes(1)
     expect(onSendPrompt).toHaveBeenCalledWith(
       '1. 偏好哪种测试策略？: 单元测试；补充：优先覆盖核心路径',
     )
-    expect((submitBtn as HTMLButtonElement).disabled).toBe(true)
+    expect((submitButton as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('renders plan_transition card and invokes onExecutePlan', () => {
+  it('renders plan.submitted / plan_submitted card, opens side pane, and locks executed & superseded statuses', () => {
+    const onOpenPlan = vi.fn()
     const onExecutePlan = vi.fn()
-    const events: readonly ControlPlaneAgentEventItem[] = [
+    const submittedEvents: readonly ControlPlaneAgentEventItem[] = [
       createEvent(1, 'tool.call', {
         toolCallId: 'call-plan-1',
         toolName: 'exit_plan_mode',
@@ -250,22 +260,60 @@ describe('AgentMessageTimeline Harness rich tool cards', () => {
         toolCallId: 'call-plan-1',
         toolName: 'exit_plan_mode',
         metadata: {
-          kind: 'plan_transition',
-          targetMode: 'default',
-          title: '重构计划',
-          summary: '分两步完成 UI 模块拆分',
-          steps: ['提取卡片组件', '补齐测试覆盖'],
+          kind: 'plan_submitted',
+          planId: 'plan-1',
+          title: '第一版计划',
+          plan: '## 步骤\n1. 旧方案',
         },
+      }),
+      createEvent(3, 'plan.submitted', {
+        planId: 'plan-2',
+        title: '重构计划',
+        plan: '## 目标\n- 提取卡片组件\n- 补齐测试覆盖',
       }),
     ]
 
-    renderTimeline(events, { onExecutePlan })
+    renderTimeline(submittedEvents, { onOpenPlan, onExecutePlan })
 
-    const planCard = screen.getByTestId('harness-plan-card')
-    expect(planCard.textContent).toContain('重构计划')
-    expect(planCard.textContent).toContain('提取卡片组件')
-    fireEvent.click(screen.getByRole('button', { name: '批准并执行计划' }))
+    const planCards = screen.getAllByTestId(PLAN_CARD_TEST_ID)
+    expect(planCards).toHaveLength(2)
+
+    // Older plan is automatically superseded by the newer plan.
+    expect(planCards[0]?.getAttribute('data-plan-status')).toBe('superseded')
+    expect(planCards[0]?.textContent).toContain('已修订')
+    expect(planCards[0]?.querySelector(`[data-testid="${EXECUTE_PLAN_BTN_TEST_ID}"]`)).toBeNull()
+
+    // Latest plan is pending with open-pane and execute buttons.
+    expect(planCards[1]?.getAttribute('data-plan-status')).toBe('pending')
+    expect(planCards[1]?.textContent).toContain('重构计划')
+    expect(planCards[1]?.textContent).toContain('提取卡片组件')
+
+    const openButtons = screen.getAllByTestId(OPEN_PLAN_PANE_BTN_TEST_ID)
+    fireEvent.click(openButtons[1] as HTMLElement)
+    expect(onOpenPlan).toHaveBeenCalledWith('plan-2')
+
+    fireEvent.click(screen.getByTestId(EXECUTE_PLAN_BTN_TEST_ID))
     expect(onExecutePlan).toHaveBeenCalledTimes(1)
+    expect(onExecutePlan).toHaveBeenCalledWith('plan-2')
+
+    cleanup()
+
+    // Once plan.resolved(executed) arrives, card locks to ✓ 已执行 with no clickable execute button.
+    renderTimeline(
+      [
+        ...submittedEvents,
+        createEvent(4, 'plan.resolved', {
+          planId: 'plan-2',
+          resolution: 'executed',
+          resolvedAt: FIXED_TIME_MS + 400,
+        }),
+      ],
+      { onOpenPlan, onExecutePlan },
+    )
+    const lockedCards = screen.getAllByTestId(PLAN_CARD_TEST_ID)
+    expect(lockedCards[1]?.getAttribute('data-plan-status')).toBe('executed')
+    expect(screen.getByTestId(PLAN_EXECUTED_BADGE_TEST_ID).textContent).toContain('✓ 已执行')
+    expect(screen.queryByTestId(EXECUTE_PLAN_BTN_TEST_ID)).toBeNull()
   })
 })
 
@@ -277,11 +325,18 @@ describe('SuperAgentWorkbenchPane and plugin wiring', () => {
     expect(TAB_SUPER_AGENT_AUTOMATIONS).toBe('automations')
   })
 
-  it('includes profileId in submit tuning payload only when non-empty', () => {
-    expect(buildSubmitTuningPayload(DEFAULT_SESSION_TUNING).profileId).toBeUndefined()
+  it('includes workingDirectory in submit tuning payload only when non-empty', () => {
+    expect(buildSubmitTuningPayload(DEFAULT_SESSION_TUNING).workingDirectory).toBeUndefined()
     expect(
-      buildSubmitTuningPayload({ ...DEFAULT_SESSION_TUNING, profileId: 'super-agent' }).profileId,
-    ).toBe('super-agent')
+      buildSubmitTuningPayload({ ...DEFAULT_SESSION_TUNING, workingDirectory: '   ' })
+        .workingDirectory,
+    ).toBeUndefined()
+    expect(
+      buildSubmitTuningPayload({
+        ...DEFAULT_SESSION_TUNING,
+        workingDirectory: '  D:\\Projects\\Demo  ',
+      }).workingDirectory,
+    ).toBe('D:\\Projects\\Demo')
   })
 
   it('renders tower mode with goals, reports, goal status update, and mark-all-read action', async () => {

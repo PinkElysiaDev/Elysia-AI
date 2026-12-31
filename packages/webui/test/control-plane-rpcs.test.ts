@@ -52,6 +52,8 @@ const HTTP_NOT_IMPLEMENTED = 501
 const HTTP_SERVICE_UNAVAILABLE = 503
 const DEFAULT_MOCK_PAGE_LIMIT = 50
 const SAMPLE_NOW_MS = 1_760_000_000_000
+const TEMP_DIR_PREFIX = 'elysia-webui-cp-rpcs-'
+const JSON_INDENT_SPACES = 2
 const RM_MAX_RETRIES = 5
 const RM_RETRY_DELAY_MS = 50
 const STALE_REV_OFFSET = 99
@@ -214,9 +216,9 @@ class MockFilterService extends Service {
         ? `${input.platform}:${input.channelId}`
         : (input.channelId ?? '')
     const channelRule = this.rules.get(`channel:${qualifiedChannel}:${pluginId}`) ?? null
-    const matched = channelRule?.enabled ?? true
+    const isMatched = channelRule?.enabled ?? true
     return {
-      matched,
+      matched: isMatched,
       staticExplain:
         staticAst !== null
           ? { op: staticAst.op, matched: true, isShortCircuited: false, reason: 'static_matched' }
@@ -463,6 +465,9 @@ class MockAgentService extends Service {
   readonly cancelledTurns: Array<{ readonly turnId: string; readonly reason?: string }> = []
   readonly cancelledSessions: Array<{ readonly sessionId: string; readonly reason?: string }> = []
   readonly archivedSessions: string[] = []
+  readonly unarchivedSessions: string[] = []
+  readonly deletedSessions: string[] = []
+  readonly executedPlans: Array<Readonly<Record<string, unknown>>> = []
   readonly submittedTurns: Array<Readonly<Record<string, unknown>>> = []
   readonly forkedSessions: Array<{
     readonly sourceSessionId: string
@@ -707,6 +712,23 @@ class MockAgentService extends Service {
     this.archivedSessions.push(sessionId)
   }
 
+  async unarchiveSession(sessionId: string): Promise<void> {
+    this.unarchivedSessions.push(sessionId)
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    this.deletedSessions.push(sessionId)
+  }
+
+  async executePlan(input: Readonly<Record<string, unknown>>) {
+    this.executedPlans.push(input)
+    return {
+      sessionId: String(input.sessionId ?? 'ses_01'),
+      turnId: 'trn_plan_exec_01',
+      queued: false,
+    }
+  }
+
   async getSession(sessionId: string) {
     if (sessionId !== 'ses_01') return null
     return this.createPrimarySessionSummary()
@@ -872,6 +894,8 @@ class MockReadOnlyDbService extends Service {
           where: (column: string, op: string, value: unknown) => {
             if (op === '=') {
               filters.push((row) => row[column] === value)
+            } else if (op === '!=') {
+              filters.push((row) => row[column] !== value)
             }
             return builder
           },
@@ -928,11 +952,11 @@ async function loginWithPassword(
   return extractSessionCookiePair(response.headers.get('set-cookie'))
 }
 
-async function createControlPlaneHarness(options?: {
-  readonly hasL2RestartHook?: boolean
-}): Promise<ControlPlaneTestHarness> {
-  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-cp-rpcs-'))
-  activeCleanups.push(() => removeTempDir(rootDir))
+async function writeInitialControlPlaneFiles(rootDir: string): Promise<{
+  readonly configPath: string
+  readonly secretsPath: string
+  readonly backupDir: string
+}> {
   const configPath = path.join(rootDir, 'elysia.config.json')
   const secretsPath = path.join(rootDir, 'data', 'secrets.json')
   const backupDir = path.join(rootDir, 'data', 'backups', 'config')
@@ -948,7 +972,7 @@ async function createControlPlaneHarness(options?: {
         },
       },
       null,
-      2,
+      JSON_INDENT_SPACES,
     ),
     'utf8',
   )
@@ -981,6 +1005,43 @@ async function createControlPlaneHarness(options?: {
     '',
   ].join('\n')
   await writeFile(configPath, initialJsonc, 'utf8')
+  return { configPath, secretsPath, backupDir }
+}
+
+function createHarnessRpcCaller(
+  baseUrl: string,
+  defaultCookie: string,
+): ControlPlaneTestHarness['callRpc'] {
+  return async <T = unknown>(
+    methodPath: string,
+    payload: unknown,
+    cookie: string = defaultCookie,
+  ): Promise<RpcCallResult<T>> => {
+    const response = await fetch(`${baseUrl}/api/rpc/${methodPath}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify(payload),
+    })
+    const rawJson = (await response.json()) as
+      | { readonly ok: true; readonly result: T }
+      | { readonly ok: false; readonly error: unknown }
+    return {
+      status: response.status,
+      body: 'result' in rawJson ? rawJson.result : (rawJson as unknown as T),
+    }
+  }
+}
+
+async function createControlPlaneHarness(options?: {
+  readonly hasL2RestartHook?: boolean
+}): Promise<ControlPlaneTestHarness> {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
+  activeCleanups.push(() => removeTempDir(rootDir))
+  const { configPath, secretsPath, backupDir } = await writeInitialControlPlaneFiles(rootDir)
 
   const kernel = createKernel({
     rootDir,
@@ -1033,13 +1094,6 @@ async function createControlPlaneHarness(options?: {
   const ownerCookie = await loginWithPassword(baseUrl, OWNER_USERNAME, OWNER_PASSWORD)
   const observerCookie = await loginWithPassword(baseUrl, OBSERVER_USERNAME, OBSERVER_PASSWORD)
 
-  const cleanup = async (): Promise<void> => {
-    if (!kernel.isShuttingDown()) {
-      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
-    }
-    await removeTempDir(rootDir)
-  }
-
   return {
     rootDir,
     configPath,
@@ -1050,29 +1104,13 @@ async function createControlPlaneHarness(options?: {
     ownerCookie,
     observerCookie,
     restartReasons,
-    callRpc: async <T = unknown>(
-      methodPath: string,
-      payload: unknown,
-      cookie: string = ownerCookie,
-    ): Promise<RpcCallResult<T>> => {
-      const response = await fetch(`${baseUrl}/api/rpc/${methodPath}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: cookie,
-          Origin: baseUrl,
-        },
-        body: JSON.stringify(payload),
-      })
-      const rawJson = (await response.json()) as
-        | { readonly ok: true; readonly result: T }
-        | { readonly ok: false; readonly error: unknown }
-      return {
-        status: response.status,
-        body: 'result' in rawJson ? rawJson.result : (rawJson as unknown as T),
+    callRpc: createHarnessRpcCaller(baseUrl, ownerCookie),
+    cleanup: async (): Promise<void> => {
+      if (!kernel.isShuttingDown()) {
+        await kernel.shutdown({ reason: ShutdownReason.MANUAL })
       }
+      await removeTempDir(rootDir)
     },
-    cleanup,
   }
 }
 
@@ -1149,7 +1187,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
   it('supports offline filters/validate AST & ReDoS audit without ctx.filters mounted', async () => {
     const harness = await createControlPlaneHarness()
 
-    const validRes = await harness.callRpc<{
+    const validResponse = await harness.callRpc<{
       readonly valid: boolean
       readonly issues: readonly unknown[]
     }>(
@@ -1157,28 +1195,30 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       { ast: { op: 'regex', field: 'text', pattern: '^(foo|bar)+$' } },
       harness.observerCookie,
     )
-    expect(validRes.status).toBe(HTTP_OK)
-    expect(validRes.body.valid).toBe(true)
-    expect(validRes.body.issues).toEqual([])
+    expect(validResponse.status).toBe(HTTP_OK)
+    expect(validResponse.body.valid).toBe(true)
+    expect(validResponse.body.issues).toEqual([])
 
     const redosPatterns = ['(a+)+', '(a|a)+', '.*.*', '(?=a)a', '(a)\\1']
     for (const pattern of redosPatterns) {
-      const badRes = await harness.callRpc<{
+      const badResponse = await harness.callRpc<{
         readonly valid: boolean
         readonly issues: readonly { readonly code: string }[]
       }>('filters/validate', { ast: { op: 'regex', field: 'text', pattern } })
-      expect(badRes.status).toBe(HTTP_OK)
-      expect(badRes.body.valid).toBe(false)
-      expect(badRes.body.issues.some((issue) => issue.code === 'FILTER_UNSAFE_REGEX')).toBe(true)
+      expect(badResponse.status).toBe(HTTP_OK)
+      expect(badResponse.body.valid).toBe(false)
+      expect(badResponse.body.issues.some((issue) => issue.code === 'FILTER_UNSAFE_REGEX')).toBe(
+        true,
+      )
     }
 
-    const unknownFieldRes = await harness.callRpc<{
+    const unknownFieldResponse = await harness.callRpc<{
       readonly valid: boolean
       readonly issues: readonly { readonly code: string }[]
     }>('filters/validate', { ast: { op: 'eq', field: 'nonexistent', value: 'x' } })
-    expect(unknownFieldRes.status).toBe(HTTP_OK)
-    expect(unknownFieldRes.body.valid).toBe(false)
-    expect(unknownFieldRes.body.issues.length).toBeGreaterThan(0)
+    expect(unknownFieldResponse.status).toBe(HTTP_OK)
+    expect(unknownFieldResponse.body.valid).toBe(false)
+    expect(unknownFieldResponse.body.issues.length).toBeGreaterThan(0)
   })
 
   it('supports rawJsonc dryRun/write preserving comments, blocks *** secret overwrites, and lists .json backups (K2-L7)', async () => {
@@ -1194,20 +1234,20 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
 
     // 1. Adversarial rawJsonc attempting to overwrite secret path with literal "***" -> 400
     const maskedOverwriteJsonc = initial.body.rawJsonc.replace(ADMIN_SECRET_REF, '***')
-    const blockedRawRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+    const blockedRawResponse = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
       expectedRev: initial.body.rev,
       summary: 'Attempt mask overwrite',
       rawJsonc: maskedOverwriteJsonc,
     })
-    expect(blockedRawRes.status).toBe(HTTP_BAD_REQUEST)
+    expect(blockedRawResponse.status).toBe(HTTP_BAD_REQUEST)
 
     // 2. Structured edits attempting literal "***" on secret path -> 400
-    const blockedEditRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+    const blockedEditResponse = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
       expectedRev: initial.body.rev,
       summary: 'Attempt edit mask overwrite',
       edits: [{ path: ['webui', 'auth', 'adminToken'], value: '***' }],
     })
-    expect(blockedEditRes.status).toBe(HTTP_BAD_REQUEST)
+    expect(blockedEditResponse.status).toBe(HTTP_BAD_REQUEST)
 
     // 3. Dry-run rawJsonc preview computes L2 restart without mutating disk or rev
     const userComment = '// user-added-comment-in-raw-editor'
@@ -1215,7 +1255,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       `"port": ${String(DEFAULT_CONFIG_PORT)}`,
       `"port": ${String(UPDATED_L2_CONFIG_PORT)}`,
     )}`
-    const dryRunRes = await harness.callRpc<{
+    const dryRunResponse = await harness.callRpc<{
       readonly rev: number
       readonly level: string
       readonly restartRequired: boolean
@@ -1225,25 +1265,25 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       summary: 'Preview port update',
       rawJsonc: editedRawJsonc,
     })
-    expect(dryRunRes.status).toBe(HTTP_OK)
-    expect(dryRunRes.body.level).toBe('L2')
-    expect(dryRunRes.body.restartRequired).toBe(true)
-    expect(dryRunRes.body.changedPointers).toContain('/webui/port')
+    expect(dryRunResponse.status).toBe(HTTP_OK)
+    expect(dryRunResponse.body.level).toBe('L2')
+    expect(dryRunResponse.body.restartRequired).toBe(true)
+    expect(dryRunResponse.body.changedPointers).toContain('/webui/port')
 
     const afterDryRun = await harness.callRpc<{ readonly rev: number }>('config/getMasked', {})
     expect(afterDryRun.body.rev).toBe(initial.body.rev)
 
     // 4. Stale expectedRev -> 409 with latestSnapshot
-    const staleRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+    const staleResponse = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
       expectedRev: initial.body.rev + STALE_REV_OFFSET,
       summary: 'Stale write',
       rawJsonc: editedRawJsonc,
     })
-    expect(staleRes.status).toBe(HTTP_CONFLICT)
-    expect(staleRes.body.error.details?.latestSnapshot).toBeDefined()
+    expect(staleResponse.status).toBe(HTTP_CONFLICT)
+    expect(staleResponse.body.error.details?.latestSnapshot).toBeDefined()
 
     // 5. Real rawJsonc commit preserves 100% of comments and restores untouched inline secret placeholder
-    const commitRes = await harness.callRpc<{
+    const commitResponse = await harness.callRpc<{
       readonly rev: number
       readonly level: string
       readonly restartRequired: boolean
@@ -1252,10 +1292,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       summary: 'Commit port update with comments',
       rawJsonc: editedRawJsonc,
     })
-    expect(commitRes.status).toBe(HTTP_OK)
-    expect(commitRes.body.rev).toBe(initial.body.rev + 1)
-    expect(commitRes.body.level).toBe('L2')
-    expect(commitRes.body.restartRequired).toBe(true)
+    expect(commitResponse.status).toBe(HTTP_OK)
+    expect(commitResponse.body.rev).toBe(initial.body.rev + 1)
+    expect(commitResponse.body.level).toBe('L2')
+    expect(commitResponse.body.restartRequired).toBe(true)
 
     const diskContent = await readFile(harness.configPath, 'utf8')
     expect(diskContent).toContain(userComment)
@@ -1271,22 +1311,24 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       '{"schemaVersion":1}\n',
       'utf8',
     )
-    const revisionsRes = await harness.callRpc<{
+    const revisionsResponse = await harness.callRpc<{
       readonly source: string
       readonly isDbAvailable: boolean
       readonly items: readonly { readonly summary: string; readonly source: string }[]
     }>('config/revisions', { limit: 10 }, harness.observerCookie)
-    expect(revisionsRes.status).toBe(HTTP_OK)
-    expect(revisionsRes.body.source).toBe('backup')
-    expect(revisionsRes.body.isDbAvailable).toBe(false)
-    expect(revisionsRes.body.items.length).toBeGreaterThanOrEqual(2)
+    expect(revisionsResponse.status).toBe(HTTP_OK)
+    expect(revisionsResponse.body.source).toBe('backup')
+    expect(revisionsResponse.body.isDbAvailable).toBe(false)
+    expect(revisionsResponse.body.items.length).toBeGreaterThanOrEqual(2)
     expect(
-      revisionsRes.body.items.some(
+      revisionsResponse.body.items.some(
         (revision) =>
           revision.summary.startsWith('elysia.config.') && revision.summary.endsWith('.json'),
       ),
     ).toBe(true)
-    expect(revisionsRes.body.items.some((revision) => revision.summary.endsWith('.bak'))).toBe(true)
+    expect(revisionsResponse.body.items.some((revision) => revision.summary.endsWith('.bak'))).toBe(
+      true,
+    )
   })
 
   it('blocks nested edits mask overwrites and restores untouched inline placeholders on sensitive keys', async () => {
@@ -1383,12 +1425,12 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       `"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`,
       '"tokenWebhookUrl": "https://user:***@hooks.example.com/notify"',
     )
-    const restoredRes = await harness.callRpc<{ readonly rev: number }>('config/patch', {
+    const restoredResponse = await harness.callRpc<{ readonly rev: number }>('config/patch', {
       expectedRev: addSensitiveInline.body.rev,
       summary: 'Round-trip untouched masked inline placeholder on sensitive key',
       rawJsonc: `// sensitive-inline-restore\n${maskedInlineRawJsonc}`,
     })
-    expect(restoredRes.status).toBe(HTTP_OK)
+    expect(restoredResponse.status).toBe(HTTP_OK)
 
     const diskAfterRestore = await readFile(harness.configPath, 'utf8')
     expect(diskAfterRestore).toContain('// sensitive-inline-restore')
@@ -1396,7 +1438,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
 
     // Literal "***" and tampered inline credentials on tokenWebhookUrl are still strictly rejected.
     const literalMaskOnSensitive = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
-      expectedRev: restoredRes.body.rev,
+      expectedRev: restoredResponse.body.rev,
       summary: 'Literal mask on sensitive inline field must fail',
       rawJsonc: diskAfterRestore.replace(
         `"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`,
@@ -1406,7 +1448,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(literalMaskOnSensitive.status).toBe(HTTP_BAD_REQUEST)
 
     const tamperedInlineOnSensitive = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
-      expectedRev: restoredRes.body.rev,
+      expectedRev: restoredResponse.body.rev,
       summary: 'Tampered inline credential on sensitive field must fail',
       rawJsonc: diskAfterRestore.replace(
         `"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`,
@@ -1427,17 +1469,17 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(initialLevels.body.levels.map((level) => level.id)).toContain('admin')
 
     // Duplicate IDs rejected with 400
-    const dupRes = await harness.callRpc<RpcErrorEnvelope>('permissions/saveLevels', {
+    const duplicateResponse = await harness.callRpc<RpcErrorEnvelope>('permissions/saveLevels', {
       expectedRev: initialLevels.body.rev,
       levels: [
         { id: 'vip', rank: 50, label: 'VIP 1' },
         { id: 'vip', rank: 60, label: 'VIP 2' },
       ],
     })
-    expect(dupRes.status).toBe(HTTP_BAD_REQUEST)
+    expect(duplicateResponse.status).toBe(HTTP_BAD_REQUEST)
 
     // Save valid sorted levels via ctx.config.patch
-    const saveRes = await harness.callRpc<{
+    const saveResponse = await harness.callRpc<{
       readonly rev: number
       readonly levels: readonly { readonly id: string; readonly rank: number }[]
     }>('permissions/saveLevels', {
@@ -1448,8 +1490,8 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         { id: 'guest', rank: 0, label: 'Guest' },
       ],
     })
-    expect(saveRes.status).toBe(HTTP_OK)
-    expect(saveRes.body.levels.map((level) => level.id)).toEqual(['guest', 'vip', 'owner'])
+    expect(saveResponse.status).toBe(HTTP_OK)
+    expect(saveResponse.body.levels.map((level) => level.id)).toEqual(['guest', 'vip', 'owner'])
 
     const diskContent = await readFile(harness.configPath, 'utf8')
     expect(diskContent).toContain(INITIAL_COMMENT)
@@ -1548,22 +1590,22 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(revoked.body.isDeleted).toBe(true)
 
     // --- channels/* ---
-    const botsRes = await harness.callRpc<{
+    const botsResponse = await harness.callRpc<{
       readonly items: readonly { readonly botId: string; readonly selfName: string | null }[]
     }>('channels/listBots', { platform: 'onebot' }, harness.observerCookie)
-    expect(botsRes.status).toBe(HTTP_OK)
-    expect(botsRes.body.items).toHaveLength(1)
-    expect(botsRes.body.items[0]?.selfName).toBe('Elysia QQ')
+    expect(botsResponse.status).toBe(HTTP_OK)
+    expect(botsResponse.body.items).toHaveLength(1)
+    expect(botsResponse.body.items[0]?.selfName).toBe('Elysia QQ')
 
-    const channelsRes = await harness.callRpc<{
+    const channelsResponse = await harness.callRpc<{
       readonly items: readonly { readonly channelId: string }[]
       readonly nextCursor: string | null
     }>('channels/listChannels', { limit: 1 }, harness.observerCookie)
-    expect(channelsRes.status).toBe(HTTP_OK)
-    expect(channelsRes.body.items).toHaveLength(1)
-    expect(channelsRes.body.nextCursor).toBe('1')
+    expect(channelsResponse.status).toBe(HTTP_OK)
+    expect(channelsResponse.body.items).toHaveLength(1)
+    expect(channelsResponse.body.nextCursor).toBe('1')
 
-    const routingRes = await harness.callRpc<{
+    const routingResponse = await harness.callRpc<{
       readonly routingMode: string
       readonly primaryBotId: string | null
     }>('channels/updateRouting', {
@@ -1572,19 +1614,40 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       routingMode: 'primary-bot',
       primaryBotId: 'qq-10001',
     })
-    expect(routingRes.status).toBe(HTTP_OK)
-    expect(routingRes.body.routingMode).toBe('primary-bot')
-    expect(routingRes.body.primaryBotId).toBe('qq-10001')
+    expect(routingResponse.status).toBe(HTTP_OK)
+    expect(routingResponse.body.routingMode).toBe('primary-bot')
+    expect(routingResponse.body.primaryBotId).toBe('qq-10001')
 
-    const diagRes = await harness.callRpc<{
+    const diagnosticsResponse = await harness.callRpc<{
       readonly items: readonly ControlPlaneRoutingDiagnostic[]
     }>('channels/getRoutingDiagnostics', { platform: 'onebot', limit: 10 }, harness.observerCookie)
-    expect(diagRes.status).toBe(HTTP_OK)
-    expect(diagRes.body.items).toHaveLength(1)
-    expect(diagRes.body.items[0]?.reasonCode).toBe('ROUTING_SKIPPED_NOT_PRIMARY')
+    expect(diagnosticsResponse.status).toBe(HTTP_OK)
+    expect(diagnosticsResponse.body.items).toHaveLength(1)
+    expect(diagnosticsResponse.body.items[0]?.reasonCode).toBe('ROUTING_SKIPPED_NOT_PRIMARY')
 
     // --- agent/* ---
-    const sessionsRes = await harness.callRpc<{
+    const defaultSessionsResponse = await harness.callRpc<{
+      readonly items: readonly { readonly id: string; readonly status: string }[]
+    }>('agent/listSessions', {}, harness.observerCookie)
+    expect(defaultSessionsResponse.status).toBe(HTTP_OK)
+    expect(defaultSessionsResponse.body.items.map((session) => session.id)).toEqual(['ses_01'])
+
+    const archivedSessionsResponse = await harness.callRpc<{
+      readonly items: readonly { readonly id: string; readonly status: string }[]
+    }>('agent/listSessions', { status: 'archived' }, harness.observerCookie)
+    expect(archivedSessionsResponse.status).toBe(HTTP_OK)
+    expect(archivedSessionsResponse.body.items.map((session) => session.id)).toEqual(['ses_02'])
+
+    const allSessionsResponse = await harness.callRpc<{
+      readonly items: readonly { readonly id: string; readonly status: string }[]
+    }>('agent/listSessions', { includeArchived: true }, harness.observerCookie)
+    expect(allSessionsResponse.status).toBe(HTTP_OK)
+    expect(allSessionsResponse.body.items.map((session) => session.id)).toEqual([
+      'ses_01',
+      'ses_02',
+    ])
+
+    const sessionsResponse = await harness.callRpc<{
       readonly items: readonly {
         readonly id: string
         readonly status: string
@@ -1597,11 +1660,11 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         }
       }[]
     }>('agent/listSessions', { status: 'active' }, harness.observerCookie)
-    expect(sessionsRes.status).toBe(HTTP_OK)
-    expect(sessionsRes.body.items.map((session) => session.id)).toEqual(['ses_01'])
-    expect(sessionsRes.body.items[0]?.tokenUsage).toEqual(EXPECTED_SAMPLE_TOKEN_USAGE)
+    expect(sessionsResponse.status).toBe(HTTP_OK)
+    expect(sessionsResponse.body.items.map((session) => session.id)).toEqual(['ses_01'])
+    expect(sessionsResponse.body.items[0]?.tokenUsage).toEqual(EXPECTED_SAMPLE_TOKEN_USAGE)
 
-    const threadRes = await harness.callRpc<{
+    const threadResponse = await harness.callRpc<{
       readonly session: {
         readonly id: string
         readonly tokenUsage?: {
@@ -1615,12 +1678,12 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       readonly events: readonly ControlPlaneAgentEventItem[]
       readonly nextCursor: string | null
     }>('agent/getThread', { sessionId: 'ses_01', limit: 1 }, harness.observerCookie)
-    expect(threadRes.status).toBe(HTTP_OK)
-    expect(threadRes.body.session.id).toBe('ses_01')
-    expect(threadRes.body.session.tokenUsage).toEqual(EXPECTED_SAMPLE_TOKEN_USAGE)
-    expect(threadRes.body.events).toHaveLength(1)
-    expect(threadRes.body.nextCursor).toBe('1')
-    const serializedEvent = JSON.stringify(threadRes.body.events[0]?.payload)
+    expect(threadResponse.status).toBe(HTTP_OK)
+    expect(threadResponse.body.session.id).toBe('ses_01')
+    expect(threadResponse.body.session.tokenUsage).toEqual(EXPECTED_SAMPLE_TOKEN_USAGE)
+    expect(threadResponse.body.events).toHaveLength(1)
+    expect(threadResponse.body.nextCursor).toBe('1')
+    const serializedEvent = JSON.stringify(threadResponse.body.events[0]?.payload)
     expect(serializedEvent).not.toContain('plain-api-key-should-be-redacted')
     expect(serializedEvent).not.toContain(ADMIN_SECRET_VALUE)
 
@@ -1648,7 +1711,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(earlierThreadResponse.body.events.map((event) => event.seq)).toEqual([1])
     expect(earlierThreadResponse.body.prevCursor).toBeNull()
 
-    const submitRes = await harness.callRpc<{
+    const submitResponse = await harness.callRpc<{
       readonly sessionId: string
       readonly turnId: string
       readonly isQueued: boolean
@@ -1667,8 +1730,8 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       approvalMode: 'ask-before-edits',
       executionMode: 'plan',
     })
-    expect(submitRes.status).toBe(HTTP_OK)
-    expect(submitRes.body).toEqual({
+    expect(submitResponse.status).toBe(HTTP_OK)
+    expect(submitResponse.body).toEqual({
       sessionId: 'ses_01',
       turnId: 'trn_submitted_01',
       isQueued: true,
@@ -1689,15 +1752,17 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       executionMode: 'plan',
     })
 
-    const profilesRes = await harness.callRpc<{
+    const profilesResponse = await harness.callRpc<{
       readonly items: readonly {
         readonly id: string
         readonly displayName: string
         readonly isExclusivePersona: boolean
       }[]
     }>('agent/listProfiles', {}, harness.observerCookie)
-    expect(profilesRes.status).toBe(HTTP_OK)
-    expect(profilesRes.body.items.some((item) => item.id === WEBUI_ASSISTANT_PROFILE_ID)).toBe(true)
+    expect(profilesResponse.status).toBe(HTTP_OK)
+    expect(profilesResponse.body.items.some((item) => item.id === WEBUI_ASSISTANT_PROFILE_ID)).toBe(
+      true,
+    )
 
     const disposeSuperAgent = agent.registerProfile({
       id: SUPER_AGENT_PROFILE_ID,
@@ -1705,37 +1770,39 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       description: 'Autonomous workspace agent',
       isExclusivePersona: false,
     })
-    const profilesWithSuperRes = await harness.callRpc<{
+    const profilesWithSuperResponse = await harness.callRpc<{
       readonly items: readonly { readonly id: string }[]
     }>('agent/listProfiles', {}, harness.observerCookie)
-    expect(profilesWithSuperRes.body.items.map((item) => item.id)).toContain(SUPER_AGENT_PROFILE_ID)
+    expect(profilesWithSuperResponse.body.items.map((item) => item.id)).toContain(
+      SUPER_AGENT_PROFILE_ID,
+    )
 
-    const superDefaultSubmitRes = await harness.callRpc('agent/submitMessage', {
+    const superDefaultSubmitResponse = await harness.callRpc('agent/submitMessage', {
       sessionId: 'ses_01',
       text: 'default to super-agent',
     })
-    expect(superDefaultSubmitRes.status).toBe(HTTP_OK)
+    expect(superDefaultSubmitResponse.status).toBe(HTTP_OK)
     expect(agent.submittedTurns[1]).toMatchObject({ profileId: SUPER_AGENT_PROFILE_ID })
 
-    const explicitProfileSubmitRes = await harness.callRpc('agent/submitMessage', {
+    const explicitProfileSubmitResponse = await harness.callRpc('agent/submitMessage', {
       sessionId: 'ses_01',
       text: 'explicit persona',
       profileId: WEBUI_ASSISTANT_PROFILE_ID,
     })
-    expect(explicitProfileSubmitRes.status).toBe(HTTP_OK)
+    expect(explicitProfileSubmitResponse.status).toBe(HTTP_OK)
     expect(agent.submittedTurns[2]).toMatchObject({ profileId: WEBUI_ASSISTANT_PROFILE_ID })
     disposeSuperAgent()
 
     // Empty message with no attachments/contextBlocks is rejected with 400.
-    const emptySubmitRes = await harness.callRpc<RpcErrorEnvelope>('agent/submitMessage', {
+    const emptySubmitResponse = await harness.callRpc<RpcErrorEnvelope>('agent/submitMessage', {
       sessionId: 'ses_01',
       text: '   ',
     })
-    expect(emptySubmitRes.status).toBe(HTTP_BAD_REQUEST)
+    expect(emptySubmitResponse.status).toBe(HTTP_BAD_REQUEST)
 
     // Attachment-only turn maps image/file/contextBlocks and inherits webui.assistant baseline.
     const currentConfig = await harness.callRpc<{ readonly rev: number }>('config/getMasked', {})
-    const patchAssistantRes = await harness.callRpc('config/patch', {
+    const patchAssistantResponse = await harness.callRpc('config/patch', {
       expectedRev: currentConfig.body.rev,
       summary: 'Configure webui.assistant baseline',
       edits: [
@@ -1750,9 +1817,9 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         },
       ],
     })
-    expect(patchAssistantRes.status).toBe(HTTP_OK)
+    expect(patchAssistantResponse.status).toBe(HTTP_OK)
 
-    const multimodalSubmitRes = await harness.callRpc<{
+    const multimodalSubmitResponse = await harness.callRpc<{
       readonly sessionId: string
       readonly turnId: string
       readonly isQueued: boolean
@@ -1778,13 +1845,12 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       ],
       disabledTools: ['fs.delete'],
     })
-    expect(multimodalSubmitRes.status).toBe(HTTP_OK)
+    expect(multimodalSubmitResponse.status).toBe(HTTP_OK)
     const multimodalTurn = agent.submittedTurns[3]
     expect(multimodalTurn).toMatchObject({
       sessionId: 'ses_01',
       profileId: WEBUI_ASSISTANT_PROFILE_ID,
       modelId: 'baseline/model-v1',
-      systemSections: ['Baseline console assistant prompt.'],
       allowedTools: ['tool.read', 'tool.search'],
       disabledTools: ['shell.exec', 'fs.delete'],
       content: [
@@ -1799,8 +1865,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         },
       ],
     })
+    // `webui:assistant` profile injects baseline systemPrompt once; omit duplicate systemSections.
+    expect(multimodalTurn?.systemSections).toBeUndefined()
 
-    const forkRes = await harness.callRpc<{
+    const forkResponse = await harness.callRpc<{
       readonly session: {
         readonly id: string
         readonly modelId: string
@@ -1810,50 +1878,94 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       upToSeq: 2,
       modelId: 'moyuu/gemini-4-hydrogen_as',
     })
-    expect(forkRes.status).toBe(HTTP_OK)
-    expect(forkRes.body.session.id).toBe('ses_fork_01')
-    expect(forkRes.body.session.modelId).toBe('moyuu/gemini-4-hydrogen_as')
+    expect(forkResponse.status).toBe(HTTP_OK)
+    expect(forkResponse.body.session.id).toBe('ses_fork_01')
+    expect(forkResponse.body.session.modelId).toBe('moyuu/gemini-4-hydrogen_as')
     expect(agent.forkedSessions[0]?.sourceSessionId).toBe('ses_01')
     expect(agent.forkedSessions[0]?.input).toMatchObject({
       upToSeq: 2,
       modelId: 'moyuu/gemini-4-hydrogen_as',
     })
 
-    const archiveRes = await harness.callRpc<{
+    const archiveResponse = await harness.callRpc<{
       readonly sessionId: string
       readonly isArchived: boolean
     }>('agent/archiveSession', { sessionId: 'ses_01' })
-    expect(archiveRes.status).toBe(HTTP_OK)
-    expect(archiveRes.body).toEqual({ sessionId: 'ses_01', isArchived: true })
+    expect(archiveResponse.status).toBe(HTTP_OK)
+    expect(archiveResponse.body).toEqual({ sessionId: 'ses_01', isArchived: true })
     expect(agent.archivedSessions).toEqual(['ses_01'])
 
-    const cancelRes = await harness.callRpc<{ readonly isCancelled: boolean }>('agent/cancelTurn', {
-      turnId: 'trn_active_01',
-      reason: 'operator abort',
+    const unarchiveResponse = await harness.callRpc<{
+      readonly sessionId: string
+      readonly isUnarchived: boolean
+    }>('agent/unarchiveSession', { sessionId: 'ses_01' })
+    expect(unarchiveResponse.status).toBe(HTTP_OK)
+    expect(unarchiveResponse.body).toEqual({ sessionId: 'ses_01', isUnarchived: true })
+    expect(agent.unarchivedSessions).toEqual(['ses_01'])
+
+    const deleteResponse = await harness.callRpc<{
+      readonly sessionId: string
+      readonly isDeleted: boolean
+    }>('agent/deleteSession', { sessionId: 'ses_01' })
+    expect(deleteResponse.status).toBe(HTTP_OK)
+    expect(deleteResponse.body).toEqual({ sessionId: 'ses_01', isDeleted: true })
+    expect(agent.deletedSessions).toEqual(['ses_01'])
+
+    const executePlanResponse = await harness.callRpc<{
+      readonly sessionId: string
+      readonly planId: string
+      readonly turnId: string
+      readonly isQueued: boolean
+    }>('agent/executePlan', {
+      sessionId: 'ses_01',
+      planId: 'plan_01',
+      workingDirectory: '/repo/subdir',
     })
-    expect(cancelRes.status).toBe(HTTP_OK)
-    expect(cancelRes.body.isCancelled).toBe(true)
+    expect(executePlanResponse.status).toBe(HTTP_OK)
+    expect(executePlanResponse.body).toEqual({
+      sessionId: 'ses_01',
+      planId: 'plan_01',
+      turnId: 'trn_plan_exec_01',
+      isQueued: false,
+    })
+    expect(agent.executedPlans[0]).toMatchObject({
+      sessionId: 'ses_01',
+      planId: 'plan_01',
+      tuning: {
+        workingDirectory: '/repo/subdir',
+      },
+    })
+
+    const cancelResponse = await harness.callRpc<{ readonly isCancelled: boolean }>(
+      'agent/cancelTurn',
+      {
+        turnId: 'trn_active_01',
+        reason: 'operator abort',
+      },
+    )
+    expect(cancelResponse.status).toBe(HTTP_OK)
+    expect(cancelResponse.body.isCancelled).toBe(true)
     expect(agent.cancelledTurns[0]?.turnId).toBe('trn_active_01')
 
-    const cancelSessionRes = await harness.callRpc<{
+    const cancelSessionResponse = await harness.callRpc<{
       readonly sessionId: string
       readonly isCancelled: boolean
     }>('agent/cancelSession', {
       sessionId: 'ses_01',
       reason: 'operator stop session',
     })
-    expect(cancelSessionRes.status).toBe(HTTP_OK)
-    expect(cancelSessionRes.body).toEqual({ sessionId: 'ses_01', isCancelled: true })
+    expect(cancelSessionResponse.status).toBe(HTTP_OK)
+    expect(cancelSessionResponse.body).toEqual({ sessionId: 'ses_01', isCancelled: true })
     expect(agent.cancelledSessions[0]?.sessionId).toBe('ses_01')
 
-    const memoriesRes = await harness.callRpc<{
+    const memoriesResponse = await harness.callRpc<{
       readonly items: readonly ControlPlaneAgentMemoryItem[]
     }>('agent/listMemories', { namespaceType: 'user' }, harness.observerCookie)
-    expect(memoriesRes.status).toBe(HTTP_OK)
-    const serializedMemories = JSON.stringify(memoriesRes.body.items)
+    expect(memoriesResponse.status).toBe(HTTP_OK)
+    const serializedMemories = JSON.stringify(memoriesResponse.body.items)
     expect(serializedMemories).not.toContain(ADMIN_SECRET_VALUE)
 
-    const createdMem = await harness.callRpc<{
+    const createdMemory = await harness.callRpc<{
       readonly isDeleted: boolean
       readonly memory: ControlPlaneAgentMemoryItem | null
     }>('agent/updateMemory', {
@@ -1863,55 +1975,58 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       title: 'Location',
       content: 'Lives in Tokyo',
     })
-    expect(createdMem.status).toBe(HTTP_OK)
-    expect(createdMem.body.isDeleted).toBe(false)
-    expect(createdMem.body.memory?.content).toBe('Lives in Tokyo')
+    expect(createdMemory.status).toBe(HTTP_OK)
+    expect(createdMemory.body.isDeleted).toBe(false)
+    expect(createdMemory.body.memory?.content).toBe('Lives in Tokyo')
 
-    const updatedMem = await harness.callRpc<{
+    const updatedMemory = await harness.callRpc<{
       readonly memory: ControlPlaneAgentMemoryItem | null
     }>('agent/updateMemory', {
-      id: createdMem.body.memory?.id,
+      id: createdMemory.body.memory?.id,
       content: 'Lives in Osaka',
     })
-    expect(updatedMem.status).toBe(HTTP_OK)
-    expect(updatedMem.body.memory?.content).toBe('Lives in Osaka')
+    expect(updatedMemory.status).toBe(HTTP_OK)
+    expect(updatedMemory.body.memory?.content).toBe('Lives in Osaka')
 
-    const deletedMem = await harness.callRpc<{ readonly isDeleted: boolean }>(
+    const deletedMemory = await harness.callRpc<{ readonly isDeleted: boolean }>(
       'agent/updateMemory',
       {
-        id: createdMem.body.memory?.id,
+        id: createdMemory.body.memory?.id,
         delete: true,
       },
     )
-    expect(deletedMem.status).toBe(HTTP_OK)
-    expect(deletedMem.body.isDeleted).toBe(true)
+    expect(deletedMemory.status).toBe(HTTP_OK)
+    expect(deletedMemory.body.isDeleted).toBe(true)
 
     // --- explorer/queryTable ---
-    const queryRes = await harness.callRpc<{
+    const queryResponse = await harness.callRpc<{
       readonly table: string
       readonly rows: readonly Readonly<Record<string, unknown>>[]
       readonly totalCount: number
       readonly nextCursor: string | null
     }>('explorer/queryTable', { table: 'users', limit: 1, offset: 0 }, harness.observerCookie)
-    expect(queryRes.status).toBe(HTTP_OK)
-    expect(queryRes.body.table).toBe('users')
-    expect(queryRes.body.rows).toHaveLength(1)
-    expect(queryRes.body.totalCount).toBe(2)
-    expect(queryRes.body.nextCursor).toBe('1')
+    expect(queryResponse.status).toBe(HTTP_OK)
+    expect(queryResponse.body.table).toBe('users')
+    expect(queryResponse.body.rows).toHaveLength(1)
+    expect(queryResponse.body.totalCount).toBe(2)
+    expect(queryResponse.body.nextCursor).toBe('1')
 
-    const page2Res = await harness.callRpc<{
+    const page2Response = await harness.callRpc<{
       readonly rows: readonly Readonly<Record<string, unknown>>[]
       readonly nextCursor: string | null
     }>(
       'explorer/queryTable',
-      { table: 'users', limit: 1, cursor: queryRes.body.nextCursor ?? undefined },
+      { table: 'users', limit: 1, cursor: queryResponse.body.nextCursor ?? undefined },
       harness.observerCookie,
     )
-    expect(page2Res.status).toBe(HTTP_OK)
-    expect(page2Res.body.rows).toHaveLength(1)
-    expect(page2Res.body.nextCursor).toBeNull()
+    expect(page2Response.status).toBe(HTTP_OK)
+    expect(page2Response.body.rows).toHaveLength(1)
+    expect(page2Response.body.nextCursor).toBeNull()
 
-    const combinedRowsJson = JSON.stringify([...queryRes.body.rows, ...page2Res.body.rows])
+    const combinedRowsJson = JSON.stringify([
+      ...queryResponse.body.rows,
+      ...page2Response.body.rows,
+    ])
     expect(combinedRowsJson).not.toContain('should-be-redacted-by-key')
     expect(combinedRowsJson).not.toContain('nested-json-secret-token')
     expect(combinedRowsJson).not.toContain(ADMIN_SECRET_VALUE)
@@ -1923,41 +2038,47 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       'users; DROP TABLE users',
       'users UNION SELECT * FROM secrets',
     ]) {
-      const badRes = await harness.callRpc<RpcErrorEnvelope>(
+      const badResponse = await harness.callRpc<RpcErrorEnvelope>(
         'explorer/queryTable',
         { table: badTable },
         harness.observerCookie,
       )
-      expect(badRes.status, `table "${badTable}" must be rejected`).toBe(HTTP_BAD_REQUEST)
-      expect(badRes.body.error.code).toBe(WebuiErrorCode.RPC_INVALID_INPUT)
+      expect(badResponse.status, `table "${badTable}" must be rejected`).toBe(HTTP_BAD_REQUEST)
+      expect(badResponse.body.error.code).toBe(WebuiErrorCode.RPC_INVALID_INPUT)
     }
   })
 
   it('handles system/requestL2Restart with 501 when no CLI host hook exists and 200 when attached', async () => {
     const standalone = await createControlPlaneHarness({ hasL2RestartHook: false })
 
-    const blankReasonRes = await standalone.callRpc<RpcErrorEnvelope>('system/requestL2Restart', {
-      reason: '   ',
-    })
-    expect(blankReasonRes.status).toBe(HTTP_BAD_REQUEST)
+    const blankReasonResponse = await standalone.callRpc<RpcErrorEnvelope>(
+      'system/requestL2Restart',
+      {
+        reason: '   ',
+      },
+    )
+    expect(blankReasonResponse.status).toBe(HTTP_BAD_REQUEST)
 
-    const unsupportedRes = await standalone.callRpc<RpcErrorEnvelope>('system/requestL2Restart', {
-      reason: 'Apply webui.port change',
-    })
-    expect(unsupportedRes.status).toBe(HTTP_NOT_IMPLEMENTED)
-    expect(unsupportedRes.body.error.code).toBe(WebuiErrorCode.NOT_IMPLEMENTED)
+    const unsupportedResponse = await standalone.callRpc<RpcErrorEnvelope>(
+      'system/requestL2Restart',
+      {
+        reason: 'Apply webui.port change',
+      },
+    )
+    expect(unsupportedResponse.status).toBe(HTTP_NOT_IMPLEMENTED)
+    expect(unsupportedResponse.body.error.code).toBe(WebuiErrorCode.NOT_IMPLEMENTED)
 
     const supervised = await createControlPlaneHarness({ hasL2RestartHook: true })
-    const acceptedRes = await supervised.callRpc<{
+    const acceptedResponse = await supervised.callRpc<{
       readonly accepted: boolean
       readonly reason: string
       readonly requestedBy: string
       readonly requestedAt: number
     }>('system/requestL2Restart', { reason: 'Apply L2 port change' })
-    expect(acceptedRes.status).toBe(HTTP_OK)
-    expect(acceptedRes.body.accepted).toBe(true)
-    expect(acceptedRes.body.reason).toBe('Apply L2 port change')
-    expect(acceptedRes.body.requestedBy).toBe(`webui:${OWNER_USERNAME}`)
+    expect(acceptedResponse.status).toBe(HTTP_OK)
+    expect(acceptedResponse.body.accepted).toBe(true)
+    expect(acceptedResponse.body.reason).toBe('Apply L2 port change')
+    expect(acceptedResponse.body.requestedBy).toBe(`webui:${OWNER_USERNAME}`)
     expect(supervised.restartReasons).toEqual(['Apply L2 port change'])
   })
 
@@ -2007,6 +2128,9 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       ],
       ['agent/cancelTurn', { turnId: 'trn_active_01' }],
       ['agent/cancelSession', { sessionId: 'ses_01' }],
+      ['agent/unarchiveSession', { sessionId: 'ses_01' }],
+      ['agent/deleteSession', { sessionId: 'ses_01' }],
+      ['agent/executePlan', { sessionId: 'ses_01', planId: 'plan_01' }],
       [
         'agent/updateMemory',
         {
@@ -2088,7 +2212,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         },
       ),
     ])
-    const statuses = [editsResult.status, rawResult.status].sort((a, b) => a - b)
+    const statuses = [editsResult.status, rawResult.status].sort((left, right) => left - right)
     expect(statuses).toEqual([HTTP_OK, HTTP_CONFLICT])
 
     // Unexpected 500 error never leaks internal Error.message details
@@ -2104,15 +2228,15 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       },
     })
     try {
-      const boomRes = await harness.callRpc<RpcErrorEnvelope>(
+      const boomResponse = await harness.callRpc<RpcErrorEnvelope>(
         'diagnostics/testInternalBoom',
         {},
         harness.observerCookie,
       )
-      expect(boomRes.status).toBe(HTTP_INTERNAL_SERVER_ERROR)
-      expect(boomRes.body.error.message).toBe('Control plane internal error')
-      expect(boomRes.body.error.message).not.toContain('SQLITE_CORRUPT')
-      expect(boomRes.body.error.message).not.toContain('/var/secret')
+      expect(boomResponse.status).toBe(HTTP_INTERNAL_SERVER_ERROR)
+      expect(boomResponse.body.error.message).toBe('Control plane internal error')
+      expect(boomResponse.body.error.message).not.toContain('SQLITE_CORRUPT')
+      expect(boomResponse.body.error.message).not.toContain('/var/secret')
     } finally {
       disposeThrowRpc()
     }
@@ -2122,14 +2246,14 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     const harness = await createControlPlaneHarness()
 
     // 1. config/getSchemas returns valid JSON Schema for ElysiaRootConfigSchema
-    const schemasRes = await harness.callRpc<{
+    const schemasResponse = await harness.callRpc<{
       readonly rootSchema: Readonly<Record<string, unknown>>
       readonly schemaVersion: string
     }>('config/getSchemas', {}, harness.observerCookie)
-    expect(schemasRes.status).toBe(HTTP_OK)
-    expect(schemasRes.body.schemaVersion).toBe('1')
-    expect(schemasRes.body.rootSchema.type).toBe('object')
-    expect(schemasRes.body.rootSchema.properties).toBeDefined()
+    expect(schemasResponse.status).toBe(HTTP_OK)
+    expect(schemasResponse.body.schemaVersion).toBe('1')
+    expect(schemasResponse.body.rootSchema.type).toBe('object')
+    expect(schemasResponse.body.rootSchema.properties).toBeDefined()
 
     // 2. config/previewPatch previews edits & rawJsonc without mutating live rev or disk
     const initialMasked = await harness.callRpc<{
@@ -2139,7 +2263,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     }>('config/getMasked', {}, harness.observerCookie)
     expect(initialMasked.status).toBe(HTTP_OK)
 
-    const previewRes = await harness.callRpc<{
+    const previewResponse = await harness.callRpc<{
       readonly rev: number
       readonly level: string
       readonly changedPointers: readonly string[]
@@ -2152,21 +2276,21 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       },
       harness.observerCookie,
     )
-    expect(previewRes.status).toBe(HTTP_OK)
-    expect(previewRes.body.changedPointers).toContain('/runtime/defaultLocale')
+    expect(previewResponse.status).toBe(HTTP_OK)
+    expect(previewResponse.body.changedPointers).toContain('/runtime/defaultLocale')
     expect(harness.kernel.root.config.getSnapshot().rev).toBe(initialMasked.body.rev)
     expect(harness.kernel.root.config.getSnapshot().data.runtime.defaultLocale).toBe('zh-CN')
 
     // 3. Apply a real config patch (which writes a rolling backup), then rollback to previous backup
-    const patchRes = await harness.callRpc<{ readonly rev: number }>('config/patch', {
+    const patchResponse = await harness.callRpc<{ readonly rev: number }>('config/patch', {
       expectedRev: initialMasked.body.rev,
       summary: 'change locale before rollback',
       edits: [{ path: ['runtime', 'defaultLocale'], value: 'ja-JP' }],
     })
-    expect(patchRes.status).toBe(HTTP_OK)
+    expect(patchResponse.status).toBe(HTTP_OK)
     expect(harness.kernel.root.config.getSnapshot().data.runtime.defaultLocale).toBe('ja-JP')
 
-    const revisionsRes = await harness.callRpc<{
+    const revisionsResponse = await harness.callRpc<{
       readonly items: ReadonlyArray<{
         readonly rev: number
         readonly summary: string
@@ -2174,29 +2298,29 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       }>
       readonly source: string
     }>('config/revisions', { limit: 10 }, harness.observerCookie)
-    expect(revisionsRes.status).toBe(HTTP_OK)
-    expect(revisionsRes.body.source).toBe('backup')
-    expect(revisionsRes.body.items.length).toBeGreaterThanOrEqual(1)
-    const backupFilename = revisionsRes.body.items[0]?.summary ?? ''
+    expect(revisionsResponse.status).toBe(HTTP_OK)
+    expect(revisionsResponse.body.source).toBe('backup')
+    expect(revisionsResponse.body.items.length).toBeGreaterThanOrEqual(1)
+    const backupFilename = revisionsResponse.body.items[0]?.summary ?? ''
 
     // Reject path traversal in backupFilename with 400
     const badRollback = await harness.callRpc<RpcErrorEnvelope>('config/rollback', {
-      expectedRev: patchRes.body.rev,
+      expectedRev: patchResponse.body.rev,
       backupFilename: '../secrets.json',
     })
     expect(badRollback.status).toBe(HTTP_BAD_REQUEST)
 
     // Rollback atomically restores zh-CN and bumps rev
-    const rollbackRes = await harness.callRpc<{
+    const rollbackResponse = await harness.callRpc<{
       readonly rev: number
       readonly restoredFrom: string
     }>('config/rollback', {
-      expectedRev: patchRes.body.rev,
+      expectedRev: patchResponse.body.rev,
       backupFilename,
     })
-    expect(rollbackRes.status).toBe(HTTP_OK)
-    expect(rollbackRes.body.restoredFrom).toBe(backupFilename)
-    expect(rollbackRes.body.rev).toBe(patchRes.body.rev + 1)
+    expect(rollbackResponse.status).toBe(HTTP_OK)
+    expect(rollbackResponse.body.restoredFrom).toBe(backupFilename)
+    expect(rollbackResponse.body.rev).toBe(patchResponse.body.rev + 1)
     expect(harness.kernel.root.config.getSnapshot().data.runtime.defaultLocale).toBe('zh-CN')
 
     // 4. diagnostics/fibers, diagnostics/missingDeps, and plugins/retryFailed with a real failing/recoverable local plugin
@@ -2229,7 +2353,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       },
     ])
 
-    const pluginsRes = await harness.callRpc<{
+    const pluginsResponse = await harness.callRpc<{
       readonly items: ReadonlyArray<{ readonly id: string; readonly status: string }>
       readonly nextCursor: string | null
       readonly counts: {
@@ -2238,12 +2362,12 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         readonly pending: number
       }
     }>('diagnostics/plugins', { group: 'diag-test' }, harness.observerCookie)
-    expect(pluginsRes.status).toBe(HTTP_OK)
-    expect(pluginsRes.body.counts.total).toBe(2)
-    expect(pluginsRes.body.counts.failed).toBe(1)
-    expect(pluginsRes.body.counts.pending).toBe(1)
+    expect(pluginsResponse.status).toBe(HTTP_OK)
+    expect(pluginsResponse.body.counts.total).toBe(2)
+    expect(pluginsResponse.body.counts.failed).toBe(1)
+    expect(pluginsResponse.body.counts.pending).toBe(1)
 
-    const missingDepsRes = await harness.callRpc<{
+    const missingDepsResponse = await harness.callRpc<{
       readonly items: ReadonlyArray<{
         readonly entryId: string
         readonly status: string
@@ -2251,13 +2375,13 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       }>
       readonly missingServiceNames: readonly string[]
     }>('diagnostics/missingDeps', {}, harness.observerCookie)
-    expect(missingDepsRes.status).toBe(HTTP_OK)
-    expect(missingDepsRes.body.items.map((missingEntry) => missingEntry.entryId)).toEqual(
+    expect(missingDepsResponse.status).toBe(HTTP_OK)
+    expect(missingDepsResponse.body.items.map((missingEntry) => missingEntry.entryId)).toEqual(
       expect.arrayContaining(['recoverable-entry', 'pending-dep-entry']),
     )
 
     // 5. diagnostics/exportBundle returns full redacted snapshot with zero secret plaintext
-    const bundleRes = await harness.callRpc<{
+    const bundleResponse = await harness.callRpc<{
       readonly generatedAt: number
       readonly health: { readonly status: string }
       readonly config: { readonly rawJsonc: string; readonly secretKeys: readonly string[] }
@@ -2265,10 +2389,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       readonly missingDeps: readonly unknown[]
       readonly recentLogs: readonly unknown[]
     }>('diagnostics/exportBundle', { logLimit: 50 })
-    expect(bundleRes.status).toBe(HTTP_OK)
-    expect(bundleRes.body.generatedAt).toBeGreaterThan(0)
-    expect(bundleRes.body.config.secretKeys).toContain(ADMIN_SECRET_KEY)
-    const serializedBundle = JSON.stringify(bundleRes.body)
+    expect(bundleResponse.status).toBe(HTTP_OK)
+    expect(bundleResponse.body.generatedAt).toBeGreaterThan(0)
+    expect(bundleResponse.body.config.secretKeys).toContain(ADMIN_SECRET_KEY)
+    const serializedBundle = JSON.stringify(bundleResponse.body)
     expect(serializedBundle).not.toContain(ADMIN_SECRET_VALUE)
     expect(serializedBundle).not.toContain(INLINE_HOOK_SECRET_VALUE)
 
@@ -2278,16 +2402,16 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     })
     expect(unknownRetry.status).toBe(HTTP_NOT_FOUND)
 
-    const retryRes = await harness.callRpc<{
+    const retryResponse = await harness.callRpc<{
       readonly attempted: readonly string[]
       readonly succeeded: ReadonlyArray<{ readonly id: string; readonly status: string }>
       readonly failed: ReadonlyArray<{ readonly id: string; readonly message: string }>
     }>('plugins/retryFailed', {})
-    expect(retryRes.status).toBe(HTTP_OK)
-    expect(retryRes.body.attempted).toEqual(['recoverable-entry'])
-    expect(retryRes.body.succeeded).toHaveLength(1)
-    expect(retryRes.body.succeeded[0]?.id).toBe('recoverable-entry')
-    expect(retryRes.body.succeeded[0]?.status).toBe('active')
-    expect(retryRes.body.failed).toEqual([])
+    expect(retryResponse.status).toBe(HTTP_OK)
+    expect(retryResponse.body.attempted).toEqual(['recoverable-entry'])
+    expect(retryResponse.body.succeeded).toHaveLength(1)
+    expect(retryResponse.body.succeeded[0]?.id).toBe('recoverable-entry')
+    expect(retryResponse.body.succeeded[0]?.status).toBe('active')
+    expect(retryResponse.body.failed).toEqual([])
   })
 })

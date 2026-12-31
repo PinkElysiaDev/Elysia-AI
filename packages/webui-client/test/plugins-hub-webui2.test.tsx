@@ -425,8 +425,8 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     const modelSelect = (await screen.findByLabelText('选择对话模型')) as HTMLButtonElement
     selectStudioOption(modelSelect, MODEL_OPENAI_GPT41)
 
-    const capabilitiesButton = await screen.findByRole('button', { name: /工具 1.*技能 1/ })
-    fireEvent.click(capabilitiesButton)
+    const settingsButton = await screen.findByRole('button', { name: /会话配置 · 工具 1/ })
+    fireEvent.click(settingsButton)
     expect(screen.getByText('read_file')).toBeTruthy()
     expect(screen.getByText('daily-summary')).toBeTruthy()
     fireEvent.click(screen.getByLabelText('关闭'))

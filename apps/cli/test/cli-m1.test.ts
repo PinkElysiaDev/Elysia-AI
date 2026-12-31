@@ -83,9 +83,12 @@ const ADMIN_TOKEN_SECRET_REF = `\${secret:webui.admin_token}`
 const MISSING_SECRET_REF = `\${secret:missing.token}`
 const CUSTOM_PROD_SECRET = 'custom-prod-secret-9999'
 const CUSTOM_AGENT_MODEL = 'openai/gpt-5-mini'
+const HOT_RELOADED_AGENT_MODEL = 'anthropic/claude-haiku-4-5'
 const CUSTOM_MAX_STEPS = 12
 const CUSTOM_MAX_CONCURRENT = 3
 const CUSTOM_APPROVAL_TIMEOUT_MS = 45_000
+const NOOP_WRITE = (): void => {}
+const NOOP_LOG_DESTINATION = Object.freeze({ write: NOOP_WRITE })
 const TEST_BOT_CAPABILITIES: BotCapabilities = Object.freeze({
   streamingEdit: false,
   minEditIntervalMs: null,
@@ -255,6 +258,41 @@ async function createTempDir(): Promise<string> {
   const dirPath = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   createdTempDirs.push(dirPath)
   return dirPath
+}
+
+async function initDeployDir(parentDir: string, subDirName: string) {
+  const deployDir = path.join(parentDir, subDirName)
+  const initResult = await runInitCommand({
+    targetDir: deployDir,
+    writeStdout: NOOP_WRITE,
+    writeStderr: NOOP_WRITE,
+  })
+  expect(initResult.exitCode).toBe(ExitCode.OK)
+  return { deployDir, initResult }
+}
+
+function buildTestWorkerArgs(configPath: string): string[] {
+  return [
+    '--config',
+    configPath,
+    '--port',
+    String(EPHEMERAL_WEBUI_PORT),
+    '--audit-grace-ms',
+    String(ZERO_GRACE_MS),
+  ]
+}
+
+function spySystemNoticeBroadcast(
+  webui: { broadcast(topic: WsTopic, payload: unknown): number },
+  onNotice: (topic: WsTopic, payload: unknown) => void,
+): void {
+  const originalBroadcast = webui.broadcast.bind(webui)
+  vi.spyOn(webui, 'broadcast').mockImplementation((topic, payload) => {
+    if (topic === WsTopic.SYSTEM_NOTICE) {
+      onNotice(topic, payload)
+    }
+    return originalBroadcast(topic, payload)
+  })
 }
 
 function createOutputCapture(): CapturedCliOutput {
@@ -487,24 +525,22 @@ describe('CLI Exit Codes, Init Scaffold, Config Validate & Router', () => {
 describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct Run', () => {
   it('boots P0->P4 with 12-table migration, preserves live runtime.db across L1 reload, records config_revisions, and exits 0 on SIGINT', async () => {
     const tempRoot = await createTempDir()
-    const deployDir = path.join(tempRoot, 'worker-inproc')
-    const initResult = await runInitCommand({
-      targetDir: deployDir,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(initResult.exitCode).toBe(ExitCode.OK)
+    const { deployDir, initResult } = await initDeployDir(tempRoot, 'worker-inproc')
 
     const runtime = await startWorkerBootstrap({
       configPath: initResult.configPath,
       webuiPort: EPHEMERAL_WEBUI_PORT,
       auditGraceMs: ZERO_GRACE_MS,
-      logDestination: { write(): void {} },
+      logDestination: NOOP_LOG_DESTINATION,
     })
     let detachHandlers: (() => void) | undefined
 
     try {
       expect(runtime.db).toBeDefined()
+      const registeredToolNames = new Set(runtime.agent?.listTools().map((tool) => tool.name) ?? [])
+      for (const expectedTool of ['read', 'write', 'edit', 'glob', 'grep']) {
+        expect(registeredToolNames.has(expectedTool)).toBe(true)
+      }
       const initialDb = runtime.db
       const health = await initialDb?.healthCheck()
       expect(health?.isHealthy).toBe(true)
@@ -578,25 +614,11 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
   it('executes apps/cli/src/bootstrap.ts directly under Node 24 type-stripping, runs 12-table migration, and shuts down cleanly with exit code 0', async () => {
     const tempRoot = await createTempDir()
-    const deployDir = path.join(tempRoot, 'worker-node24')
-    const initResult = await runInitCommand({
-      targetDir: deployDir,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(initResult.exitCode).toBe(ExitCode.OK)
+    const { deployDir, initResult } = await initDeployDir(tempRoot, 'worker-node24')
 
     const child = spawn(
       process.execPath,
-      [
-        BOOTSTRAP_SCRIPT_PATH,
-        '--config',
-        initResult.configPath,
-        '--port',
-        String(EPHEMERAL_WEBUI_PORT),
-        '--audit-grace-ms',
-        String(ZERO_GRACE_MS),
-      ],
+      [BOOTSTRAP_SCRIPT_PATH, ...buildTestWorkerArgs(initResult.configPath)],
       {
         cwd: deployDir,
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -706,7 +728,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         configPath: pgConfigPath,
         webuiPort: EPHEMERAL_WEBUI_PORT,
         auditGraceMs: ZERO_GRACE_MS,
-        logDestination: { write(): void {} },
+        logDestination: NOOP_LOG_DESTINATION,
       }),
     ).rejects.toThrow(/数据库初始化失败/)
 
@@ -715,7 +737,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       webuiPort: EPHEMERAL_WEBUI_PORT,
       auditGraceMs: ZERO_GRACE_MS,
       isSafeMode: true,
-      logDestination: { write(): void {} },
+      logDestination: NOOP_LOG_DESTINATION,
     })
     try {
       expect(degradedRuntime.db).toBeUndefined()
@@ -731,13 +753,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
   it('wires kernel.redactor and snapshot.agent config into production AgentService and BotAgentFusionService', async () => {
     const tempRoot = await createTempDir()
-    const deployDir = path.join(tempRoot, 'worker-redactor-wiring')
-    const initResult = await runInitCommand({
-      targetDir: deployDir,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(initResult.exitCode).toBe(ExitCode.OK)
+    const { initResult } = await initDeployDir(tempRoot, 'worker-redactor-wiring')
 
     const rawConfig = await fs.readFile(initResult.configPath, 'utf8')
     const patchedConfig = rawConfig
@@ -796,7 +812,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         edits: [
           {
             path: ['entries', agentIndex, 'config', 'defaultModel'],
-            value: 'anthropic/claude-haiku-4-5',
+            value: HOT_RELOADED_AGENT_MODEL,
           },
         ],
       })
@@ -806,7 +822,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         botId: 'bot-prod',
         channelId: 'group-hot',
       })
-      expect(hotReloadedSession?.modelId).toBe('anthropic/claude-haiku-4-5')
+      expect(hotReloadedSession?.modelId).toBe(HOT_RELOADED_AGENT_MODEL)
 
       // Register a runtime custom secret directly on kernel.redactor (after L0 config.patch replaceAll).
       runtime.kernel.redactor.register(CUSTOM_PROD_SECRET)
@@ -1096,37 +1112,21 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
     expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount)
 
     // Verify runWorkerProcess cleans up all process error/signal listeners on exit.
-    const deployDir = path.join(tempRoot, 'worker-run-cleanup')
-    const initResult = await runInitCommand({
-      targetDir: deployDir,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(initResult.exitCode).toBe(ExitCode.OK)
+    const { deployDir, initResult } = await initDeployDir(tempRoot, 'worker-run-cleanup')
 
     const beforeSigint = process.listenerCount('SIGINT')
-    const workerExitCode = await runWorkerProcess(
-      [
-        '--config',
-        initResult.configPath,
-        '--port',
-        String(EPHEMERAL_WEBUI_PORT),
-        '--audit-grace-ms',
-        String(ZERO_GRACE_MS),
-      ],
-      {
-        cwd: deployDir,
-        logDestination: { write(): void {} },
-        writeStdout: () => {},
-        writeStderr: () => {},
-        onRuntimeReady() {
-          queueMicrotask(() => {
-            process.emit('SIGINT', 'SIGINT')
-          })
-          return undefined
-        },
+    const workerExitCode = await runWorkerProcess(buildTestWorkerArgs(initResult.configPath), {
+      cwd: deployDir,
+      logDestination: NOOP_LOG_DESTINATION,
+      writeStdout: NOOP_WRITE,
+      writeStderr: NOOP_WRITE,
+      onRuntimeReady() {
+        queueMicrotask(() => {
+          process.emit('SIGINT', 'SIGINT')
+        })
+        return undefined
       },
-    )
+    })
     expect(workerExitCode).toBe(ExitCode.OK)
     expect(process.listenerCount('SIGINT')).toBe(beforeSigint)
     expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount)
@@ -1134,37 +1134,27 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
     // Verify fatal unhandledRejection after ready redacts logs, shuts down, returns RUNTIME_CRASH (2), and cleans up.
     const fatalLogChunks: string[] = []
-    const fatalExitCode = await runWorkerProcess(
-      [
-        '--config',
-        initResult.configPath,
-        '--port',
-        String(EPHEMERAL_WEBUI_PORT),
-        '--audit-grace-ms',
-        String(ZERO_GRACE_MS),
-      ],
-      {
-        cwd: deployDir,
-        logDestination: {
-          write(chunk: string): void {
-            fatalLogChunks.push(chunk)
-          },
-        },
-        writeStdout: () => {},
-        writeStderr: () => {},
-        onRuntimeReady(liveRuntime) {
-          liveRuntime.kernel.redactor.register(CUSTOM_PROD_SECRET)
-          setTimeout(() => {
-            const currentListeners = process.listeners('unhandledRejection')
-            const guard = currentListeners[currentListeners.length - 1] as
-              | ((reason: unknown, promise: Promise<unknown>) => void)
-              | undefined
-            guard?.(new Error(`Fatal worker boom ${CUSTOM_PROD_SECRET}`), Promise.resolve())
-          }, 0)
-          return undefined
+    const fatalExitCode = await runWorkerProcess(buildTestWorkerArgs(initResult.configPath), {
+      cwd: deployDir,
+      logDestination: {
+        write(chunk: string): void {
+          fatalLogChunks.push(chunk)
         },
       },
-    )
+      writeStdout: NOOP_WRITE,
+      writeStderr: NOOP_WRITE,
+      onRuntimeReady(liveRuntime) {
+        liveRuntime.kernel.redactor.register(CUSTOM_PROD_SECRET)
+        setTimeout(() => {
+          const currentListeners = process.listeners('unhandledRejection')
+          const guard = currentListeners[currentListeners.length - 1] as
+            | ((reason: unknown, promise: Promise<unknown>) => void)
+            | undefined
+          guard?.(new Error(`Fatal worker boom ${CUSTOM_PROD_SECRET}`), Promise.resolve())
+        }, 0)
+        return undefined
+      },
+    })
     expect(fatalExitCode).toBe(ExitCode.RUNTIME_CRASH)
     const workerFatalLogs = fatalLogChunks.join('\n')
     expect(workerFatalLogs).not.toContain(CUSTOM_PROD_SECRET)
@@ -1176,13 +1166,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
   it('executes structured 6-step onDrain (system.notice, inbound pause, active turn abort) strictly BEFORE BUSINESS disposal on graceful shutdown and L2 reload', async () => {
     const tempRoot = await createTempDir()
-    const deployDir = path.join(tempRoot, 'worker-drain-order')
-    const initResult = await runInitCommand({
-      targetDir: deployDir,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(initResult.exitCode).toBe(ExitCode.OK)
+    const { deployDir, initResult } = await initDeployDir(tempRoot, 'worker-drain-order')
 
     const timeline: string[] = []
     const capturedNotices: Array<{ readonly topic: WsTopic; readonly payload: unknown }> = []
@@ -1192,7 +1176,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       configPath: initResult.configPath,
       webuiPort: EPHEMERAL_WEBUI_PORT,
       auditGraceMs: ZERO_GRACE_MS,
-      logDestination: { write(): void {} },
+      logDestination: NOOP_LOG_DESTINATION,
       async mountBusinessCore(kernel) {
         const sentinel = definePlugin({
           name: 'cli-drain-business-sentinel',
@@ -1262,16 +1246,10 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       const webui = runtime.webui
       expect(webui).toBeDefined()
       const seqBeforeNotice = webui?.wsGateway.getStats().currentSeq ?? 0
-      const originalBroadcast = webui?.broadcast.bind(webui)
-      vi.spyOn(webui as NonNullable<typeof webui>, 'broadcast').mockImplementation(
-        (topic, payload) => {
-          if (topic === WsTopic.SYSTEM_NOTICE) {
-            timeline.push('webui:system.notice')
-            capturedNotices.push({ topic, payload })
-          }
-          return originalBroadcast?.(topic, payload) ?? 0
-        },
-      )
+      spySystemNoticeBroadcast(webui as NonNullable<typeof webui>, (topic, payload) => {
+        timeline.push('webui:system.notice')
+        capturedNotices.push({ topic, payload })
+      })
 
       let isTurnSettledBeforeCustomDrain = false
       void turnHandle?.done.then(() => {
@@ -1303,17 +1281,17 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       expect(isTurnSettledBeforeCustomDrain).toBe(true)
       expect(inboundReachedCount).toBe(0)
 
-      const noticeIdx = timeline.indexOf('webui:system.notice')
-      const adapterStopIdx = timeline.indexOf('adapter:stop')
-      const turnAbortIdx = timeline.indexOf('agent:turn-aborted-signal')
-      const customDrainIdx = timeline.indexOf('custom:onDrain')
-      const businessDisposeIdx = timeline.indexOf('business:dispose')
+      const noticeIndex = timeline.indexOf('webui:system.notice')
+      const adapterStopIndex = timeline.indexOf('adapter:stop')
+      const turnAbortIndex = timeline.indexOf('agent:turn-aborted-signal')
+      const customDrainIndex = timeline.indexOf('custom:onDrain')
+      const businessDisposeIndex = timeline.indexOf('business:dispose')
 
-      expect(noticeIdx).toBeGreaterThanOrEqual(0)
-      expect(noticeIdx).toBeLessThan(adapterStopIdx)
-      expect(adapterStopIdx).toBeLessThan(turnAbortIdx)
-      expect(turnAbortIdx).toBeLessThan(customDrainIdx)
-      expect(customDrainIdx).toBeLessThan(businessDisposeIdx)
+      expect(noticeIndex).toBeGreaterThanOrEqual(0)
+      expect(noticeIndex).toBeLessThan(adapterStopIndex)
+      expect(adapterStopIndex).toBeLessThan(turnAbortIndex)
+      expect(turnAbortIndex).toBeLessThan(customDrainIndex)
+      expect(customDrainIndex).toBeLessThan(businessDisposeIndex)
     } finally {
       if (!runtime.kernel.isShuttingDown()) {
         await runtime.shutdown()
@@ -1323,48 +1301,34 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
     // Verify L2 controlled reload broadcasts system.notice with kind='restarting' before BUSINESS teardown.
     const reloadTimeline: string[] = []
     const reloadNotices: unknown[] = []
-    const reloadExitCode = await runWorkerProcess(
-      [
-        '--config',
-        initResult.configPath,
-        '--port',
-        String(EPHEMERAL_WEBUI_PORT),
-        '--audit-grace-ms',
-        String(ZERO_GRACE_MS),
-      ],
-      {
-        cwd: deployDir,
-        logDestination: { write(): void {} },
-        writeStdout: () => {},
-        writeStderr: () => {},
-        onRuntimeReady(liveRuntime, triggerControlledReload) {
-          const webui = liveRuntime.webui
-          if (webui !== undefined) {
-            const orig = webui.broadcast.bind(webui)
-            vi.spyOn(webui, 'broadcast').mockImplementation((topic, payload) => {
-              if (topic === WsTopic.SYSTEM_NOTICE) {
-                reloadTimeline.push('webui:system.notice')
-                reloadNotices.push(payload)
-              }
-              return orig(topic, payload)
+    const reloadExitCode = await runWorkerProcess(buildTestWorkerArgs(initResult.configPath), {
+      cwd: deployDir,
+      logDestination: NOOP_LOG_DESTINATION,
+      writeStdout: NOOP_WRITE,
+      writeStderr: NOOP_WRITE,
+      onRuntimeReady(liveRuntime, triggerControlledReload) {
+        const webui = liveRuntime.webui
+        if (webui !== undefined) {
+          spySystemNoticeBroadcast(webui, (_topic, payload) => {
+            reloadTimeline.push('webui:system.notice')
+            reloadNotices.push(payload)
+          })
+        }
+        const businessSentinel = definePlugin({
+          name: 'cli-l2-reload-business-sentinel',
+          apply(ctx) {
+            ctx.effect(() => () => {
+              reloadTimeline.push('business:dispose')
             })
-          }
-          const bizSentinel = definePlugin({
-            name: 'cli-l2-reload-business-sentinel',
-            apply(ctx) {
-              ctx.effect(() => () => {
-                reloadTimeline.push('business:dispose')
-              })
-            },
-          })
-          liveRuntime.kernel.mountRootChild(RootChildGroup.BUSINESS, bizSentinel)
-          queueMicrotask(() => {
-            void triggerControlledReload('L2 config reload test')
-          })
-          return undefined
-        },
+          },
+        })
+        liveRuntime.kernel.mountRootChild(RootChildGroup.BUSINESS, businessSentinel)
+        queueMicrotask(() => {
+          void triggerControlledReload('L2 config reload test')
+        })
+        return undefined
       },
-    )
+    })
 
     expect(reloadExitCode).toBe(ExitCode.CONTROLLED_RELOAD)
     expect(reloadNotices).toHaveLength(1)
@@ -1379,43 +1343,29 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
     // Verify WebuiService.requestL2Restart hook wired by CLI bootstrap triggers controlled reload (exit 51).
     const rpcRestartNotices: unknown[] = []
-    let rpcRestartAccepted = false
-    const rpcReloadExitCode = await runWorkerProcess(
-      [
-        '--config',
-        initResult.configPath,
-        '--port',
-        String(EPHEMERAL_WEBUI_PORT),
-        '--audit-grace-ms',
-        String(ZERO_GRACE_MS),
-      ],
-      {
-        cwd: deployDir,
-        logDestination: { write(): void {} },
-        writeStdout: () => {},
-        writeStderr: () => {},
-        onRuntimeReady(liveRuntime) {
-          const webui = liveRuntime.webui
-          if (webui !== undefined) {
-            const orig = webui.broadcast.bind(webui)
-            vi.spyOn(webui, 'broadcast').mockImplementation((topic, payload) => {
-              if (topic === WsTopic.SYSTEM_NOTICE) {
-                rpcRestartNotices.push(payload)
-              }
-              return orig(topic, payload)
+    let isRpcRestartAccepted = false
+    const rpcReloadExitCode = await runWorkerProcess(buildTestWorkerArgs(initResult.configPath), {
+      cwd: deployDir,
+      logDestination: NOOP_LOG_DESTINATION,
+      writeStdout: NOOP_WRITE,
+      writeStderr: NOOP_WRITE,
+      onRuntimeReady(liveRuntime) {
+        const webui = liveRuntime.webui
+        if (webui !== undefined) {
+          spySystemNoticeBroadcast(webui, (_topic, payload) => {
+            rpcRestartNotices.push(payload)
+          })
+          queueMicrotask(() => {
+            void webui.requestL2Restart('webui owner requested L2 restart').then((isAccepted) => {
+              isRpcRestartAccepted = isAccepted
             })
-            queueMicrotask(() => {
-              void webui.requestL2Restart('webui owner requested L2 restart').then((accepted) => {
-                rpcRestartAccepted = accepted
-              })
-            })
-          }
-          return undefined
-        },
+          })
+        }
+        return undefined
       },
-    )
+    })
 
-    expect(rpcRestartAccepted).toBe(true)
+    expect(isRpcRestartAccepted).toBe(true)
     expect(rpcReloadExitCode).toBe(ExitCode.CONTROLLED_RELOAD)
     expect(rpcRestartNotices).toHaveLength(1)
     expect(rpcRestartNotices[0]).toMatchObject({

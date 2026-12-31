@@ -48,10 +48,21 @@ const SAMPLE_PNG_BASE64 = 'iVBORw0KGgo='
 const MODEL_SELECT_LABEL = '选择对话模型'
 const COMPOSER_INPUT_LABEL = '对话输入框'
 const SEND_BUTTON_LABEL = '发送'
-const TUNING_OPEN_BTN_TEST_ID = 'agent-tuning-open-btn'
-const TUNING_DRAWER_TEST_ID = 'agent-tuning-drawer'
-const CAPABILITIES_OPEN_BTN_TEST_ID = 'agent-capabilities-open-btn'
-const CAPABILITIES_DRAWER_TEST_ID = 'agent-capabilities-drawer'
+const SESSION_SETTINGS_BTN_TEST_ID = 'agent-session-settings-btn'
+const SESSION_SETTINGS_DRAWER_TEST_ID = 'agent-session-settings-drawer'
+const WORKING_DIR_INPUT_TEST_ID = 'session-working-directory-input'
+const SYSTEM_PROMPT_INPUT_TEST_ID = 'session-system-prompt-input'
+const ARCHIVED_TOGGLE_TEST_ID = 'agent-archived-toggle'
+const ARCHIVED_LIST_TEST_ID = 'agent-archived-list'
+const ARCHIVED_BANNER_TEST_ID = 'agent-archived-readonly-banner'
+const UNARCHIVE_BTN_TEST_ID = 'agent-unarchive-session-btn'
+const DELETE_BTN_TEST_ID = 'agent-delete-session-btn'
+const CONFIRM_DELETE_BTN_TEST_ID = 'agent-confirm-delete-session-btn'
+const PLAN_DETAIL_PANE_TEST_ID = 'agent-plan-detail-pane'
+const PLAN_PANE_EXECUTE_BTN_TEST_ID = 'plan-pane-execute-btn'
+const PLAN_PANE_EXECUTED_BADGE_TEST_ID = 'plan-pane-executed-badge'
+const PLAN_CARD_TEST_ID = 'agent-plan-card'
+const PLAN_EXECUTED_BADGE_TEST_ID = 'agent-plan-executed-badge'
 const COMPOSER_DOCK_TEST_ID = 'agent-composer-dock'
 const COMPOSER_ATTACH_BTN_TEST_ID = 'agent-composer-attach-btn'
 const COMPOSER_OPEN_TUNING_BTN_TEST_ID = 'composer-open-tuning-btn'
@@ -66,6 +77,8 @@ const LOAD_EARLIER_BTN_TEST_ID = 'agent-load-earlier-btn'
 const APPROVAL_ARGS_SLIDE_OVER_TEST_ID = 'approval-args-slide-over'
 const MENTION_MENU_TEST_ID = 'agent-composer-mention-menu'
 const SLASH_MENU_TEST_ID = 'agent-composer-slash-menu'
+const STREAMING_DRAFT_MULTI_TEST_ID = 'agent-streaming-draft-turn-multi'
+const PLAN_EXECUTED_LABEL = '✓ 已执行'
 
 const SAMPLE_TOOLS = [
   { name: 'read_file', description: '读取文件', riskLevel: 'low' },
@@ -189,25 +202,38 @@ afterEach(() => {
     streamingDraftsBySession: {},
     isAgentCompanionOpen: false,
     agentCompanionSessionId: null,
+    activePlanSelection: null,
+    activeChatPlanSnapshot: null,
     isInspectorOpen: false,
     inspectorRecord: null,
   })
   vi.restoreAllMocks()
 })
 
-function renderWorkspace(element: JSX.Element): void {
-  const queryClient = new QueryClient({
+function createNoRetryQueryClient(): QueryClient {
+  return new QueryClient({
     defaultOptions: {
       queries: { retry: false },
       mutations: { retry: false },
     },
   })
+}
+
+function renderWorkspace(element: JSX.Element): void {
+  const queryClient = createNoRetryQueryClient()
   render(
     <QueryClientProvider client={queryClient}>
       {element}
       <StudioToaster />
     </QueryClientProvider>,
   )
+}
+
+function ensureSessionHistoryRailOpen(): void {
+  const historyOpenButton = screen.queryByRole('button', { name: '会话历史' })
+  if (historyOpenButton?.getAttribute('aria-pressed') === 'false') {
+    fireEvent.click(historyOpenButton)
+  }
 }
 
 async function expectSelectedModel(modelId: string): Promise<void> {
@@ -235,6 +261,9 @@ interface RecordedCalls {
   readonly submitMessage: BuiltinRpcContractMap['agent/submitMessage']['input'][]
   readonly setDefaultModel: BuiltinRpcContractMap['llm/setDefaultModel']['input'][]
   readonly archiveSession: BuiltinRpcContractMap['agent/archiveSession']['input'][]
+  readonly unarchiveSession: BuiltinRpcContractMap['agent/unarchiveSession']['input'][]
+  readonly deleteSession: BuiltinRpcContractMap['agent/deleteSession']['input'][]
+  readonly executePlan: BuiltinRpcContractMap['agent/executePlan']['input'][]
   readonly forkSession: BuiltinRpcContractMap['agent/forkSession']['input'][]
   readonly resolveApproval: BuiltinRpcContractMap['approvals/resolve']['input'][]
 }
@@ -247,7 +276,11 @@ interface HarnessConfig {
   readonly approvals: readonly ControlPlaneApprovalItem[]
 }
 
-function dispatchMockQueryRpc(rpcKey: BuiltinRpcKey, config: HarnessConfig): unknown | undefined {
+function dispatchMockQueryRpc(
+  rpcKey: BuiltinRpcKey,
+  config: HarnessConfig,
+  input?: unknown,
+): unknown | undefined {
   if (rpcKey === 'llm/listModels') {
     return {
       defaultModel: config.defaultModel,
@@ -259,10 +292,24 @@ function dispatchMockQueryRpc(rpcKey: BuiltinRpcKey, config: HarnessConfig): unk
   }
   if (rpcKey === 'agent/listTools') return { items: SAMPLE_TOOLS }
   if (rpcKey === 'agent/listSkills') return { items: SAMPLE_SKILLS }
-  if (rpcKey === 'agent/listSessions') return { items: config.sessions, nextCursor: null }
+  if (rpcKey === 'agent/listSessions') {
+    const query = (input ?? {}) as { readonly status?: string; readonly includeArchived?: boolean }
+    const filtered =
+      query.status === 'archived'
+        ? config.sessions.filter((session) => session.status === 'archived')
+        : query.includeArchived
+          ? config.sessions
+          : config.sessions.filter((session) => session.status !== 'archived')
+    return { items: filtered, nextCursor: null }
+  }
   if (rpcKey === 'agent/getThread') {
+    const threadInput = (input ?? {}) as { readonly sessionId?: string }
+    const matchedSession =
+      config.sessions.find((session) => session.id === threadInput.sessionId) ??
+      config.sessions[0] ??
+      SAMPLE_SESSION
     return {
-      session: config.sessions[0] ?? SAMPLE_SESSION,
+      session: matchedSession,
       events: config.events,
       nextCursor: null,
     }
@@ -299,6 +346,26 @@ function dispatchMockMutationRpc(
     calls.archiveSession.push(archiveInput)
     return { sessionId: archiveInput.sessionId, isArchived: true }
   }
+  if (rpcKey === 'agent/unarchiveSession') {
+    const unarchiveInput = input as BuiltinRpcContractMap['agent/unarchiveSession']['input']
+    calls.unarchiveSession.push(unarchiveInput)
+    return { sessionId: unarchiveInput.sessionId, isUnarchived: true }
+  }
+  if (rpcKey === 'agent/deleteSession') {
+    const deleteInput = input as BuiltinRpcContractMap['agent/deleteSession']['input']
+    calls.deleteSession.push(deleteInput)
+    return { sessionId: deleteInput.sessionId, isDeleted: true }
+  }
+  if (rpcKey === 'agent/executePlan') {
+    const executePlanInput = input as BuiltinRpcContractMap['agent/executePlan']['input']
+    calls.executePlan.push(executePlanInput)
+    return {
+      sessionId: executePlanInput.sessionId,
+      planId: executePlanInput.planId,
+      turnId: NEW_TURN_ID,
+      isQueued: false,
+    }
+  }
   if (rpcKey === 'agent/forkSession') {
     const forkInput = input as BuiltinRpcContractMap['agent/forkSession']['input']
     calls.forkSession.push(forkInput)
@@ -322,6 +389,9 @@ function createEmptyRecordedCalls(): RecordedCalls {
     submitMessage: [],
     setDefaultModel: [],
     archiveSession: [],
+    unarchiveSession: [],
+    deleteSession: [],
+    executePlan: [],
     forkSession: [],
     resolveApproval: [],
   }
@@ -348,7 +418,7 @@ function createHarness(options?: {
       rpcKey: K,
       input: BuiltinRpcContractMap[K]['input'],
     ): Promise<BuiltinRpcContractMap[K]['output']> {
-      const queryResult = dispatchMockQueryRpc(rpcKey, config)
+      const queryResult = dispatchMockQueryRpc(rpcKey, config, input)
       if (queryResult !== undefined) return queryResult as BuiltinRpcContractMap[K]['output']
 
       const mutationResult = dispatchMockMutationRpc(rpcKey, input, calls)
@@ -377,40 +447,42 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     })
   })
 
-  it('forwards full session tuning overrides from AgentTuningDrawer and calls llm/setDefaultModel', async () => {
+  it('forwards session-scoped settings from unified AgentSessionSettingsDrawer without duplicated composer controls', async () => {
     const { rpcClient, calls } = createHarness({ defaultModel: STALE_DEFAULT_MODEL })
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
     await expectSelectedModel(MOYUU_HYDROGEN_MODEL)
 
-    fireEvent.click(screen.getByTestId(TUNING_OPEN_BTN_TEST_ID))
-    const drawer = await screen.findByTestId(TUNING_DRAWER_TEST_ID)
-    expect(screen.queryByTestId(CAPABILITIES_DRAWER_TEST_ID)).toBeNull()
+    fireEvent.click(screen.getByTestId(SESSION_SETTINGS_BTN_TEST_ID))
+    const drawer = await screen.findByTestId(SESSION_SETTINGS_DRAWER_TEST_ID)
 
-    fireEvent.click(within(drawer).getByRole('button', { name: '设为全局默认模型' }))
-    await waitFor(() => expect(calls.setDefaultModel).toEqual([{ modelId: MOYUU_HYDROGEN_MODEL }]))
+    // Duplicated composer controls MUST NOT live inside the unified session settings drawer.
+    expect(within(drawer).queryByLabelText(MODEL_SELECT_LABEL)).toBeNull()
+    expect(within(drawer).queryByRole('button', { name: '设为全局默认模型' })).toBeNull()
+    expect(within(drawer).queryByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID)).toBeNull()
+    expect(within(drawer).queryByTestId(COMPOSER_APPROVAL_SELECT_TEST_ID)).toBeNull()
+    expect(within(drawer).queryByLabelText('选择智能体角色')).toBeNull()
+    expect(within(drawer).queryByText('思考强度')).toBeNull()
 
-    fireEvent.change(within(drawer).getByLabelText('会话系统提示词'), {
+    // Session-scoped controls inside the unified drawer remain fully functional.
+    expect(drawer.textContent).toContain(SAMPLE_SKILL_PATH)
+    fireEvent.change(within(drawer).getByTestId(WORKING_DIR_INPUT_TEST_ID), {
+      target: { value: 'D:\\Projects\\Workspace' },
+    })
+    fireEvent.change(within(drawer).getByTestId(SYSTEM_PROMPT_INPUT_TEST_ID), {
       target: { value: '保持简洁并给出代码示例' },
     })
-    fireEvent.click(within(drawer).getByRole('button', { name: '高' }))
     fireEvent.click(within(drawer).getByRole('button', { name: '自定义' }))
     fireEvent.change(within(drawer).getByLabelText('采样温度滑块'), { target: { value: '0.3' } })
     fireEvent.change(within(drawer).getByLabelText('最大输出 Token'), {
       target: { value: '4096' },
     })
-    fireEvent.change(within(drawer).getByLabelText('单轮最大工具步数'), {
+    fireEvent.change(within(drawer).getByLabelText('单轮最大步数'), {
       target: { value: '12' },
     })
+    fireEvent.click(within(drawer).getByRole('switch', { name: '工具开关 web.fetch' }))
+    fireEvent.click(within(drawer).getByRole('switch', { name: '启用会话长期记忆' }))
     fireEvent.click(within(drawer).getByLabelText('关闭'))
-
-    fireEvent.click(screen.getByTestId(CAPABILITIES_OPEN_BTN_TEST_ID))
-    const capabilitiesDrawer = await screen.findByTestId(CAPABILITIES_DRAWER_TEST_ID)
-    expect(screen.queryByTestId(TUNING_DRAWER_TEST_ID)).toBeNull()
-    expect(capabilitiesDrawer.textContent).toContain(SAMPLE_SKILL_PATH)
-    fireEvent.click(within(capabilitiesDrawer).getByRole('switch', { name: '工具开关 web.fetch' }))
-    fireEvent.click(within(capabilitiesDrawer).getByRole('switch', { name: '启用会话长期记忆' }))
-    fireEvent.click(within(capabilitiesDrawer).getByLabelText('关闭'))
 
     submitComposerText('测试调优参数')
 
@@ -418,8 +490,8 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     expect(calls.submitMessage[0]).toEqual({
       text: '测试调优参数',
       modelId: MOYUU_HYDROGEN_MODEL,
+      workingDirectory: 'D:\\Projects\\Workspace',
       systemPrompt: '保持简洁并给出代码示例',
-      reasoningEffort: 'high',
       temperature: 0.3,
       maxOutputTokens: 4096,
       maxSteps: 12,
@@ -500,10 +572,7 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     )
 
     // Session rail archive action
-    const historyOpenButton = screen.queryByRole('button', { name: '会话历史' })
-    if (historyOpenButton?.getAttribute('aria-pressed') === 'false') {
-      fireEvent.click(historyOpenButton)
-    }
+    ensureSessionHistoryRailOpen()
     const archiveButton = await screen.findByRole('button', { name: /归档会话/ })
     fireEvent.click(archiveButton)
     await waitFor(() => expect(calls.archiveSession).toEqual([{ sessionId: ACTIVE_SESSION_ID }]))
@@ -625,9 +694,9 @@ describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
       limit: THREAD_PAGE_LIMIT,
     })
 
-    const loadEarlierBtn = screen.getByTestId(LOAD_EARLIER_BTN_TEST_ID)
-    expect(loadEarlierBtn.textContent).toBe('加载更早消息')
-    fireEvent.click(loadEarlierBtn)
+    const loadEarlierButton = screen.getByTestId(LOAD_EARLIER_BTN_TEST_ID)
+    expect(loadEarlierButton.textContent).toBe('加载更早消息')
+    fireEvent.click(loadEarlierButton)
 
     expect(await screen.findByText('最早提问')).toBeTruthy()
     expect(getThreadCalls[1]).toEqual({
@@ -694,8 +763,8 @@ describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
       <AgentWorkspacePage rpcClient={rpcClient} initialSessionId={ACTIVE_SESSION_ID} />,
     )
 
-    expect(await screen.findByTestId('agent-streaming-draft-turn-multi')).toBeTruthy()
-    expect(screen.getByTestId('agent-streaming-draft-turn-multi').textContent).toContain(
+    expect(await screen.findByTestId(STREAMING_DRAFT_MULTI_TEST_ID)).toBeTruthy()
+    expect(screen.getByTestId(STREAMING_DRAFT_MULTI_TEST_ID).textContent).toContain(
       '第二步正在生成回答',
     )
     expect(screen.getByRole('button', { name: '停止' })).toBeTruthy()
@@ -899,24 +968,144 @@ function createCompanionAppRpcClient(
   } as unknown as ControlPlaneRpcClient
 }
 
-describe('Agent companion pane, default model label, attachments, and mention/slash menus', () => {
-  it('disables default model button as 已设为全局默认模型 without badge when matching configuredDefaultModel', async () => {
-    const { rpcClient } = createHarness({
+function createStatefulArchiveRpcClient(
+  initialSessions: readonly ControlPlaneAgentSessionSummary[],
+  calls: RecordedCalls,
+): ControlPlaneRpcClient {
+  let sessionList = [...initialSessions]
+  return {
+    async call<K extends BuiltinRpcKey>(
+      rpcKey: K,
+      input: BuiltinRpcContractMap[K]['input'],
+    ): Promise<BuiltinRpcContractMap[K]['output']> {
+      if (rpcKey === 'agent/archiveSession') {
+        const archiveInput = input as BuiltinRpcContractMap['agent/archiveSession']['input']
+        calls.archiveSession.push(archiveInput)
+        sessionList = sessionList.map((item) =>
+          item.id === archiveInput.sessionId ? { ...item, status: 'archived' } : item,
+        )
+        return {
+          sessionId: archiveInput.sessionId,
+          isArchived: true,
+        } as BuiltinRpcContractMap[K]['output']
+      }
+      if (rpcKey === 'agent/unarchiveSession') {
+        const unarchiveInput = input as BuiltinRpcContractMap['agent/unarchiveSession']['input']
+        calls.unarchiveSession.push(unarchiveInput)
+        sessionList = sessionList.map((item) =>
+          item.id === unarchiveInput.sessionId ? { ...item, status: 'idle' } : item,
+        )
+        return {
+          sessionId: unarchiveInput.sessionId,
+          isUnarchived: true,
+        } as BuiltinRpcContractMap[K]['output']
+      }
+      if (rpcKey === 'agent/deleteSession') {
+        const deleteInput = input as BuiltinRpcContractMap['agent/deleteSession']['input']
+        calls.deleteSession.push(deleteInput)
+        sessionList = sessionList.filter((item) => item.id !== deleteInput.sessionId)
+        return {
+          sessionId: deleteInput.sessionId,
+          isDeleted: true,
+        } as BuiltinRpcContractMap[K]['output']
+      }
+      const queryResult = dispatchMockQueryRpc(
+        rpcKey,
+        {
+          defaultModel: MOYUU_HYDROGEN_MODEL,
+          sessions: sessionList,
+          events: SAMPLE_EVENTS,
+          approvals: [],
+        },
+        input,
+      )
+      if (queryResult !== undefined) return queryResult as BuiltinRpcContractMap[K]['output']
+      throw new Error(`Unexpected RPC call: ${rpcKey}`)
+    },
+  } as unknown as ControlPlaneRpcClient
+}
+
+async function renderAppWithMockWs(options: {
+  readonly route: string
+  readonly rpcClient: ControlPlaneRpcClient
+}): Promise<ReturnType<typeof createMockWsSocket>> {
+  const mockWs = createMockWsSocket()
+  const queryClient = createNoRetryQueryClient()
+  window.history.replaceState(null, '', options.route)
+  render(
+    <App
+      rpcClient={options.rpcClient}
+      queryClient={queryClient}
+      wsOptions={{ url: TEST_WS_URL, socketFactory: () => mockWs.socket }}
+    />,
+  )
+  await waitFor(() => expect(mockWs.socket.onopen).toBeTruthy())
+  act(() => mockWs.emitOpen())
+  return mockWs
+}
+
+describe('Agent companion pane, archive lifecycle, attachments, and mention/slash menus', () => {
+  it('closes the full archive -> unarchive -> two-step delete lifecycle and locks direct-opened archived sessions', async () => {
+    const calls = createEmptyRecordedCalls()
+    const onSessionChange = vi.fn()
+    const rpcClient = createStatefulArchiveRpcClient(
+      [{ ...SAMPLE_SESSION, id: ACTIVE_SESSION_ID, status: 'active' }],
+      calls,
+    )
+
+    renderWorkspace(
+      <AgentWorkspacePage
+        rpcClient={rpcClient}
+        initialSessionId={ACTIVE_SESSION_ID}
+        onSessionChange={onSessionChange}
+      />,
+    )
+
+    ensureSessionHistoryRailOpen()
+
+    // Archiving active session evicts to blank draft and moves session under 已归档会话.
+    fireEvent.click(await screen.findByRole('button', { name: /归档会话/ }))
+    await waitFor(() => expect(calls.archiveSession).toEqual([{ sessionId: ACTIVE_SESSION_ID }]))
+    expect(onSessionChange).toHaveBeenCalledWith(undefined)
+
+    const archivedToggle = await screen.findByTestId(ARCHIVED_TOGGLE_TEST_ID)
+    expect(archivedToggle.textContent).toContain('已归档会话')
+    fireEvent.click(archivedToggle)
+    expect(await screen.findByTestId(ARCHIVED_LIST_TEST_ID)).toBeTruthy()
+
+    // Clicking unarchive calls agent/unarchiveSession and reopens the session.
+    fireEvent.click(screen.getByTestId(UNARCHIVE_BTN_TEST_ID))
+    await waitFor(() => expect(calls.unarchiveSession).toEqual([{ sessionId: ACTIVE_SESSION_ID }]))
+    expect(onSessionChange).toHaveBeenCalledWith(ACTIVE_SESSION_ID)
+
+    // Archive again, then perform two-step delete.
+    fireEvent.click(await screen.findByRole('button', { name: /归档会话/ }))
+    await waitFor(() => expect(calls.archiveSession).toHaveLength(2))
+    const reArchivedToggle = await screen.findByTestId(ARCHIVED_TOGGLE_TEST_ID)
+    if (reArchivedToggle.getAttribute('aria-expanded') === 'false') {
+      fireEvent.click(reArchivedToggle)
+    }
+    fireEvent.click(await screen.findByTestId(DELETE_BTN_TEST_ID))
+    expect(calls.deleteSession).toHaveLength(0)
+    fireEvent.click(await screen.findByTestId(CONFIRM_DELETE_BTN_TEST_ID))
+    await waitFor(() => expect(calls.deleteSession).toEqual([{ sessionId: ACTIVE_SESSION_ID }]))
+
+    cleanup()
+
+    // Direct-opening an archived session displays the read-only banner and hides the composer.
+    const archivedHarness = createHarness({
       defaultModel: MOYUU_HYDROGEN_MODEL,
-      configuredDefaultModel: MOYUU_HYDROGEN_MODEL,
+      sessions: [{ ...SAMPLE_SESSION, id: ACTIVE_SESSION_ID, status: 'archived' }],
+      events: SAMPLE_EVENTS,
     })
-    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
-
-    await expectSelectedModel(MOYUU_HYDROGEN_MODEL)
-
-    fireEvent.click(screen.getByTestId(TUNING_OPEN_BTN_TEST_ID))
-    const drawer = await screen.findByTestId(TUNING_DRAWER_TEST_ID)
-
-    expect(within(drawer).queryByText('当前已是全局默认')).toBeNull()
-    const defaultButton = within(drawer).getByRole('button', {
-      name: '已设为全局默认模型',
-    }) as HTMLButtonElement
-    expect(defaultButton.disabled).toBe(true)
+    renderWorkspace(
+      <AgentWorkspacePage
+        rpcClient={archivedHarness.rpcClient}
+        initialSessionId={ACTIVE_SESSION_ID}
+      />,
+    )
+    expect(await screen.findByTestId(ARCHIVED_BANNER_TEST_ID)).toBeTruthy()
+    expect(screen.queryByTestId(COMPOSER_DOCK_TEST_ID)).toBeNull()
   })
 
   it('pastes an image attachment, sends it with empty text, and renders it in AgentMessageTimeline', async () => {
@@ -990,24 +1179,12 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
 
   it('opens AgentCompanionPane on plugin workbench, attaches @当前页面 chip, subscribes agent.turnDelta, and streams live', async () => {
     const rpcClient = createCompanionAppRpcClient()
-    const mockWs = createMockWsSocket()
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    const mockWs = await renderAppWithMockWs({
+      route: `/plugin/${encodeURIComponent(SAMPLE_PLUGIN_PACKAGE)}`,
+      rpcClient,
     })
 
-    window.history.replaceState(null, '', `/plugin/${encodeURIComponent(SAMPLE_PLUGIN_PACKAGE)}`)
-
-    render(
-      <App
-        rpcClient={rpcClient}
-        queryClient={queryClient}
-        wsOptions={{ url: TEST_WS_URL, socketFactory: () => mockWs.socket }}
-      />,
-    )
-
     const toggleButton = await screen.findByTestId(TOPBAR_COMPANION_BTN_TEST_ID)
-    await waitFor(() => expect(mockWs.socket.onopen).toBeTruthy())
-    act(() => mockWs.emitOpen())
 
     fireEvent.click(toggleButton)
     const companionPane = await screen.findByTestId(COMPANION_PANE_TEST_ID)
@@ -1083,7 +1260,60 @@ describe('AgentComposerDock seamless capsule & execution/approval modes', () => 
     })
   })
 
-  it('submits plan mode via toggle or /plan prefix, renders 规划 badge and 批准并执行计划, and executes back in default mode', async () => {
+  it('auto-opens PlanDetailPane on live exit_plan_mode on /chat and locks both card and pane after single-use executePlan', async () => {
+    const calls = createEmptyRecordedCalls()
+    const rpcClient = createCompanionAppRpcClient(calls)
+    await renderAppWithMockWs({
+      route: `/chat?session=${COMPANION_SESSION_ID}`,
+      rpcClient,
+    })
+    await screen.findByTestId(COMPOSER_DOCK_TEST_ID)
+
+    act(() => {
+      useStudioStore.getState().appendAgentStreamBatch([
+        {
+          seq: 11,
+          sessionId: COMPANION_SESSION_ID,
+          turnId: 'turn-live-plan',
+          stepId: 'step-1',
+          type: 'plan.submitted',
+          payload: {
+            planId: 'plan-live-1',
+            title: '实时实施计划',
+            plan: '## 步骤\n1. 修改代码\n2. 运行测试',
+          },
+          timestamp: FIXED_TIME_MS + 100,
+        },
+      ])
+    })
+
+    const detailPane = await screen.findByTestId(PLAN_DETAIL_PANE_TEST_ID)
+    expect(detailPane.textContent).toContain('实时实施计划')
+    expect(detailPane.textContent).toContain('修改代码')
+    expect(await screen.findByTestId(PLAN_CARD_TEST_ID)).toBeTruthy()
+
+    const paneExecuteButton = screen.getByTestId(PLAN_PANE_EXECUTE_BTN_TEST_ID)
+    fireEvent.click(paneExecuteButton)
+
+    await waitFor(() => expect(calls.executePlan).toHaveLength(1))
+    expect(calls.executePlan[0]).toMatchObject({
+      sessionId: COMPANION_SESSION_ID,
+      planId: 'plan-live-1',
+    })
+
+    // Both inline card and side pane lock immediately to ✓ 已执行 with no executable button left.
+    expect(await screen.findByTestId(PLAN_PANE_EXECUTED_BADGE_TEST_ID)).toBeTruthy()
+    expect(screen.getByTestId(PLAN_PANE_EXECUTED_BADGE_TEST_ID).textContent).toContain(
+      PLAN_EXECUTED_LABEL,
+    )
+    expect(screen.getByTestId(PLAN_EXECUTED_BADGE_TEST_ID).textContent).toContain(
+      PLAN_EXECUTED_LABEL,
+    )
+    expect(screen.queryByTestId(PLAN_PANE_EXECUTE_BTN_TEST_ID)).toBeNull()
+    expect(screen.queryByTestId(EXECUTE_PLAN_BTN_TEST_ID)).toBeNull()
+  })
+
+  it('submits plan mode via toggle or /plan prefix without rendering a 规划 badge on user bubbles', async () => {
     const planEvents: readonly ControlPlaneAgentEventItem[] = [
       {
         seq: 1,
@@ -1117,10 +1347,10 @@ describe('AgentComposerDock seamless capsule & execution/approval modes', () => 
       <AgentWorkspacePage rpcClient={rpcClient} initialSessionId={ACTIVE_SESSION_ID} />,
     )
 
-    // Existing plan turn shows 规划 badge and one-click execute action button.
-    const executeButton = await screen.findByTestId(EXECUTE_PLAN_BTN_TEST_ID)
-    expect(executeButton.textContent).toContain('批准并执行计划')
-    expect(screen.getAllByText('规划').length).toBeGreaterThanOrEqual(2)
+    // Plan-mode user message bubble MUST NOT render a "规划" badge above the message text.
+    const userMessageText = await screen.findByText('设计迁移方案')
+    const userBubbleContainer = userMessageText.closest('div')?.parentElement
+    expect(userBubbleContainer?.textContent).not.toContain('规划')
 
     // Toggle button activates plan mode and submits executionMode: 'plan'.
     const planToggle = screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID)
@@ -1147,20 +1377,6 @@ describe('AgentComposerDock seamless capsule & execution/approval modes', () => 
     })
     expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID).getAttribute('aria-pressed')).toBe(
       'true',
-    )
-
-    // Clicking 批准并执行计划 restores default mode and sends execution prompt without executionMode: 'plan'.
-    fireEvent.click(screen.getByTestId(EXECUTE_PLAN_BTN_TEST_ID))
-    await waitFor(() => expect(calls.submitMessage).toHaveLength(3))
-    expect(calls.submitMessage[2]).toMatchObject({
-      sessionId: ACTIVE_SESSION_ID,
-      text: '请按照上述计划逐步执行。',
-    })
-    expect(
-      (calls.submitMessage[2] as { readonly executionMode?: string }).executionMode,
-    ).toBeUndefined()
-    expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID).getAttribute('aria-pressed')).toBe(
-      'false',
     )
   })
 })

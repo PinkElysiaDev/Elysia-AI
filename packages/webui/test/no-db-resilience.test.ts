@@ -33,9 +33,15 @@ const EPHEMERAL_PORT = 0
 const CONCURRENT_WS_CLIENT_COUNT = 3
 const FRAME_WAIT_TIMEOUT_MS = 3_000
 const APPROVAL_TTL_MS = 60_000
+const WS_HEARTBEAT_MS = 60_000
+const TEMP_DIR_PREFIX = 'elysia-webui-nodb-'
+const RM_MAX_RETRIES = 5
+const RM_RETRY_DELAY_MS = 50
 const APPROVAL_CONFLICT_ERROR_CODE = 'APPROVAL_CONFLICT'
 const MOCK_APPROVAL_JUSTIFICATION = 'High-risk shell execution requires operator sign-off'
 const HTTP_STATUS_OK = 200
+const HTTP_STATUS_FORBIDDEN = 403
+const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const SAMPLE_DB_APPROVAL_ROWS: readonly Readonly<Record<string, unknown>>[] = [
@@ -75,9 +81,9 @@ const activeCleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   while (activeCleanups.length > 0) {
-    const fn = activeCleanups.pop()
+    const cleanupTask = activeCleanups.pop()
     try {
-      await fn?.()
+      await cleanupTask?.()
     } catch {
       // Ensure remaining temp dirs and kernels still tear down cleanly.
     }
@@ -126,7 +132,11 @@ class MockReloadableDbService extends Service {
     const approvalRows = this.approvalRows
     return {
       selectFrom(tableName: string) {
-        const filters: Array<{ readonly column: string; readonly value: unknown }> = []
+        const filters: Array<{
+          readonly column: string
+          readonly op: string
+          readonly value: unknown
+        }> = []
         let rowLimit: number | undefined
         const sourceRows =
           tableName === 'agent_sessions'
@@ -137,8 +147,8 @@ class MockReloadableDbService extends Service {
         const makeBuilder = () => ({
           select: () => makeBuilder(),
           selectAll: () => makeBuilder(),
-          where: (column: string, _op: string, value: unknown) => {
-            filters.push({ column, value })
+          where: (column: string, op: string, value: unknown) => {
+            filters.push({ column, op, value })
             return makeBuilder()
           },
           orderBy: () => makeBuilder(),
@@ -149,7 +159,11 @@ class MockReloadableDbService extends Service {
           offset: () => makeBuilder(),
           execute: async () => {
             const matched = sourceRows.filter((row) =>
-              filters.every((filter) => row[filter.column] === filter.value),
+              filters.every((filter) =>
+                filter.op === '!='
+                  ? row[filter.column] !== filter.value
+                  : row[filter.column] === filter.value,
+              ),
             )
             return rowLimit !== undefined ? matched.slice(0, rowLimit) : matched
           },
@@ -174,14 +188,14 @@ class MockFilterService extends Service {
   explain(ast: FilterAst, input: FilterEvalInput): FilterExplainNode {
     if (ast.op === 'eq' && ast.field === 'guildId') {
       const actual = input.guildId
-      const matched = actual !== undefined && actual !== null && actual === ast.value
+      const isMatched = actual !== undefined && actual !== null && actual === ast.value
       return {
         op: 'eq',
         field: 'guildId',
-        matched,
+        matched: isMatched,
         actualValue: actual,
         expected: ast.value,
-        reason: matched
+        reason: isMatched
           ? 'guildId matched expected value'
           : 'Missing field guildId evaluates strictly to false',
       }
@@ -350,9 +364,14 @@ async function createNoDbKernel(options?: {
   readonly baseUrl: string
   readonly cookiePair: string
 }> {
-  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-nodb-'))
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   activeCleanups.push(() =>
-    rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    rm(rootDir, {
+      recursive: true,
+      force: true,
+      maxRetries: RM_MAX_RETRIES,
+      retryDelay: RM_RETRY_DELAY_MS,
+    }),
   )
   const configPath = path.join(rootDir, 'elysia.config.json')
   await writeFile(
@@ -404,7 +423,7 @@ async function createNoDbKernel(options?: {
       port: EPHEMERAL_PORT,
       logBuffer: kernel.logBuffer,
       redactor: kernel.redactor,
-      ws: { heartbeatMs: 60_000 },
+      ws: { heartbeatMs: WS_HEARTBEAT_MS },
     }),
   )
 
@@ -415,14 +434,31 @@ async function createNoDbKernel(options?: {
     throw new Error('Expected WebuiServiceImpl to start cleanly without DB')
   }
 
-  const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: baseUrl },
     body: JSON.stringify({ token: bootstrapToken }),
   })
-  const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0] ?? ''
+  const cookiePair = (loginResponse.headers.get('set-cookie') ?? '').split(';')[0] ?? ''
 
   return { rootDir, kernel, webui, baseUrl, cookiePair }
+}
+
+async function openAuthenticatedWebSocket(
+  baseUrl: string,
+  cookiePair: string,
+  onClose?: () => void,
+): Promise<WebSocket> {
+  const wsUrl = `${baseUrl.replace('http://', 'ws://')}/api/ws`
+  const ws = new WebSocket(wsUrl, { headers: { Cookie: cookiePair, Origin: baseUrl } })
+  if (onClose !== undefined) {
+    ws.on('close', onClose)
+  }
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve())
+    ws.once('error', reject)
+  })
+  return ws
 }
 
 async function callRpc(
@@ -452,39 +488,39 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     kernel.root.logger('bootstrap').warn('P3 database offline; running in control-plane safe mode')
 
     // 451 spec: anonymous /healthz returns liveness only (zero internal details).
-    const healthzRes = await fetch(`${baseUrl}/healthz`)
-    expect(healthzRes.status).toBe(200)
-    const healthzBody = (await healthzRes.json()) as Readonly<Record<string, unknown>>
+    const healthzResponse = await fetch(`${baseUrl}/healthz`)
+    expect(healthzResponse.status).toBe(HTTP_STATUS_OK)
+    const healthzBody = (await healthzResponse.json()) as Readonly<Record<string, unknown>>
     expect(healthzBody).toEqual({ status: 'ok' })
 
     // 451 spec: /readyz returns 200 on degraded by default (avoiding LB eviction of control plane),
     // 503 only on ?strict=1, and full module details only when authenticated (observer+).
-    const anonReadyzRes = await fetch(`${baseUrl}/readyz`)
-    expect(anonReadyzRes.status).toBe(200)
-    const anonReadyz = (await anonReadyzRes.json()) as Readonly<Record<string, unknown>>
+    const anonReadyzResponse = await fetch(`${baseUrl}/readyz`)
+    expect(anonReadyzResponse.status).toBe(HTTP_STATUS_OK)
+    const anonReadyz = (await anonReadyzResponse.json()) as Readonly<Record<string, unknown>>
     expect(anonReadyz.status).toBe('degraded')
     expect(typeof anonReadyz.degradedModulesCount).toBe('number')
     expect(anonReadyz).not.toHaveProperty('services')
     expect(anonReadyz).not.toHaveProperty('fibers')
 
-    const strictReadyzRes = await fetch(`${baseUrl}/readyz?strict=1`)
-    expect(strictReadyzRes.status).toBe(503)
+    const strictReadyzResponse = await fetch(`${baseUrl}/readyz?strict=1`)
+    expect(strictReadyzResponse.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
 
-    const authedReadyzRes = await fetch(`${baseUrl}/readyz`, {
+    const authedReadyzResponse = await fetch(`${baseUrl}/readyz`, {
       headers: { Cookie: cookiePair },
     })
-    expect(authedReadyzRes.status).toBe(200)
-    const authedReadyz = (await authedReadyzRes.json()) as ControlPlaneHealthSnapshot
+    expect(authedReadyzResponse.status).toBe(HTTP_STATUS_OK)
+    const authedReadyz = (await authedReadyzResponse.json()) as ControlPlaneHealthSnapshot
     expect(authedReadyz.status).toBe('degraded')
     expect(authedReadyz.services.webui).toBe('active')
     expect(authedReadyz.services.db).toBe('unavailable')
 
     // Manifest accurately declares explorer.* unavailable with missingServices: ['db'].
-    const manifestRes = await fetch(`${baseUrl}/api/manifest`, {
+    const manifestResponse = await fetch(`${baseUrl}/api/manifest`, {
       headers: { Cookie: cookiePair },
     })
-    expect(manifestRes.status).toBe(200)
-    const manifest = (await manifestRes.json()) as RpcManifest
+    expect(manifestResponse.status).toBe(HTTP_STATUS_OK)
+    const manifest = (await manifestResponse.json()) as RpcManifest
     const explorerTablesEntry = manifest.methods.find(
       (entry) => entry.namespace === 'explorer' && entry.method === 'tables',
     )
@@ -492,27 +528,27 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     expect(explorerTablesEntry?.missingServices).toEqual(['db'])
 
     // explorer.* returns HTTP 503 KERNEL_SERVICE_UNAVAILABLE (retryable: true).
-    const tablesRes = await callRpc(baseUrl, cookiePair, 'explorer/tables')
-    expect(tablesRes.status).toBe(503)
+    const tablesResponse = await callRpc(baseUrl, cookiePair, 'explorer/tables')
+    expect(tablesResponse.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
     expect(
-      (tablesRes.json.error as { readonly code: string; readonly retryable: boolean }).code,
+      (tablesResponse.json.error as { readonly code: string; readonly retryable: boolean }).code,
     ).toBe(KernelErrorCode.SERVICE_UNAVAILABLE)
-    expect((tablesRes.json.error as { readonly retryable: boolean }).retryable).toBe(true)
+    expect((tablesResponse.json.error as { readonly retryable: boolean }).retryable).toBe(true)
 
-    const sessionsRes = await callRpc(baseUrl, cookiePair, 'agent/listSessions')
-    expect(sessionsRes.status).toBe(503)
+    const sessionsResponse = await callRpc(baseUrl, cookiePair, 'agent/listSessions')
+    expect(sessionsResponse.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
 
     // Diagnostics logs & plugins work with zero DB.
-    const logsRes = await callRpc(baseUrl, cookiePair, 'diagnostics/logs', {
+    const logsResponse = await callRpc(baseUrl, cookiePair, 'diagnostics/logs', {
       keyword: 'control-plane safe mode',
     })
-    expect(logsRes.status).toBe(200)
+    expect(logsResponse.status).toBe(HTTP_STATUS_OK)
     expect(
-      (logsRes.json.result as { readonly items: readonly unknown[] }).items.length,
+      (logsResponse.json.result as { readonly items: readonly unknown[] }).items.length,
     ).toBeGreaterThanOrEqual(1)
 
-    const pluginsRes = await callRpc(baseUrl, cookiePair, 'diagnostics/plugins')
-    expect(pluginsRes.status).toBe(200)
+    const pluginsResponse = await callRpc(baseUrl, cookiePair, 'diagnostics/plugins')
+    expect(pluginsResponse.status).toBe(HTTP_STATUS_OK)
 
     // Config patch works without DB and enforces optimistic concurrency (409 CONFIG_CONFLICT).
     const patchOk = await callRpc(baseUrl, cookiePair, 'config/patch', {
@@ -520,7 +556,7 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       summary: 'Update default locale while DB is offline',
       edits: [{ path: ['runtime', 'defaultLocale'], value: 'en-US' }],
     })
-    expect(patchOk.status).toBe(200)
+    expect(patchOk.status).toBe(HTTP_STATUS_OK)
 
     const patchConflict = await callRpc(baseUrl, cookiePair, 'config/patch', {
       expectedRev: 1,
@@ -528,19 +564,23 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       edits: [{ path: ['runtime', 'defaultLocale'], value: 'ja-JP' }],
       allowThreeWayMerge: false,
     })
-    expect(patchConflict.status).toBe(409)
+    expect(patchConflict.status).toBe(HTTP_STATUS_CONFLICT)
     expect((patchConflict.json.error as { readonly code: string }).code).toBe('CONFIG_CONFLICT')
 
     // config.revisions degrades gracefully to local rolling backup files.
-    const revisionsRes = await callRpc(baseUrl, cookiePair, 'config/revisions')
-    expect(revisionsRes.status).toBe(200)
+    const revisionsResponse = await callRpc(baseUrl, cookiePair, 'config/revisions')
+    expect(revisionsResponse.status).toBe(HTTP_STATUS_OK)
     expect(
-      (revisionsRes.json.result as { readonly source: string; readonly isDbAvailable: boolean })
-        .source,
+      (
+        revisionsResponse.json.result as {
+          readonly source: string
+          readonly isDbAvailable: boolean
+        }
+      ).source,
     ).toBe('backup')
-    expect((revisionsRes.json.result as { readonly isDbAvailable: boolean }).isDbAvailable).toBe(
-      false,
-    )
+    expect(
+      (revisionsResponse.json.result as { readonly isDbAvailable: boolean }).isDbAvailable,
+    ).toBe(false)
   })
 
   it('keeps all active WS connections open with zero disconnects during L1 database.url reload', async () => {
@@ -597,24 +637,18 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       sessionRows: [],
     })
     await Promise.resolve(currentDbFiber)
-    expect((await callRpc(baseUrl, cookiePair, 'explorer/tables')).status).toBe(200)
+    expect((await callRpc(baseUrl, cookiePair, 'explorer/tables')).status).toBe(HTTP_STATUS_OK)
 
     // Connect 3 live WS clients and track close events + config.patch frames.
-    const wsUrl = `${baseUrl.replace('http://', 'ws://')}/api/ws`
     const closeCounts = new Array<number>(CONCURRENT_WS_CLIENT_COUNT).fill(0)
     const configPatchPromises: Array<Promise<WsServerFrame>> = []
     const sockets: WebSocket[] = []
 
     for (let index = 0; index < CONCURRENT_WS_CLIENT_COUNT; index += 1) {
-      const ws = new WebSocket(wsUrl, { headers: { Cookie: cookiePair, Origin: baseUrl } })
-      sockets.push(ws)
-      ws.on('close', () => {
+      const ws = await openAuthenticatedWebSocket(baseUrl, cookiePair, () => {
         closeCounts[index] = (closeCounts[index] ?? 0) + 1
       })
-      await new Promise<void>((resolve, reject) => {
-        ws.once('open', () => resolve())
-        ws.once('error', reject)
-      })
+      sockets.push(ws)
       ws.send(JSON.stringify({ type: 'hello', lastSeq: null, topics: ALL_WS_TOPICS }))
 
       configPatchPromises.push(
@@ -645,21 +679,21 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
 
     // Mid-reload while DB is absent: explorer.tables returns 503, diagnostics stays 200, WS 0 closes!
     const midReloadExplorer = await callRpc(baseUrl, cookiePair, 'explorer/tables')
-    expect(midReloadExplorer.status).toBe(503)
+    expect(midReloadExplorer.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
     const midReloadHealth = await fetch(`${baseUrl}/healthz`)
-    expect(midReloadHealth.status).toBe(200)
+    expect(midReloadHealth.status).toBe(HTTP_STATUS_OK)
     expect(closeCounts).toEqual([0, 0, 0])
 
     // Complete DB remount and verify patch finishes + all 3 WS clients received config.patch with 0 closes!
     releaseReloadGate()
     const patchOutcome = await patchPromise
-    expect(patchOutcome.status).toBe(200)
+    expect(patchOutcome.status).toBe(HTTP_STATUS_OK)
     await Promise.all(configPatchPromises)
     expect(closeCounts).toEqual([0, 0, 0])
 
     // Post-reload agent/listSessions reads the newly mounted DB cleanly.
     const postReloadSessions = await callRpc(baseUrl, cookiePair, 'agent/listSessions')
-    expect(postReloadSessions.status).toBe(200)
+    expect(postReloadSessions.status).toBe(HTTP_STATUS_OK)
     const sessionItems = (
       postReloadSessions.json.result as { readonly items: readonly { readonly id: string }[] }
     ).items
@@ -681,24 +715,26 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
           input: {},
         })
       ).status,
-    ).toBe(503)
-    expect((await callRpc(baseUrl, cookiePair, 'approvals/list')).status).toBe(503)
+    ).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
+    expect((await callRpc(baseUrl, cookiePair, 'approvals/list')).status).toBe(
+      HTTP_STATUS_SERVICE_UNAVAILABLE,
+    )
 
     // Mount optional duck-typed filters and agent services.
     await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockFilterService))
     await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockAgentService))
 
-    const explainRes = await callRpc(baseUrl, cookiePair, 'filters/explain', {
+    const explainResponse = await callRpc(baseUrl, cookiePair, 'filters/explain', {
       ast: { op: 'eq', field: 'guildId', value: '10086' },
       input: { isDirect: true },
     })
-    expect(explainRes.status).toBe(200)
-    expect((explainRes.json.result as { readonly matched: boolean }).matched).toBe(false)
+    expect(explainResponse.status).toBe(HTTP_STATUS_OK)
+    expect((explainResponse.json.result as { readonly matched: boolean }).matched).toBe(false)
 
-    const approvalsRes = await callRpc(baseUrl, cookiePair, 'approvals/list')
-    expect(approvalsRes.status).toBe(HTTP_STATUS_OK)
+    const approvalsResponse = await callRpc(baseUrl, cookiePair, 'approvals/list')
+    expect(approvalsResponse.status).toBe(HTTP_STATUS_OK)
     const approvalItems = (
-      approvalsRes.json.result as {
+      approvalsResponse.json.result as {
         readonly items: readonly Readonly<Record<string, unknown>>[]
       }
     ).items
@@ -719,37 +755,37 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     expect(approvalItems[1]).not.toHaveProperty('justification')
 
     // Requesting historical statuses without DB fails closed with 503 KERNEL_SERVICE_UNAVAILABLE.
-    const historicalNoDbRes = await callRpc(baseUrl, cookiePair, 'approvals/list', {
+    const historicalNoDbResponse = await callRpc(baseUrl, cookiePair, 'approvals/list', {
       status: 'approved',
     })
-    expect(historicalNoDbRes.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
+    expect(historicalNoDbResponse.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
 
-    const resolveRes = await callRpc(baseUrl, cookiePair, 'approvals/resolve', {
+    const resolveResponse = await callRpc(baseUrl, cookiePair, 'approvals/resolve', {
       approvalId: 'apr_001',
       decision: 'approved',
     })
-    expect(resolveRes.status).toBe(HTTP_STATUS_OK)
-    expect(resolveRes.json.result).toMatchObject({
+    expect(resolveResponse.status).toBe(HTTP_STATUS_OK)
+    expect(resolveResponse.json.result).toMatchObject({
       approvalId: 'apr_001',
       status: 'approved',
     })
 
     // Re-resolving an already resolved ticket returns 409 APPROVAL_CONFLICT (never 500).
-    const duplicateResolveRes = await callRpc(baseUrl, cookiePair, 'approvals/resolve', {
+    const duplicateResolveResponse = await callRpc(baseUrl, cookiePair, 'approvals/resolve', {
       approvalId: 'apr_001',
       decision: 'rejected',
     })
-    expect(duplicateResolveRes.status).toBe(HTTP_STATUS_CONFLICT)
-    expect(duplicateResolveRes.json.error).toMatchObject({
+    expect(duplicateResolveResponse.status).toBe(HTTP_STATUS_CONFLICT)
+    expect(duplicateResolveResponse.json.error).toMatchObject({
       code: APPROVAL_CONFLICT_ERROR_CODE,
       details: { approvalId: 'apr_001', finalStatus: 'approved' },
     })
 
     // Verify agent.submitMessage matches real CreateAgentSessionInput & PrincipalRef contracts.
-    const submitRes = await callRpc(baseUrl, cookiePair, 'agent/submitMessage', {
+    const submitResponse = await callRpc(baseUrl, cookiePair, 'agent/submitMessage', {
       text: 'Hello from WebUI console',
     })
-    expect(submitRes.status).toBe(200)
+    expect(submitResponse.status).toBe(HTTP_STATUS_OK)
     const mockAgent = kernel.root.get('agent', true) as MockAgentService
     expect(mockAgent.createdSessions[0]).toMatchObject({
       platform: 'webui',
@@ -765,28 +801,23 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       mockAgent.submittedTurns[0]?.principal as Readonly<Record<string, unknown>>,
     ).not.toHaveProperty('level')
 
-    const threadRes = await callRpc(baseUrl, cookiePair, 'agent/getThread', {
+    const threadResponse = await callRpc(baseUrl, cookiePair, 'agent/getThread', {
       sessionId: 'ses_console_01',
     })
-    expect(threadRes.status).toBe(200)
+    expect(threadResponse.status).toBe(HTTP_STATUS_OK)
 
     // Verify WS baseline populates real pendingApprovals from soft-probed ctx.agent.
-    const wsUrl = `${baseUrl.replace('http://', 'ws://')}/api/ws`
-    const ws = new WebSocket(wsUrl, { headers: { Cookie: cookiePair, Origin: baseUrl } })
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve())
-      ws.once('error', reject)
-    })
+    const ws = await openAuthenticatedWebSocket(baseUrl, cookiePair)
     const baselinePromise = new Promise<WsServerFrame>((resolve, reject) => {
       ws.once('message', (raw) => resolve(JSON.parse(raw.toString('utf8')) as WsServerFrame))
       ws.once('error', reject)
     })
     ws.send(JSON.stringify({ type: 'hello', lastSeq: null, topics: ALL_WS_TOPICS }))
-    const baselineMsg = await baselinePromise
-    expect(baselineMsg.type).toBe('baseline')
-    if (baselineMsg.type === 'baseline') {
-      expect(baselineMsg.baseline.pendingApprovals).toHaveLength(1)
-      expect(baselineMsg.baseline.pendingApprovals[0]).toMatchObject({
+    const baselineMessage = await baselinePromise
+    expect(baselineMessage.type).toBe('baseline')
+    if (baselineMessage.type === 'baseline') {
+      expect(baselineMessage.baseline.pendingApprovals).toHaveLength(1)
+      expect(baselineMessage.baseline.pendingApprovals[0]).toMatchObject({
         id: 'apr_002',
         status: 'pending',
         resolvedByUserId: null,
@@ -830,26 +861,30 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       assetHash: 'hash-v2',
     })
 
-    const assetRes = await fetch(`${baseUrl}/apps/demo-mcp/index.html`)
-    expect(assetRes.status).toBe(200)
-    expect(assetRes.headers.get('access-control-allow-origin')).toBe('*')
-    expect(assetRes.headers.get('access-control-allow-credentials')).toBeNull()
-    expect(assetRes.headers.get('content-security-policy')).toContain("connect-src 'none'")
-    expect(await assetRes.text()).toContain('MCP App 1')
+    const assetResponse = await fetch(`${baseUrl}/apps/demo-mcp/index.html`)
+    expect(assetResponse.status).toBe(HTTP_STATUS_OK)
+    expect(assetResponse.headers.get('access-control-allow-origin')).toBe('*')
+    expect(assetResponse.headers.get('access-control-allow-credentials')).toBeNull()
+    expect(assetResponse.headers.get('content-security-policy')).toContain("connect-src 'none'")
+    expect(await assetResponse.text()).toContain('MCP App 1')
 
     disposeFirstApp()
-    const secondAppRes = await fetch(`${baseUrl}/apps/demo-mcp/viewer2.html`)
-    expect(secondAppRes.status).toBe(200)
-    expect(await secondAppRes.text()).toContain('MCP App 2')
+    const secondAppResponse = await fetch(`${baseUrl}/apps/demo-mcp/viewer2.html`)
+    expect(secondAppResponse.status).toBe(HTTP_STATUS_OK)
+    expect(await secondAppResponse.text()).toContain('MCP App 2')
 
     // Encoded directory traversal outside assetDir must be blocked without leaking outside files.
-    const dotSegmentEscapeRes = await fetch(`${baseUrl}/apps/demo-mcp/%2e%2e/secret-outside.txt`)
-    expect([403, 404]).toContain(dotSegmentEscapeRes.status)
-    expect(await dotSegmentEscapeRes.text()).not.toContain('TOP-SECRET')
+    const dotSegmentEscapeResponse = await fetch(
+      `${baseUrl}/apps/demo-mcp/%2e%2e/secret-outside.txt`,
+    )
+    expect([HTTP_STATUS_FORBIDDEN, HTTP_STATUS_NOT_FOUND]).toContain(
+      dotSegmentEscapeResponse.status,
+    )
+    expect(await dotSegmentEscapeResponse.text()).not.toContain('TOP-SECRET')
 
-    const backslashEscapeRes = await fetch(`${baseUrl}/apps/demo-mcp/..%5csecret-outside.txt`)
-    expect(backslashEscapeRes.status).toBe(403)
-    expect(await backslashEscapeRes.text()).not.toContain('TOP-SECRET')
+    const backslashEscapeResponse = await fetch(`${baseUrl}/apps/demo-mcp/..%5csecret-outside.txt`)
+    expect(backslashEscapeResponse.status).toBe(HTTP_STATUS_FORBIDDEN)
+    expect(await backslashEscapeResponse.text()).not.toContain('TOP-SECRET')
 
     // Register a deterministic UI slot and verify manifest exposure + cleanup.
     const disposeSlot = webui.registerSlot({
@@ -866,24 +901,26 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     expect(webui.getManifest('owner').slots).toHaveLength(0)
 
     // Verify secrets write/delete and config.validate work without DB.
-    const setSecretRes = await callRpc(baseUrl, cookiePair, 'secrets/setKey', {
+    const setSecretResponse = await callRpc(baseUrl, cookiePair, 'secrets/setKey', {
       key: 'demo.token',
       value: 'tok-secret-value-999',
     })
-    expect(setSecretRes.status).toBe(200)
-    expect(JSON.stringify(setSecretRes.json)).not.toContain('tok-secret-value-999')
+    expect(setSecretResponse.status).toBe(HTTP_STATUS_OK)
+    expect(JSON.stringify(setSecretResponse.json)).not.toContain('tok-secret-value-999')
 
-    const deleteSecretRes = await callRpc(baseUrl, cookiePair, 'secrets/deleteKey', {
+    const deleteSecretResponse = await callRpc(baseUrl, cookiePair, 'secrets/deleteKey', {
       key: 'demo.token',
     })
-    expect(deleteSecretRes.status).toBe(200)
-    expect((deleteSecretRes.json.result as { readonly isDeleted: boolean }).isDeleted).toBe(true)
+    expect(deleteSecretResponse.status).toBe(HTTP_STATUS_OK)
+    expect((deleteSecretResponse.json.result as { readonly isDeleted: boolean }).isDeleted).toBe(
+      true,
+    )
 
-    const validateRes = await callRpc(baseUrl, cookiePair, 'config/validate', {
+    const validateResponse = await callRpc(baseUrl, cookiePair, 'config/validate', {
       rawJsonc: '{ "schemaVersion": 1 }',
     })
-    expect(validateRes.status).toBe(200)
-    expect((validateRes.json.result as { readonly ok: boolean }).ok).toBe(true)
+    expect(validateResponse.status).toBe(HTTP_STATUS_OK)
+    expect((validateResponse.json.result as { readonly ok: boolean }).ok).toBe(true)
   })
 
   it('falls back to read-only optional ctx.db queries for approvals/list when ctx.agent is offline', async () => {
@@ -894,12 +931,14 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       }),
     )
 
-    const approvedRes = await callRpc(baseUrl, cookiePair, 'approvals/list', {
+    const approvedResponse = await callRpc(baseUrl, cookiePair, 'approvals/list', {
       status: 'approved',
     })
-    expect(approvedRes.status).toBe(HTTP_STATUS_OK)
+    expect(approvedResponse.status).toBe(HTTP_STATUS_OK)
     const approvedItems = (
-      approvedRes.json.result as { readonly items: readonly Readonly<Record<string, unknown>>[] }
+      approvedResponse.json.result as {
+        readonly items: readonly Readonly<Record<string, unknown>>[]
+      }
     ).items
     expect(approvedItems).toHaveLength(1)
     expect(approvedItems[0]).toMatchObject({
@@ -909,12 +948,14 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
       resolvedAt: 1_500,
     })
 
-    const pendingRes = await callRpc(baseUrl, cookiePair, 'approvals/list', {
+    const pendingResponse = await callRpc(baseUrl, cookiePair, 'approvals/list', {
       status: 'pending',
     })
-    expect(pendingRes.status).toBe(HTTP_STATUS_OK)
+    expect(pendingResponse.status).toBe(HTTP_STATUS_OK)
     const pendingItems = (
-      pendingRes.json.result as { readonly items: readonly Readonly<Record<string, unknown>>[] }
+      pendingResponse.json.result as {
+        readonly items: readonly Readonly<Record<string, unknown>>[]
+      }
     ).items
     expect(pendingItems).toHaveLength(1)
     expect(pendingItems[0]?.id).toBe('apr_pend_01')
@@ -923,22 +964,22 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
   it('R3-N10: uses shared calibrated kernel linear regex analyzer in offline filters/validate', async () => {
     const { baseUrl, cookiePair } = await createNoDbKernel()
 
-    const emailRes = await callRpc(baseUrl, cookiePair, 'filters/validate', {
+    const emailResponse = await callRpc(baseUrl, cookiePair, 'filters/validate', {
       ast: { op: 'regex', field: 'text', pattern: '^[\\w.-]+@[\\w.-]+\\.\\w+$', flags: 'i' },
     })
-    expect(emailRes.status).toBe(HTTP_STATUS_OK)
-    expect((emailRes.json.result as { readonly valid: boolean }).valid).toBe(true)
+    expect(emailResponse.status).toBe(HTTP_STATUS_OK)
+    expect((emailResponse.json.result as { readonly valid: boolean }).valid).toBe(true)
 
-    const semverRes = await callRpc(baseUrl, cookiePair, 'filters/validate', {
+    const semverResponse = await callRpc(baseUrl, cookiePair, 'filters/validate', {
       ast: { op: 'regex', field: 'text', pattern: '^v?\\d+\\.\\d+\\.\\d+$', flags: '' },
     })
-    expect(semverRes.status).toBe(HTTP_STATUS_OK)
-    expect((semverRes.json.result as { readonly valid: boolean }).valid).toBe(true)
+    expect(semverResponse.status).toBe(HTTP_STATUS_OK)
+    expect((semverResponse.json.result as { readonly valid: boolean }).valid).toBe(true)
 
-    const redosRes = await callRpc(baseUrl, cookiePair, 'filters/validate', {
+    const redosResponse = await callRpc(baseUrl, cookiePair, 'filters/validate', {
       ast: { op: 'regex', field: 'text', pattern: '(a+)+$', flags: '' },
     })
-    expect(redosRes.status).toBe(HTTP_STATUS_OK)
-    expect((redosRes.json.result as { readonly valid: boolean }).valid).toBe(false)
+    expect(redosResponse.status).toBe(HTTP_STATUS_OK)
+    expect((redosResponse.json.result as { readonly valid: boolean }).valid).toBe(false)
   })
 })
