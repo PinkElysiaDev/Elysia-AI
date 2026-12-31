@@ -18,6 +18,7 @@ import { RpcAccessLevel } from '../contracts/rpc.ts'
 import {
   type ControlPlaneAgentEventItem,
   type ControlPlaneAgentMemoryItem,
+  type ControlPlaneAgentProfileItem,
   type ControlPlaneApprovalItem,
   type ControlPlaneApprovalMode,
   type ControlPlaneExecutionMode,
@@ -73,6 +74,13 @@ const AGENT_SERVICE_KEY = 'agent'
 const CONFIG_SERVICE_KEY = 'config'
 const DB_SERVICE_KEY = 'db'
 const IDENTITY_SERVICE_KEY = 'identity'
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
+const WEBUI_ASSISTANT_PROFILE_ID = 'webui:assistant'
+const WEBUI_ASSISTANT_DISPLAY_NAME = '控制台 Agent 助手'
+const WEBUI_ASSISTANT_DESCRIPTION = 'WebUI 控制台默认对话与管理助手'
+const WEBUI_ASSISTANT_SYSTEM_SECTION_ID = 'webui:assistant:system-prompt'
+const SUPER_AGENT_PROFILE_ID = 'super-agent'
+const IDENTITY_PROMPT_SLOT = 'identity' as const
 const AGENT_APPROVALS_TABLE = 'agent_approvals'
 const AGENT_SESSIONS_TABLE = 'agent_sessions'
 const ARCHIVED_SESSION_STATUS = 'archived'
@@ -169,6 +177,7 @@ const ChatAttachmentInputSchema = z
 const AgentSubmitMessageInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    profileId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     text: z.string(),
     attachments: z.array(ChatAttachmentInputSchema).max(MAX_CHAT_ATTACHMENTS_PER_TURN).optional(),
     contextBlocks: z.array(z.string()).max(MAX_CONTEXT_BLOCKS_PER_TURN).optional(),
@@ -227,6 +236,23 @@ const AgentGetThreadInputSchema = z
       .min(1)
       .max(MAX_THREAD_EVENTS_LIMIT)
       .default(DEFAULT_THREAD_EVENTS_LIMIT),
+  })
+  .strict()
+
+const AgentProfileItemOutputSchema = z
+  .object({
+    id: z.string(),
+    displayName: z.string(),
+    description: z.string().optional(),
+    isExclusivePersona: z.boolean(),
+  })
+  .strict()
+
+const AgentListProfilesInputSchema = z.object({}).strict().prefault({})
+
+const AgentListProfilesOutputSchema = z
+  .object({
+    items: z.array(AgentProfileItemOutputSchema),
   })
   .strict()
 
@@ -490,7 +516,32 @@ interface OptionalIdentityServiceLike {
   setUserLevel?(userId: string, level: number): Promise<void>
 }
 
+interface OptionalAgentProfileLike {
+  readonly id: string
+  readonly displayName: string
+  readonly description?: string
+  readonly isExclusivePersona?: boolean
+}
+
+interface OptionalAgentProfileRegistrationLike extends OptionalAgentProfileLike {
+  readonly shouldIncludeRuntimeContext?: boolean
+  readonly shouldAutoRecallMemory?: boolean
+  readonly resolveDefaultModelId?: () => string | undefined
+  readonly resolveSystemSections?: () => readonly {
+    readonly id: string
+    readonly slot: 'identity'
+    readonly content: string
+  }[]
+  readonly resolveToolPolicy?: () => {
+    readonly allowedTools?: readonly string[]
+    readonly disabledTools?: readonly string[]
+  }
+}
+
 interface OptionalAgentServiceLike {
+  registerProfile?(profile: OptionalAgentProfileRegistrationLike): Disposable
+  getProfile?(profileId: string): OptionalAgentProfileLike | undefined
+  listProfiles?(): readonly OptionalAgentProfileLike[]
   listPendingApprovals?(filter?: {
     readonly sessionId?: string
     readonly limit?: number
@@ -538,6 +589,7 @@ interface OptionalAgentServiceLike {
       readonly role: string
       readonly isAdmin: boolean
     }
+    readonly profileId?: string
     readonly modelId?: string
     readonly systemSections?: readonly string[]
     readonly temperature?: number
@@ -860,6 +912,12 @@ function readNonEmptyTrimmed(value: string | undefined): string | undefined {
   return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined
 }
 
+function readNonEmptyStringList(
+  values: readonly string[] | undefined,
+): readonly string[] | undefined {
+  return values !== undefined && values.length > 0 ? values : undefined
+}
+
 function assertSubmitAttachmentBudget(
   attachments: NonNullable<AgentSubmitMessagePayload['attachments']>,
 ): void {
@@ -934,11 +992,8 @@ function buildOptionalSubmitTurnTuning(
   const effectiveSystemPrompt =
     readNonEmptyTrimmed(input.systemPrompt) ?? readNonEmptyTrimmed(assistantBaseline?.systemPrompt)
   const effectiveModelId = input.modelId ?? readNonEmptyTrimmed(assistantBaseline?.modelId)
-  const baselineAllowedTools =
-    assistantBaseline?.allowedTools !== undefined && assistantBaseline.allowedTools.length > 0
-      ? assistantBaseline.allowedTools
-      : undefined
-  const effectiveAllowedTools = input.allowedTools ?? baselineAllowedTools
+  const effectiveAllowedTools =
+    input.allowedTools ?? readNonEmptyStringList(assistantBaseline?.allowedTools)
   const mergedDisabledTools = [
     ...new Set([...(assistantBaseline?.disabledTools ?? []), ...(input.disabledTools ?? [])]),
   ]
@@ -994,6 +1049,24 @@ function assertApprovalModeAuthorized(
   }
 }
 
+function resolveSubmitProfileId(
+  agent: OptionalAgentServiceLike,
+  input: AgentSubmitMessagePayload,
+  assistantBaseline: OptionalWebuiAssistantConfigLike | undefined,
+): string {
+  const explicitProfileId = readNonEmptyTrimmed(input.profileId)
+  if (explicitProfileId !== undefined) {
+    return explicitProfileId
+  }
+  const hasSuperAgent =
+    typeof agent.getProfile === 'function' && agent.getProfile(SUPER_AGENT_PROFILE_ID) !== undefined
+  const hasCustomAllowedTools = (assistantBaseline?.allowedTools?.length ?? 0) > 0
+  if (hasSuperAgent && !hasCustomAllowedTools) {
+    return SUPER_AGENT_PROFILE_ID
+  }
+  return WEBUI_ASSISTANT_PROFILE_ID
+}
+
 function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
     namespace: 'agent',
@@ -1009,6 +1082,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
       const assistantBaseline = readWebuiAssistantBaseline(deps.ctx)
       const tuning = buildOptionalSubmitTurnTuning(input, assistantBaseline)
       const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
+      const profileId = resolveSubmitProfileId(agent, input, assistantBaseline)
       const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
       const sessionId = await resolveOrCreateWebuiSessionId(
         agent,
@@ -1026,6 +1100,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
           role: rpcCtx.principal.role,
           isAdmin: true,
         },
+        profileId,
         ...tuning,
         filterContext: {
           platform: WEBUI_PLATFORM_ID,
@@ -1404,6 +1479,94 @@ function registerAgentUpdateMemoryRpc(deps: BuiltinRpcRegistrationDeps): Disposa
   })
 }
 
+function mapAgentProfileSummary(profile: OptionalAgentProfileLike): ControlPlaneAgentProfileItem {
+  return {
+    id: profile.id,
+    displayName: profile.displayName,
+    ...(profile.description !== undefined ? { description: profile.description } : {}),
+    isExclusivePersona: profile.isExclusivePersona === true,
+  }
+}
+
+function registerAgentListProfilesRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'listProfiles',
+    summary: 'List registered declarative Agent source profiles from optional ctx.agent probe',
+    access: RpcAccessLevel.OBSERVER,
+    requiresServices: [AGENT_SERVICE_KEY],
+    input: AgentListProfilesInputSchema,
+    output: AgentListProfilesOutputSchema,
+    handler: () => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
+      if (typeof agent.listProfiles !== 'function') {
+        return { items: [] }
+      }
+      return {
+        items: agent.listProfiles().map(mapAgentProfileSummary),
+      }
+    },
+  })
+}
+
+function buildWebuiAssistantProfileSpec(ctx: Context): OptionalAgentProfileRegistrationLike {
+  return {
+    id: WEBUI_ASSISTANT_PROFILE_ID,
+    displayName: WEBUI_ASSISTANT_DISPLAY_NAME,
+    description: WEBUI_ASSISTANT_DESCRIPTION,
+    isExclusivePersona: false,
+    shouldIncludeRuntimeContext: true,
+    shouldAutoRecallMemory: true,
+    resolveDefaultModelId: () => readNonEmptyTrimmed(readWebuiAssistantBaseline(ctx)?.modelId),
+    resolveSystemSections: () => {
+      const systemPrompt = readNonEmptyTrimmed(readWebuiAssistantBaseline(ctx)?.systemPrompt)
+      if (systemPrompt === undefined) return []
+      return [
+        {
+          id: WEBUI_ASSISTANT_SYSTEM_SECTION_ID,
+          slot: IDENTITY_PROMPT_SLOT,
+          content: systemPrompt,
+        },
+      ]
+    },
+    resolveToolPolicy: () => {
+      const baseline = readWebuiAssistantBaseline(ctx)
+      const allowedTools = readNonEmptyStringList(baseline?.allowedTools)
+      const disabledTools = readNonEmptyStringList(baseline?.disabledTools)
+      return {
+        ...(allowedTools !== undefined ? { allowedTools } : {}),
+        ...(disabledTools !== undefined ? { disabledTools } : {}),
+      }
+    },
+  }
+}
+
+function bindWebuiAssistantProfile(ctx: Context): Disposable {
+  let disposeCurrent: Disposable | null = null
+  const attachProfile = (agentCandidate: unknown): void => {
+    disposeCurrent?.()
+    disposeCurrent = null
+    const agent = agentCandidate as OptionalAgentServiceLike | undefined
+    if (typeof agent?.registerProfile !== 'function') {
+      return
+    }
+    disposeCurrent = agent.registerProfile(buildWebuiAssistantProfileSpec(ctx))
+  }
+
+  attachProfile(probeOptionalService<OptionalAgentServiceLike>(ctx, AGENT_SERVICE_KEY))
+  const offServiceWatch = ctx.on(INTERNAL_SERVICE_EVENT, (serviceName: unknown, value: unknown) => {
+    if (serviceName === AGENT_SERVICE_KEY) {
+      attachProfile(value)
+    }
+  })
+
+  return () => {
+    offServiceWatch()
+    disposeCurrent?.()
+    disposeCurrent = null
+  }
+}
+
 function registerAgentMemoryRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {
   return [registerAgentListMemoriesRpc(deps), registerAgentUpdateMemoryRpc(deps)]
 }
@@ -1419,6 +1582,7 @@ export function registerApprovalsRpcRoutes(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
   return [
+    bindWebuiAssistantProfile(deps.ctx),
     registerApprovalsListRpc(deps),
     registerApprovalsResolveRpc(deps),
     registerAgentListSessionsRpc(deps),
@@ -1427,6 +1591,7 @@ export function registerApprovalsRpcRoutes(
     registerAgentArchiveSessionRpc(deps),
     registerAgentForkSessionRpc(deps),
     ...registerAgentMemoryRpcs(deps),
+    registerAgentListProfilesRpc(deps),
     registerAgentSubmitMessageRpc(deps),
     registerAgentGetThreadRpc(deps),
   ]

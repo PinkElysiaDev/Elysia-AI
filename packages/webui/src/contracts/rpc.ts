@@ -7,6 +7,7 @@ import type {
   AgentOnboardingStatusOutput,
   ControlPlaneAgentEventItem,
   ControlPlaneAgentMemoryItem,
+  ControlPlaneAgentProfileItem,
   ControlPlaneAgentSessionSummary,
   ControlPlaneAgentSkillItem,
   ControlPlaneAgentToolItem,
@@ -789,6 +790,7 @@ export interface AgentUpdateMemoryOutput {
 /** Input payload for `agent.submitMessage`. */
 export interface AgentSubmitMessageInput {
   readonly sessionId?: string
+  readonly profileId?: string
   readonly text: string
   readonly attachments?: readonly ControlPlaneChatAttachment[]
   readonly contextBlocks?: readonly string[]
@@ -1134,6 +1136,11 @@ export interface AgentListSkillsOutput {
   readonly items: readonly ControlPlaneAgentSkillItem[]
 }
 
+/** Output payload for `agent/listProfiles`. */
+export interface AgentListProfilesOutput {
+  readonly items: readonly ControlPlaneAgentProfileItem[]
+}
+
 /** Complete typed map of built-in control plane RPC endpoints (`<namespace>/<method>`). */
 export interface BuiltinRpcContractMap {
   readonly 'system/health': {
@@ -1287,6 +1294,10 @@ export interface BuiltinRpcContractMap {
   readonly 'agent/listSkills': {
     readonly input: EmptyRpcInput
     readonly output: AgentListSkillsOutput
+  }
+  readonly 'agent/listProfiles': {
+    readonly input: EmptyRpcInput
+    readonly output: AgentListProfilesOutput
   }
   readonly 'filters/explain': {
     readonly input: FiltersExplainInput

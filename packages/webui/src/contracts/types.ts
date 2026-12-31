@@ -1219,6 +1219,14 @@ export interface ControlPlaneConfiguredLlmProviderItem {
   readonly hasApiKey: boolean
 }
 
+/** Declarative Agent source profile summary exposed by `agent/listProfiles`. */
+export interface ControlPlaneAgentProfileItem {
+  readonly id: string
+  readonly displayName: string
+  readonly description?: string
+  readonly isExclusivePersona: boolean
+}
+
 /** Onboarding readiness snapshot returned by `agent/onboardingStatus`. */
 export interface AgentOnboardingStatusOutput {
   readonly schemaVersion: 1 | 2
