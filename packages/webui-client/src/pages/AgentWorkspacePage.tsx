@@ -1,8 +1,7 @@
 import type { ControlPlaneLlmModelItem } from '@elysia-ai/webui/contracts'
-import { BookOpen, History, PanelLeftOpen, Plus, SlidersHorizontal, Wrench } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
+import { History, PanelLeftOpen, Plus, SlidersHorizontal } from 'lucide-react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentApprovalPanel } from '../components/agent/AgentApprovalPanel.tsx'
-import { AgentSessionDrawers } from '../components/agent/AgentCompanionPane.tsx'
 import {
   AgentComposerDock,
   type AgentComposerDockProps,
@@ -11,13 +10,21 @@ import {
 import { AgentMessageTimeline } from '../components/agent/AgentMessageTimeline.tsx'
 import {
   AgentSessionRail,
+  ArchivedSessionBanner,
   DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
 } from '../components/agent/AgentSessionRail.tsx'
+import { AgentSessionSettingsDrawer } from '../components/agent/AgentSessionSettingsDrawer.tsx'
 import {
+  ARCHIVED_SESSION_STATUS,
   buildModelSelectOption,
   buildTuningComposerCallbacks,
   type TuningComposerCallbacks,
 } from '../components/agent/agent-session-tuning.ts'
+import {
+  PLAN_STATUS_PENDING,
+  PLAN_STATUS_STREAMING,
+  type SessionPlanItem,
+} from '../components/agent/plan-projection.ts'
 import {
   type AgentConversationController,
   useAgentConversationController,
@@ -49,20 +56,16 @@ const DEFAULT_LLM_HUB_TAB = 'llm'
 const WORKSPACE_PAGE_TEST_ID = 'agent-workspace-page'
 const EXPAND_SIDEBAR_TEST_ID = 'agent-expand-sidebar-btn'
 const INLINE_SETUP_CTA_TEST_ID = 'agent-inline-setup-cta'
-const TUNING_OPEN_BTN_TEST_ID = 'agent-tuning-open-btn'
-const CAPABILITIES_OPEN_BTN_TEST_ID = 'agent-capabilities-open-btn'
+const SESSION_SETTINGS_BTN_TEST_ID = 'agent-session-settings-btn'
 
 const HISTORY_LABEL = '会话历史'
 const NEW_SESSION_LABEL = '新对话'
-const TUNING_BUTTON_LABEL = '对话参数'
+const SETTINGS_BUTTON_PREFIX = '会话配置 · 工具 '
 const SETUP_LLM_LABEL = '连接大模型'
 const EXPAND_SIDEBAR_ARIA_LABEL = '展开控制台侧边栏'
 const EXPAND_SIDEBAR_LABEL = '展开侧边栏'
 const MODEL_SELECT_ARIA_LABEL = '选择对话模型'
 const DEFAULT_MODEL_FALLBACK_LABEL = '默认模型'
-const TOOLS_COUNT_PREFIX = '工具'
-const SKILLS_COUNT_PREFIX = '技能'
-const CAPABILITIES_SEPARATOR = '·'
 
 const FLOATING_BAR_CLASS =
   'relative z-10 px-4 pt-2.5 pb-1 flex items-center justify-between gap-2 shrink-0 text-xs'
@@ -164,19 +167,11 @@ function WorkspaceFloatingBar(props: {
   readonly effectiveModelId: string
   readonly onSelectModelId: (modelId: string) => void
   readonly enabledToolsCount: number
-  readonly totalToolsCount: number
-  readonly skillsCount: number
   readonly activeOverrideCount: number
   readonly isModelsLoaded: boolean
   readonly onSetupAction: () => void
-  readonly onOpenTuning: () => void
-  readonly onOpenCapabilities: () => void
+  readonly onOpenSettings: () => void
 }): JSX.Element {
-  const toolLabel =
-    props.enabledToolsCount < props.totalToolsCount
-      ? `${TOOLS_COUNT_PREFIX} ${String(props.enabledToolsCount)}/${String(props.totalToolsCount)}`
-      : `${TOOLS_COUNT_PREFIX} ${String(props.totalToolsCount)}`
-
   return (
     <div className={FLOATING_BAR_CLASS}>
       <div className="flex items-center gap-1.5 min-w-0">
@@ -222,29 +217,13 @@ function WorkspaceFloatingBar(props: {
           variant="ghost"
           size="sm"
           icon={SlidersHorizontal}
-          data-testid={TUNING_OPEN_BTN_TEST_ID}
-          onClick={props.onOpenTuning}
+          data-testid={SESSION_SETTINGS_BTN_TEST_ID}
+          onClick={props.onOpenSettings}
         >
-          <span>{TUNING_BUTTON_LABEL}</span>
+          <span>{`${SETTINGS_BUTTON_PREFIX}${String(props.enabledToolsCount)}`}</span>
           {props.activeOverrideCount > 0 && (
             <StudioBadge tone="accent">{props.activeOverrideCount}</StudioBadge>
           )}
-        </StudioButton>
-        <StudioButton
-          variant="ghost"
-          size="sm"
-          data-testid={CAPABILITIES_OPEN_BTN_TEST_ID}
-          onClick={props.onOpenCapabilities}
-        >
-          <span className="inline-flex items-center gap-1">
-            <Wrench className="w-3 h-3" />
-            {toolLabel}
-          </span>
-          <span className="opacity-40">{CAPABILITIES_SEPARATOR}</span>
-          <span className="inline-flex items-center gap-1">
-            <BookOpen className="w-3 h-3" />
-            {SKILLS_COUNT_PREFIX} {props.skillsCount}
-          </span>
         </StudioButton>
       </div>
     </div>
@@ -255,8 +234,7 @@ function buildComposerSlotPayload(params: {
   readonly controller: AgentConversationController
   readonly isReadOnly: boolean
   readonly tuningCallbacks: TuningComposerCallbacks
-  readonly onOpenTuning: () => void
-  readonly onOpenCapabilities: () => void
+  readonly onOpenSettings: () => void
   readonly slashHandlers: AgentComposerSlashHandlers
 }): ComposerSlotPayload {
   const { controller } = params
@@ -277,17 +255,123 @@ function buildComposerSlotPayload(params: {
     approvalMode: controller.activeTuning.approvalMode,
     executionMode: controller.activeTuning.executionMode,
     ...params.tuningCallbacks,
-    onOpenTuning: params.onOpenTuning,
-    onOpenCapabilities: params.onOpenCapabilities,
+    onOpenSettings: params.onOpenSettings,
     mentionSources: controller.mentionSources,
     slashHandlers: params.slashHandlers,
   }
 }
 
+function useWorkspacePlanSync(params: {
+  readonly activeSessionId: string | null
+  readonly isReadOnly: boolean
+  readonly isSessionArchived: boolean
+  readonly isSubmitting: boolean
+  readonly sessionPlans: readonly SessionPlanItem[]
+  readonly sessionPlansById: ReadonlyMap<string, SessionPlanItem>
+  readonly onExecutePlan: (planId: string) => void
+}): (planId: string) => void {
+  const {
+    activeSessionId,
+    isReadOnly,
+    isSessionArchived,
+    isSubmitting,
+    sessionPlans,
+    sessionPlansById,
+    onExecutePlan,
+  } = params
+  const openPlanSelection = useStudioStore((state) => state.openPlanSelection)
+  const closePlanSelection = useStudioStore((state) => state.closePlanSelection)
+  const setActiveChatPlanSnapshot = useStudioStore((state) => state.setActiveChatPlanSnapshot)
+  const dismissedPlanIdsRef = useRef<Set<string>>(new Set())
+  const seenPlanIdsBySessionRef = useRef<Map<string, Set<string>>>(new Map())
+
+  const handleDismissPlan = useCallback((planId: string) => {
+    dismissedPlanIdsRef.current.add(planId)
+  }, [])
+
+  // Clear peer plan selection whenever the active session switches or resets.
+  useEffect(() => {
+    const currentSelection = useStudioStore.getState().activePlanSelection
+    if (currentSelection && currentSelection.sessionId !== activeSessionId) {
+      closePlanSelection()
+    }
+  }, [activeSessionId, closePlanSelection])
+
+  // Publish active `/chat` plan snapshot to Zustand so `App.tsx` renders `<PlanDetailPane />`
+  // inside `StudioShell`'s peer right `<CompanionTrack>`.
+  useEffect(() => {
+    if (activeSessionId === null) {
+      setActiveChatPlanSnapshot(null)
+      return
+    }
+    setActiveChatPlanSnapshot({
+      sessionId: activeSessionId,
+      plansById: sessionPlansById,
+      isReadOnly: isReadOnly || isSessionArchived,
+      isSubmitting,
+      onExecutePlan,
+      onDismissPlan: handleDismissPlan,
+    })
+  }, [
+    activeSessionId,
+    handleDismissPlan,
+    isReadOnly,
+    isSessionArchived,
+    isSubmitting,
+    onExecutePlan,
+    sessionPlansById,
+    setActiveChatPlanSnapshot,
+  ])
+
+  useEffect(() => {
+    return () => {
+      setActiveChatPlanSnapshot(null)
+      closePlanSelection()
+    }
+  }, [closePlanSelection, setActiveChatPlanSnapshot])
+
+  // Auto-open newly arriving streaming or live pending `exit_plan_mode` plans in the peer pane.
+  useEffect(() => {
+    if (activeSessionId === null || isSessionArchived) return
+    let seenForSession = seenPlanIdsBySessionRef.current.get(activeSessionId)
+    if (!seenForSession) {
+      seenForSession = new Set<string>()
+      seenPlanIdsBySessionRef.current.set(activeSessionId, seenForSession)
+      // Pre-seed already persisted historical plans so switching threads doesn't pop open old plans.
+      for (const plan of sessionPlans) {
+        if (plan.status !== PLAN_STATUS_STREAMING && !plan.isLiveEvent) {
+          seenForSession.add(plan.planId)
+        }
+      }
+    }
+    for (const plan of sessionPlans) {
+      if (seenForSession.has(plan.planId) || dismissedPlanIdsRef.current.has(plan.planId)) {
+        continue
+      }
+      if (
+        plan.status === PLAN_STATUS_STREAMING ||
+        (plan.status === PLAN_STATUS_PENDING && plan.isLiveEvent)
+      ) {
+        seenForSession.add(plan.planId)
+        openPlanSelection(activeSessionId, plan.planId)
+      }
+    }
+  }, [activeSessionId, isSessionArchived, openPlanSelection, sessionPlans])
+
+  return useCallback(
+    (planId: string) => {
+      if (activeSessionId === null) return
+      dismissedPlanIdsRef.current.delete(planId)
+      openPlanSelection(activeSessionId, planId)
+    },
+    [activeSessionId, openPlanSelection],
+  )
+}
+
 /**
  * Full-screen Agent-first conversational workspace preserving real-time WS streaming,
- * cross-channel approval countdowns with editable args, separated tuning & capabilities
- * drawers, online-validated model routing, and `chat.composer` SlotHost.
+ * cross-channel approval countdowns with editable args, unified session settings & tools
+ * drawer, peer plan detail pane sync, online-validated model routing, and `chat.composer` SlotHost.
  *
  * @param props - Optional RPC client, sidebar collapse toggle, setup callbacks, and session sync.
  * @returns Full-height Agent workspace layout.
@@ -308,6 +392,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     () => typeof window !== 'undefined' && window.innerWidth >= DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
   )
   const openPluginsHub = useStudioStore((state) => state.openPluginsHub)
+  const prevInitialSessionIdRef = useRef<string | undefined>(initialSessionId)
 
   // Register the built-in composer slot once without tearing it down on transient remounts.
   ensureBuiltinComposerSlotRegistered()
@@ -326,11 +411,28 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   })
   const drawers = useAgentDrawerControls(controller.createSlashHandlers)
 
+  const activeSessionId = controller.activeSessionId
+  const isSessionArchived = controller.activeSession?.status === ARCHIVED_SESSION_STATUS
+
+  // Only sync when `initialSessionId` itself changes due to external navigation so archiving
+  // the active session never snaps back to a stale URL prop before router state updates.
   useEffect(() => {
-    if (initialSessionId !== undefined && initialSessionId !== controller.activeSessionId) {
+    if (prevInitialSessionIdRef.current === initialSessionId) return
+    prevInitialSessionIdRef.current = initialSessionId
+    if (initialSessionId !== undefined && initialSessionId !== activeSessionId) {
       controller.selectSession(initialSessionId)
     }
-  }, [controller.activeSessionId, controller.selectSession, initialSessionId])
+  }, [activeSessionId, controller.selectSession, initialSessionId])
+
+  const handleOpenPlan = useWorkspacePlanSync({
+    activeSessionId,
+    isReadOnly,
+    isSessionArchived,
+    isSubmitting: controller.isSubmitting,
+    sessionPlans: controller.sessionPlans,
+    sessionPlansById: controller.sessionPlansById,
+    onExecutePlan: controller.executePlan,
+  })
 
   const tuningCallbacks = useMemo(
     () => buildTuningComposerCallbacks(controller.updateTuning),
@@ -349,7 +451,6 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     openPluginsHub(DEFAULT_LLM_HUB_TAB)
   }
 
-  const activeSessionId = controller.activeSessionId
   const composerContext =
     activeSessionId !== null
       ? { scope: SlotScope.SESSION, sessionId: activeSessionId }
@@ -359,8 +460,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     controller,
     isReadOnly,
     tuningCallbacks,
-    onOpenTuning: drawers.openTuning,
-    onOpenCapabilities: drawers.openCapabilities,
+    onOpenSettings: drawers.openSettings,
     slashHandlers: drawers.slashHandlers,
   })
 
@@ -369,6 +469,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
       <AgentSessionRail
         isOpen={isHistoryOpen}
         sessions={controller.sessions}
+        archivedSessions={controller.archivedSessions}
         activeSessionId={activeSessionId}
         isDbOffline={controller.isDbOffline}
         isReadOnly={isReadOnly}
@@ -377,6 +478,8 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
         onNewSession={controller.startNewSession}
         onClose={() => setIsHistoryOpen(false)}
         onArchiveSession={controller.archiveSession}
+        onUnarchiveSession={controller.unarchiveSession}
+        onDeleteSession={controller.deleteSession}
         onForkSession={(sessionId) => controller.forkSession(sessionId)}
       />
 
@@ -391,13 +494,10 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           effectiveModelId={controller.effectiveModelId}
           onSelectModelId={controller.selectModelId}
           enabledToolsCount={controller.enabledToolsCount}
-          totalToolsCount={controller.tools.length}
-          skillsCount={controller.skills.length}
           activeOverrideCount={controller.activeOverrideCount}
           isModelsLoaded={controller.isModelsLoaded}
           onSetupAction={handleSetupAction}
-          onOpenTuning={drawers.openTuning}
-          onOpenCapabilities={drawers.openCapabilities}
+          onOpenSettings={drawers.openSettings}
         />
 
         <AgentApprovalPanel
@@ -409,19 +509,29 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           onResolve={controller.resolveApproval}
         />
 
+        {isSessionArchived && (
+          <ArchivedSessionBanner
+            sessionId={activeSessionId}
+            isReadOnly={isReadOnly}
+            onUnarchiveSession={controller.unarchiveSession}
+          />
+        )}
+
         <div className="flex-1 overflow-y-auto studio-scroll-stable px-4 sm:px-6 py-4">
           <AgentMessageTimeline
             persistedEvents={controller.persistedEvents}
             liveEvents={controller.liveEvents}
             streamingDrafts={controller.streamingDrafts}
-            isReadOnly={isReadOnly}
+            plansById={controller.sessionPlansById}
+            isReadOnly={isReadOnly || isSessionArchived}
             isSubmitting={controller.isSubmitting}
             hasEarlierMessages={controller.hasEarlierMessages}
             isLoadingEarlier={controller.isLoadingEarlier}
             onLoadEarlier={controller.loadEarlier}
             onSendPrompt={controller.submitMessage}
             onRetryPrompt={controller.submitMessage}
-            onExecutePlan={controller.executeApprovedPlan}
+            onOpenPlan={handleOpenPlan}
+            onExecutePlan={controller.executePlan}
             onForkFromSeq={
               activeSessionId !== null
                 ? (seq) => controller.forkSession(activeSessionId, seq)
@@ -430,21 +540,27 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           />
         </div>
 
-        <SlotHost<ComposerSlotPayload>
-          targetSlot={CHAT_COMPOSER_SLOT}
-          kind={SlotKind.CHAIN}
-          context={composerContext}
-          payload={composerPayload}
-        />
+        {!isSessionArchived && (
+          <SlotHost<ComposerSlotPayload>
+            targetSlot={CHAT_COMPOSER_SLOT}
+            kind={SlotKind.CHAIN}
+            context={composerContext}
+            payload={composerPayload}
+          />
+        )}
       </div>
 
-      <AgentSessionDrawers
-        controller={controller}
+      <AgentSessionSettingsDrawer
+        isOpen={drawers.isSettingsOpen}
+        onClose={drawers.closeSettings}
         isReadOnly={isReadOnly}
-        isTuningOpen={drawers.isTuningOpen}
-        isCapabilitiesOpen={drawers.isCapabilitiesOpen}
-        onCloseTuning={drawers.closeTuning}
-        onCloseCapabilities={drawers.closeCapabilities}
+        tuning={controller.activeTuning}
+        onUpdateTuning={controller.updateTuning}
+        onResetTuning={controller.resetTuning}
+        tools={controller.tools}
+        skills={controller.skills}
+        tokenUsage={controller.activeSession?.tokenUsage}
+        defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
       />
     </div>
   )

@@ -1,4 +1,5 @@
 import type {
+  AgentExecutePlanInput,
   AgentSubmitMessageInput,
   ControlPlaneInboxMode,
   ControlPlaneLlmModelItem,
@@ -16,8 +17,6 @@ export type ControlPlaneExecutionMode = 'default' | 'plan'
 
 /** Key used to store tuning overrides before a draft conversation receives a server session ID. */
 export const DRAFT_TUNING_SESSION_KEY = '__draft__'
-/** Default profile ID indicating automatic server-side profile selection. */
-export const DEFAULT_PROFILE_ID = '' as const
 /** Default reasoning effort indicating no per-session override. */
 export const DEFAULT_REASONING_EFFORT = '' as const
 /** Default durable inbox strategy that queues messages until the active turn finishes. */
@@ -35,8 +34,8 @@ export const FULL_CONTROL_APPROVAL_MODE = 'full-control' as const satisfies Cont
 export const DEFAULT_EXECUTION_MODE = 'default' as const satisfies ControlPlaneExecutionMode
 /** Read-only planning mode that produces a step-by-step plan before modifying anything. */
 export const PLAN_EXECUTION_MODE = 'plan' as const satisfies ControlPlaneExecutionMode
-/** Prompt submitted automatically when the user approves a plan reply for execution. */
-export const PLAN_EXECUTION_PROMPT = '请按照上述计划逐步执行。'
+/** Session status value representing an archived read-only conversation. */
+export const ARCHIVED_SESSION_STATUS = 'archived' as const
 
 const STORAGE_KEY = 'elysia.studio.chatTuning.v1'
 const MAX_STORED_SESSIONS = 24
@@ -76,7 +75,7 @@ const VALID_EXECUTION_MODES: ReadonlySet<string> = new Set([
 
 /** Per-session conversational tuning configuration persisted in Studio local storage. */
 export interface AgentSessionTuningState {
-  readonly profileId: string
+  readonly workingDirectory: string
   readonly systemPrompt: string
   readonly reasoningEffort: '' | ControlPlaneReasoningEffort
   readonly temperature: number | null
@@ -92,6 +91,7 @@ export interface AgentSessionTuningState {
 /** Optional tuning fields merged into `agent/submitMessage` only when overridden from defaults. */
 export type SubmitMessageTuningPayload = Pick<
   AgentSubmitMessageInput,
+  | 'workingDirectory'
   | 'systemPrompt'
   | 'temperature'
   | 'maxOutputTokens'
@@ -103,12 +103,17 @@ export type SubmitMessageTuningPayload = Pick<
 > & {
   readonly approvalMode?: ControlPlaneApprovalMode
   readonly executionMode?: ControlPlaneExecutionMode
-  readonly profileId?: string
 }
+
+/** Optional tuning fields accepted by `agent/executePlan`. */
+export type ExecutePlanTuningPayload = Omit<
+  AgentExecutePlanInput,
+  'sessionId' | 'planId' | 'modelId'
+>
 
 /** Baseline tuning state where every optional RPC override is omitted. */
 export const DEFAULT_SESSION_TUNING: AgentSessionTuningState = {
-  profileId: DEFAULT_PROFILE_ID,
+  workingDirectory: '',
   systemPrompt: '',
   reasoningEffort: DEFAULT_REASONING_EFFORT,
   temperature: null,
@@ -147,6 +152,52 @@ export function isPlainRecord(value: unknown): value is Readonly<Record<string, 
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/**
+ * Read a non-empty string field from a plain record.
+ *
+ * @param record - Plain record to inspect.
+ * @param key - Property name to read.
+ * @returns Non-empty string value, or `undefined` when missing or empty.
+ */
+export function readNonEmptyString(
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const candidate = record[key]
+  return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
+}
+
+/**
+ * Unwrap an optional nested `payload` envelope carried on persisted or live agent events.
+ *
+ * @param rawPayload - Outer event payload record.
+ * @returns Inner payload record when nested, otherwise the outer record itself.
+ */
+export function unwrapEventPayload(
+  rawPayload: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  return isPlainRecord(rawPayload.payload) ? rawPayload.payload : rawPayload
+}
+
+/**
+ * Count registered tools that are not present in the disabled tool collection.
+ *
+ * @param tools - Registered tool list.
+ * @param disabledTools - Disabled tool names (array or set).
+ * @returns Number of currently enabled tools.
+ */
+export function countEnabledTools(
+  tools: readonly { readonly name: string }[],
+  disabledTools: readonly string[] | ReadonlySet<string>,
+): number {
+  const disabledSet = disabledTools instanceof Set ? disabledTools : new Set(disabledTools)
+  let enabledCount = 0
+  for (const tool of tools) {
+    if (!disabledSet.has(tool.name)) enabledCount += 1
+  }
+  return enabledCount
+}
+
 function getBrowserLocalStorage(): Storage | null {
   return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null
 }
@@ -179,7 +230,7 @@ function resolveTuningSessionKey(sessionId: string | null): string {
 function sanitizeTuningState(rawValue: unknown): AgentSessionTuningState | null {
   if (!isPlainRecord(rawValue)) return null
   return {
-    profileId: parseStringOrEmpty(rawValue.profileId),
+    workingDirectory: parseStringOrEmpty(rawValue.workingDirectory),
     systemPrompt: parseStringOrEmpty(rawValue.systemPrompt),
     reasoningEffort: parseAllowedString<'' | ControlPlaneReasoningEffort>(
       rawValue.reasoningEffort,
@@ -328,10 +379,11 @@ export function buildSubmitTuningPayload(
   tuning: AgentSessionTuningState,
   availableToolNames?: ReadonlySet<string>,
 ): SubmitMessageTuningPayload {
+  const trimmedWorkingDirectory = tuning.workingDirectory.trim()
   const trimmedPrompt = tuning.systemPrompt.trim()
   const activeDisabledTools = filterDisabledTools(tuning.disabledTools, availableToolNames)
   return {
-    ...(tuning.profileId !== DEFAULT_PROFILE_ID ? { profileId: tuning.profileId } : {}),
+    ...(trimmedWorkingDirectory.length > 0 ? { workingDirectory: trimmedWorkingDirectory } : {}),
     ...(trimmedPrompt.length > 0 ? { systemPrompt: trimmedPrompt } : {}),
     ...(tuning.temperature !== null ? { temperature: tuning.temperature } : {}),
     ...(tuning.maxOutputTokens !== null ? { maxOutputTokens: tuning.maxOutputTokens } : {}),
@@ -347,6 +399,27 @@ export function buildSubmitTuningPayload(
       ? { executionMode: tuning.executionMode }
       : {}),
   }
+}
+
+/**
+ * Build the sparse RPC tuning payload accepted by `agent/executePlan`, omitting turn-only
+ * `inboxMode` and `executionMode` fields.
+ *
+ * @param tuning - Current session tuning state.
+ * @param availableToolNames - Optional set of registered tool names.
+ * @returns Sparse object ready to spread into `agent/executePlan`.
+ */
+export function buildExecutePlanTuningPayload(
+  tuning: AgentSessionTuningState,
+  availableToolNames?: ReadonlySet<string>,
+): ExecutePlanTuningPayload {
+  const submitPayload = buildSubmitTuningPayload(tuning, availableToolNames)
+  const {
+    inboxMode: _inboxMode,
+    executionMode: _executionMode,
+    ...executePlanFields
+  } = submitPayload
+  return executePlanFields
 }
 
 /**

@@ -38,7 +38,6 @@ const CURRENT_PAGE_CHIP_ID = 'current-page'
 const PLUGIN_CHIP_ID_PREFIX = 'plugin:'
 const TOOL_CHIP_ID_PREFIX = 'tool:'
 const SKILL_CHIP_ID_PREFIX = 'skill:'
-const PRESET_SLASH_ID_PREFIX = 'preset:'
 const CURRENT_PAGE_CATEGORY = '当前页面'
 const PLUGIN_CATEGORY = '插件'
 const TOOL_CATEGORY = '工具'
@@ -55,34 +54,6 @@ const WHITESPACE_PATTERN = /\s/
 
 /** Default prompt dispatched when a user executes the `/compact` slash command. */
 export const SLASH_COMPACT_PROMPT = '请总结并精简当前对话的关键上下文、已确认决定与待办事项。'
-
-/** Shared persona prompt presets used by both the tuning drawer and `/preset:*` slash commands. */
-export const AGENT_PERSONA_PRESETS: readonly {
-  readonly command: string
-  readonly label: string
-  readonly description: string
-  readonly prompt: string
-}[] = [
-  {
-    command: '/preset:严谨',
-    label: '严谨工程助手',
-    description: '先核实事实与约束，给出最小改动方案',
-    prompt:
-      '你是一名严谨的软件工程助手。先核实事实与约束，给出结构清晰、可直接执行的最小改动方案。',
-  },
-  {
-    command: '/preset:精炼',
-    label: '精炼直答',
-    description: '直接给出结论与关键步骤，减少铺垫',
-    prompt: '请直接给出结论与关键步骤，避免寒暄、重复背景和不必要的铺垫。',
-  },
-  {
-    command: '/preset:深度',
-    label: '深度推理分析',
-    description: '分步分析边界条件、权衡与核心假设',
-    prompt: '请分步分析问题、边界条件与潜在权衡，在给出最终建议前验证核心假设。',
-  },
-]
 
 /** Context chip attached to a composer message (e.g. current workspace route or `@` mention). */
 export interface AgentPageContextChip {
@@ -108,9 +79,7 @@ export interface AgentComposerMentionSources {
 export interface AgentComposerSlashHandlers {
   readonly onNewSession?: () => void
   readonly onForkSession?: () => void
-  readonly onOpenTuning?: () => void
-  readonly onOpenCapabilities?: () => void
-  readonly onApplyPersonaPrompt?: (prompt: string) => void
+  readonly onOpenSettings?: () => void
   readonly onTogglePlanMode?: () => void
   readonly onChangeApprovalMode?: (mode: ControlPlaneApprovalMode) => void
 }
@@ -147,9 +116,8 @@ export type ComposerSlashActionId =
   | 'fork'
   | 'clear'
   | 'compact'
-  | 'params'
+  | 'settings'
   | 'tools'
-  | 'preset'
 
 /** Selectable item rendered in the `/` slash action menu. */
 export interface ComposerSlashOption {
@@ -159,7 +127,6 @@ export interface ComposerSlashOption {
   readonly label: string
   readonly description: string
   readonly icon: StudioIconComponent
-  readonly prompt?: string
 }
 
 const MENU_PANEL_CLASS =
@@ -239,30 +206,21 @@ const STATIC_SLASH_OPTIONS: readonly ComposerSlashOption[] = [
     icon: Minimize2,
   },
   {
-    id: 'params',
-    action: 'params',
-    command: '/params',
-    label: '对话参数',
-    description: '打开对话参数抽屉',
+    id: 'settings',
+    action: 'settings',
+    command: '/settings',
+    label: '会话配置与工具',
+    description: '打开会话配置与工具抽屉',
     icon: SlidersHorizontal,
   },
   {
     id: 'tools',
     action: 'tools',
     command: '/tools',
-    label: '工具与技能',
-    description: '打开工具与技能抽屉',
+    label: '工具与记忆开关',
+    description: '打开会话配置与工具抽屉',
     icon: Wrench,
   },
-  ...AGENT_PERSONA_PRESETS.map((preset) => ({
-    id: `${PRESET_SLASH_ID_PREFIX}${preset.command}`,
-    action: 'preset' as const,
-    command: preset.command,
-    label: preset.label,
-    description: preset.description,
-    icon: Sparkles,
-    prompt: preset.prompt,
-  })),
 ]
 
 /**

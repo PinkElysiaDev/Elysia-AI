@@ -1,7 +1,6 @@
 import type {
   AgentSubmitMessageInput,
   ControlPlaneAgentEventItem,
-  ControlPlaneAgentProfileItem,
   ControlPlaneAgentSessionSummary,
   ControlPlaneAgentSkillItem,
   ControlPlaneAgentToolItem,
@@ -15,7 +14,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   type ControlPlaneRpcClient,
   invalidateModelAndAgentConfigQueries,
-  invokeClientRawRpc,
   isServiceUnavailableError,
   STUDIO_QUERY_KEYS,
 } from '../../lib/rpc-client.ts'
@@ -45,23 +43,33 @@ import {
 } from './AgentMessageTimeline.tsx'
 import {
   type AgentSessionTuningState,
+  ARCHIVED_SESSION_STATUS,
+  buildExecutePlanTuningPayload,
   buildSubmitTuningPayload,
   buildTuningComposerCallbacks,
   countActiveTuningOverrides,
+  countEnabledTools,
   DEFAULT_EXECUTION_MODE,
   isPlainRecord,
   PLAN_EXECUTION_MODE,
-  PLAN_EXECUTION_PROMPT,
   resolveEffectiveChatModelId,
   useSessionTuningMap,
 } from './agent-session-tuning.ts'
+import {
+  findLatestSessionModeChange,
+  PLAN_ALREADY_RESOLVED_ERROR_CODE,
+  projectSessionPlans,
+  type SessionPlanItem,
+} from './plan-projection.ts'
 
 const SESSIONS_FETCH_LIMIT = 30
+const ARCHIVED_SESSIONS_QUERY_KEY = [
+  ...STUDIO_QUERY_KEYS.agentSessions,
+  ARCHIVED_SESSION_STATUS,
+] as const
 const THREAD_EVENTS_PAGE_LIMIT = 100
 const EMPTY_THREAD_QUERY_SESSION_ID = 'none'
 const PENDING_APPROVAL_STATUS = 'pending' as const
-const AGENT_PROFILES_QUERY_KEY = ['webui', 'agent', 'profiles'] as const
-const RPC_LIST_PROFILES = 'agent/listProfiles'
 const MAX_RECENT_ERROR_LOGS = 8
 const ERROR_LOG_LEVELS: ReadonlySet<ControlPlaneLogEntry['level']> = new Set([
   'warn',
@@ -72,13 +80,18 @@ const PLUGIN_SUMMARY_SEPARATOR = ' · '
 const PLUGIN_ENTRY_COUNT_SUFFIX = ' 个实例'
 const PLUGIN_UNCONFIGURED_LABEL = '未配置实例'
 const SEND_MESSAGE_ERROR_FALLBACK = '发送失败，请稍后重试'
+const EXECUTE_PLAN_ERROR_FALLBACK = '执行计划失败，请稍后重试'
 const CANCEL_ERROR_FALLBACK = '停止生成失败，请稍后重试'
 const SET_DEFAULT_ERROR_FALLBACK = '设置全局默认模型失败'
 const ARCHIVE_SESSION_ERROR_FALLBACK = '归档会话失败'
+const UNARCHIVE_SESSION_ERROR_FALLBACK = '恢复会话失败'
+const DELETE_SESSION_ERROR_FALLBACK = '删除会话失败'
 const FORK_SESSION_ERROR_FALLBACK = '分叉会话失败'
 const LOAD_EARLIER_ERROR_FALLBACK = '加载更早消息失败，请稍后重试'
 const SET_DEFAULT_SUCCESS_MESSAGE = '已更新全局默认对话模型'
 const ARCHIVE_SESSION_SUCCESS_MESSAGE = '会话已归档'
+const UNARCHIVE_SESSION_SUCCESS_MESSAGE = '会话已恢复'
+const DELETE_SESSION_SUCCESS_MESSAGE = '会话已永久删除'
 const FORK_SESSION_SUCCESS_MESSAGE = '已创建分叉会话'
 
 const EMPTY_LIST: readonly never[] = []
@@ -109,12 +122,15 @@ export interface UseAgentConversationControllerOptions {
 export interface AgentConversationController {
   readonly activeSessionId: string | null
   readonly sessions: readonly ControlPlaneAgentSessionSummary[]
+  readonly archivedSessions: readonly ControlPlaneAgentSessionSummary[]
   readonly activeSession: ControlPlaneAgentSessionSummary | null
   readonly isDbOffline: boolean
   readonly titlesBySessionId: Readonly<Record<string, string>>
   readonly persistedEvents: readonly ControlPlaneAgentEventItem[]
   readonly liveEvents: readonly LiveAgentStreamEvent[]
   readonly streamingDrafts: readonly StreamingAgentDraft[]
+  readonly sessionPlans: readonly SessionPlanItem[]
+  readonly sessionPlansById: ReadonlyMap<string, SessionPlanItem>
   readonly hasEarlierMessages: boolean
   readonly isLoadingEarlier: boolean
   readonly mergedApprovals: readonly ControlPlaneApprovalItem[]
@@ -129,7 +145,6 @@ export interface AgentConversationController {
   readonly defaultSystemPromptPlaceholder: string | undefined
   readonly tools: readonly ControlPlaneAgentToolItem[]
   readonly skills: readonly ControlPlaneAgentSkillItem[]
-  readonly profiles: readonly ControlPlaneAgentProfileItem[]
   readonly enabledToolsCount: number
   readonly activeTuning: AgentSessionTuningState
   readonly activeOverrideCount: number
@@ -143,7 +158,7 @@ export interface AgentConversationController {
   readonly startNewSession: () => void
   readonly loadEarlier: () => void
   readonly submitMessage: (input: string | AgentComposerSubmission) => void
-  readonly executeApprovedPlan: () => void
+  readonly executePlan: (planId: string) => void
   readonly stopStreaming: () => void
   readonly resolveApproval: (
     approvalId: string,
@@ -152,14 +167,15 @@ export interface AgentConversationController {
   ) => void
   readonly setDefaultModel: (modelId: string) => void
   readonly archiveSession: (sessionId: string) => void
+  readonly unarchiveSession: (sessionId: string) => void
+  readonly deleteSession: (sessionId: string) => void
   readonly forkSession: (sessionId: string, upToSeq?: number) => void
   readonly updateTuning: (
     updater: (current: AgentSessionTuningState) => AgentSessionTuningState,
   ) => void
   readonly resetTuning: () => void
   readonly createSlashHandlers: (callbacks: {
-    readonly onOpenTuning: () => void
-    readonly onOpenCapabilities: () => void
+    readonly onOpenSettings: () => void
   }) => AgentComposerSlashHandlers
 }
 
@@ -169,14 +185,6 @@ function extractErrorMessage(error: unknown): string | null {
 
 function readArrayOrEmpty<T>(candidate: readonly T[] | undefined): readonly T[] {
   return Array.isArray(candidate) ? candidate : EMPTY_LIST
-}
-
-function countEnabledTools(
-  tools: readonly { readonly name: string }[],
-  disabledTools: readonly string[],
-): number {
-  const disabledSet = new Set(disabledTools)
-  return tools.filter((tool) => !disabledSet.has(tool.name)).length
 }
 
 function mergeThreadEventsBySeq(
@@ -231,12 +239,34 @@ function summarizePluginMention(plugin: ControlPlaneInstalledPluginSummary): str
     : entrySummary
 }
 
-function extractProfileItems(rawValue: unknown): readonly ControlPlaneAgentProfileItem[] {
-  if (!isPlainRecord(rawValue) || !Array.isArray(rawValue.items)) return EMPTY_LIST
-  return rawValue.items.filter(
-    (item): item is ControlPlaneAgentProfileItem =>
-      isPlainRecord(item) && typeof item.id === 'string' && typeof item.displayName === 'string',
-  )
+function isPlanAlreadyResolvedError(error: unknown): boolean {
+  return isPlainRecord(error) && error.code === PLAN_ALREADY_RESOLVED_ERROR_CODE
+}
+
+function updateOptimisticPlanIdSet(
+  previous: ReadonlySet<string>,
+  planId: string,
+  shouldInclude: boolean,
+): ReadonlySet<string> {
+  if (previous.has(planId) === shouldInclude) return previous
+  const next = new Set(previous)
+  if (shouldInclude) next.add(planId)
+  else next.delete(planId)
+  return next
+}
+
+function clearRemovedSessionSelection(
+  removedSessionId: string,
+  activeSessionId: string | null,
+  onSelectSession: (sessionId: string | null) => void,
+): void {
+  const store = useStudioStore.getState()
+  if (store.activePlanSelection?.sessionId === removedSessionId) {
+    store.closePlanSelection()
+  }
+  if (activeSessionId === removedSessionId) {
+    onSelectSession(null)
+  }
 }
 
 function formatRecentErrorLogs(logs: readonly ControlPlaneLogEntry[]): readonly string[] {
@@ -361,6 +391,16 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
       rpcClient.call('agent/listSessions', { limit: SESSIONS_FETCH_LIMIT }, signal),
     retry: false,
   })
+  const archivedSessionsQuery = useQuery({
+    queryKey: ARCHIVED_SESSIONS_QUERY_KEY,
+    queryFn: ({ signal }) =>
+      rpcClient.call(
+        'agent/listSessions',
+        { status: ARCHIVED_SESSION_STATUS, limit: SESSIONS_FETCH_LIMIT },
+        signal,
+      ),
+    retry: false,
+  })
   const approvalsQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.approvals,
     queryFn: ({ signal }) =>
@@ -393,19 +433,6 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
     queryFn: ({ signal }) => rpcClient.call('agent/listSkills', {}, signal),
     retry: false,
   })
-  const profilesQuery = useQuery({
-    queryKey: AGENT_PROFILES_QUERY_KEY,
-    queryFn: async ({ signal }) => {
-      try {
-        return extractProfileItems(
-          await invokeClientRawRpc(rpcClient, RPC_LIST_PROFILES, {}, signal),
-        )
-      } catch {
-        return EMPTY_LIST
-      }
-    },
-    retry: false,
-  })
   const configMaskedQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.configMasked,
     queryFn: ({ signal }) => rpcClient.call('config/getMasked', {}, signal),
@@ -420,19 +447,26 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
   const rawDefaultModel = llmModelsQuery.data?.defaultModel
   const hasDefaultModel = typeof rawDefaultModel === 'string'
   const effectiveDefaultModel = hasDefaultModel ? rawDefaultModel : ''
-  // Preserve the persisted default separately so `AgentTuningDrawer` reflects config truth even if offline.
   const configuredDefaultModel =
     llmModelsQuery.data?.configuredDefaultModel ?? effectiveDefaultModel
 
-  const sessions = readArrayOrEmpty(sessionsQuery.data?.items)
+  const sessions = readArrayOrEmpty(sessionsQuery.data?.items).filter(
+    (session) => session.status !== ARCHIVED_SESSION_STATUS,
+  )
+  const archivedSessions = readArrayOrEmpty(archivedSessionsQuery.data?.items).filter(
+    (session) => session.status === ARCHIVED_SESSION_STATUS,
+  )
   const activeSession =
     threadQuery.data?.session ??
     (activeSessionId !== null
-      ? (sessions.find((session) => session.id === activeSessionId) ?? null)
+      ? (sessions.find((session) => session.id === activeSessionId) ??
+        archivedSessions.find((session) => session.id === activeSessionId) ??
+        null)
       : null)
 
   return {
     sessions,
+    archivedSessions,
     activeSession,
     isDbOffline: isServiceUnavailableError(sessionsQuery.error),
     queriedApprovals: readArrayOrEmpty(approvalsQuery.data?.items),
@@ -444,7 +478,6 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
     isModelsLoaded: llmModelsQuery.isSuccess && hasDefaultModel,
     tools: readArrayOrEmpty(toolsQuery.data?.items),
     skills: readArrayOrEmpty(skillsQuery.data?.items),
-    profiles: readArrayOrEmpty(profilesQuery.data),
     defaultSystemPromptPlaceholder: extractConfiguredSystemPrompt(configMaskedQuery.data?.data),
     catalogPlugins: readArrayOrEmpty(pluginsCatalogQuery.data?.items),
   }
@@ -572,13 +605,45 @@ function useSessionLifecycleMutations(
   const archiveSessionMutation = useMutation({
     mutationFn: (sessionId: string) => params.rpcClient.call('agent/archiveSession', { sessionId }),
     onSuccess: (_result, archivedSessionId) => {
-      if (params.activeSessionId === archivedSessionId) {
-        params.onSelectSession(null)
-      }
+      clearRemovedSessionSelection(
+        archivedSessionId,
+        params.activeSessionId,
+        params.onSelectSession,
+      )
       pushToast({ tone: 'success', message: ARCHIVE_SESSION_SUCCESS_MESSAGE })
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+      void queryClient.invalidateQueries({
+        queryKey: STUDIO_QUERY_KEYS.agentThread(archivedSessionId),
+      })
     },
     onError: (error: unknown) => notifyError(error, ARCHIVE_SESSION_ERROR_FALLBACK),
+  })
+
+  const unarchiveSessionMutation = useMutation({
+    mutationFn: (sessionId: string) =>
+      params.rpcClient.call('agent/unarchiveSession', { sessionId }),
+    onSuccess: (_result, unarchivedSessionId) => {
+      pushToast({ tone: 'success', message: UNARCHIVE_SESSION_SUCCESS_MESSAGE })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+      void queryClient.invalidateQueries({
+        queryKey: STUDIO_QUERY_KEYS.agentThread(unarchivedSessionId),
+      })
+      params.onSelectSession(unarchivedSessionId)
+    },
+    onError: (error: unknown) => notifyError(error, UNARCHIVE_SESSION_ERROR_FALLBACK),
+  })
+
+  const deleteSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => params.rpcClient.call('agent/deleteSession', { sessionId }),
+    onSuccess: (_result, deletedSessionId) => {
+      clearRemovedSessionSelection(deletedSessionId, params.activeSessionId, params.onSelectSession)
+      queryClient.removeQueries({
+        queryKey: STUDIO_QUERY_KEYS.agentThread(deletedSessionId),
+      })
+      pushToast({ tone: 'success', message: DELETE_SESSION_SUCCESS_MESSAGE })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+    },
+    onError: (error: unknown) => notifyError(error, DELETE_SESSION_ERROR_FALLBACK),
   })
 
   const forkSessionMutation = useMutation({
@@ -599,7 +664,13 @@ function useSessionLifecycleMutations(
     onError: (error: unknown) => notifyError(error, FORK_SESSION_ERROR_FALLBACK),
   })
 
-  return { setDefaultModelMutation, archiveSessionMutation, forkSessionMutation }
+  return {
+    setDefaultModelMutation,
+    archiveSessionMutation,
+    unarchiveSessionMutation,
+    deleteSessionMutation,
+    forkSessionMutation,
+  }
 }
 
 function useConversationMutations(params: ConversationMutationParams) {
@@ -663,6 +734,214 @@ function useComposerMentionSources(params: {
   )
 }
 
+function useSessionPlanExecution(params: {
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly activeSessionId: string | null
+  readonly persistedEvents: readonly ControlPlaneAgentEventItem[]
+  readonly liveEvents: readonly LiveAgentStreamEvent[]
+  readonly streamingDrafts: readonly StreamingAgentDraft[]
+  readonly activeTuning: AgentSessionTuningState
+  readonly availableToolNames: ReadonlySet<string>
+  readonly effectiveModelId: string
+  readonly shouldIncludeModelId: boolean
+  readonly updateTuning: (
+    updater: (current: AgentSessionTuningState) => AgentSessionTuningState,
+  ) => void
+}) {
+  const {
+    rpcClient,
+    activeSessionId,
+    persistedEvents,
+    liveEvents,
+    streamingDrafts,
+    activeTuning,
+    availableToolNames,
+    effectiveModelId,
+    shouldIncludeModelId,
+    updateTuning,
+  } = params
+  const queryClient = useQueryClient()
+  const pushToast = useStudioToast()
+  const [optimisticExecutedPlanIds, setOptimisticExecutedPlanIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  )
+  const executingPlanIdsRef = useRef<Set<string>>(new Set())
+  const lastSyncedModeSeqRef = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => {
+    if (activeSessionId === null) return
+    const latestModeChange = findLatestSessionModeChange(persistedEvents, liveEvents)
+    if (!latestModeChange) return
+    const lastSyncedSeq = lastSyncedModeSeqRef.current.get(activeSessionId) ?? 0
+    if (latestModeChange.seq <= lastSyncedSeq) return
+    lastSyncedModeSeqRef.current.set(activeSessionId, latestModeChange.seq)
+    updateTuning((current) =>
+      current.executionMode === latestModeChange.executionMode
+        ? current
+        : { ...current, executionMode: latestModeChange.executionMode },
+    )
+  }, [activeSessionId, liveEvents, persistedEvents, updateTuning])
+
+  const projectedPlans = useMemo(
+    () =>
+      projectSessionPlans({
+        persistedEvents,
+        liveEvents,
+        streamingDrafts,
+        optimisticExecutedPlanIds,
+      }),
+    [liveEvents, optimisticExecutedPlanIds, persistedEvents, streamingDrafts],
+  )
+
+  const executePlan = useCallback(
+    (planId: string) => {
+      if (activeSessionId === null || executingPlanIdsRef.current.has(planId)) return
+      executingPlanIdsRef.current.add(planId)
+      setOptimisticExecutedPlanIds((previous) => updateOptimisticPlanIdSet(previous, planId, true))
+      updateTuning((current) =>
+        current.executionMode === DEFAULT_EXECUTION_MODE
+          ? current
+          : { ...current, executionMode: DEFAULT_EXECUTION_MODE },
+      )
+      const planTuning = buildExecutePlanTuningPayload(activeTuning, availableToolNames)
+      void rpcClient
+        .call('agent/executePlan', {
+          sessionId: activeSessionId,
+          planId,
+          ...(shouldIncludeModelId ? { modelId: effectiveModelId } : {}),
+          ...planTuning,
+        })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+          void queryClient.invalidateQueries({
+            queryKey: STUDIO_QUERY_KEYS.agentThread(activeSessionId),
+          })
+        })
+        .catch((error: unknown) => {
+          if (isPlanAlreadyResolvedError(error)) {
+            void queryClient.invalidateQueries({
+              queryKey: STUDIO_QUERY_KEYS.agentThread(activeSessionId),
+            })
+            return
+          }
+          executingPlanIdsRef.current.delete(planId)
+          setOptimisticExecutedPlanIds((previous) =>
+            updateOptimisticPlanIdSet(previous, planId, false),
+          )
+          pushToast({
+            tone: 'error',
+            message: extractErrorMessage(error) ?? EXECUTE_PLAN_ERROR_FALLBACK,
+          })
+        })
+    },
+    [
+      activeSessionId,
+      activeTuning,
+      availableToolNames,
+      effectiveModelId,
+      pushToast,
+      queryClient,
+      rpcClient,
+      shouldIncludeModelId,
+      updateTuning,
+    ],
+  )
+
+  return { projectedPlans, executePlan }
+}
+
+function useConversationActionCallbacks(params: {
+  readonly activeSessionId: string | null
+  readonly activeStreamingTurnId: string | null
+  readonly mutations: ReturnType<typeof useConversationMutations>
+  readonly startNewSession: () => void
+  readonly updateTuning: (
+    updater: (current: AgentSessionTuningState) => AgentSessionTuningState,
+  ) => void
+}) {
+  const { activeSessionId, activeStreamingTurnId, mutations, startNewSession, updateTuning } =
+    params
+
+  const submitMessage = useCallback(
+    (input: string | AgentComposerSubmission) => {
+      mutations.sendMutation.mutate(normalizeSubmission(input))
+    },
+    [mutations.sendMutation],
+  )
+  const stopStreaming = useCallback(() => {
+    if (activeStreamingTurnId !== null) {
+      mutations.cancelMutation.mutate({ turnId: activeStreamingTurnId })
+      return
+    }
+    if (activeSessionId !== null) {
+      mutations.cancelMutation.mutate({ sessionId: activeSessionId })
+    }
+  }, [activeSessionId, activeStreamingTurnId, mutations.cancelMutation])
+  const resolveApproval = useCallback(
+    (approvalId: string, decision: ApprovalDecision, resolveOptions?: ApprovalResolveOptions) => {
+      mutations.approvalMutation.mutate({
+        approvalId,
+        decision,
+        ...(resolveOptions?.reason !== undefined ? { reason: resolveOptions.reason } : {}),
+        ...(resolveOptions?.editedArgs !== undefined
+          ? { editedArgs: resolveOptions.editedArgs }
+          : {}),
+      })
+    },
+    [mutations.approvalMutation],
+  )
+  const forkSession = useCallback(
+    (sessionId: string, upToSeq?: number) => {
+      mutations.forkSessionMutation.mutate({
+        sessionId,
+        ...(upToSeq !== undefined ? { upToSeq } : {}),
+      })
+    },
+    [mutations.forkSessionMutation],
+  )
+  const setDefaultModel = useCallback(
+    (modelId: string) => mutations.setDefaultModelMutation.mutate(modelId),
+    [mutations.setDefaultModelMutation],
+  )
+  const archiveSession = useCallback(
+    (sessionId: string) => mutations.archiveSessionMutation.mutate(sessionId),
+    [mutations.archiveSessionMutation],
+  )
+  const unarchiveSession = useCallback(
+    (sessionId: string) => mutations.unarchiveSessionMutation.mutate(sessionId),
+    [mutations.unarchiveSessionMutation],
+  )
+  const deleteSession = useCallback(
+    (sessionId: string) => mutations.deleteSessionMutation.mutate(sessionId),
+    [mutations.deleteSessionMutation],
+  )
+  const createSlashHandlers = useCallback(
+    (callbacks: { readonly onOpenSettings: () => void }): AgentComposerSlashHandlers => {
+      const { onTogglePlanMode, onChangeApprovalMode } = buildTuningComposerCallbacks(updateTuning)
+      return {
+        onNewSession: startNewSession,
+        ...(activeSessionId !== null ? { onForkSession: () => forkSession(activeSessionId) } : {}),
+        onOpenSettings: callbacks.onOpenSettings,
+        onTogglePlanMode,
+        onChangeApprovalMode,
+      }
+    },
+    [activeSessionId, forkSession, startNewSession, updateTuning],
+  )
+
+  return {
+    submitMessage,
+    stopStreaming,
+    resolveApproval,
+    forkSession,
+    setDefaultModel,
+    archiveSession,
+    unarchiveSession,
+    deleteSession,
+    createSlashHandlers,
+  }
+}
+
 /**
  * Shared stateful controller powering both {@link AgentWorkspacePage} and the docked
  * companion pane so main and branch conversations can run concurrently with independent
@@ -724,7 +1003,6 @@ export function useAgentConversationController(
     },
     [isControlled, onExternalSessionIdChange],
   )
-
   const startNewSession = useCallback(() => selectSession(null), [selectSession])
 
   const availableToolNames = useMemo(
@@ -802,77 +1080,27 @@ export function useAgentConversationController(
     () => resetTuningByKey(activeSessionId),
     [activeSessionId, resetTuningByKey],
   )
-  const submitMessage = useCallback(
-    (input: string | AgentComposerSubmission) => {
-      mutations.sendMutation.mutate(normalizeSubmission(input))
-    },
-    [mutations.sendMutation],
-  )
-  const executeApprovedPlan = useCallback(() => {
-    updateTuning((current) => ({ ...current, executionMode: DEFAULT_EXECUTION_MODE }))
-    mutations.sendMutation.mutate({
-      text: PLAN_EXECUTION_PROMPT,
-      executionModeOverride: DEFAULT_EXECUTION_MODE,
-    })
-  }, [mutations.sendMutation, updateTuning])
-  const stopStreaming = useCallback(() => {
-    if (activeStreamingTurnId !== null) {
-      mutations.cancelMutation.mutate({ turnId: activeStreamingTurnId })
-      return
-    }
-    if (activeSessionId !== null) {
-      mutations.cancelMutation.mutate({ sessionId: activeSessionId })
-    }
-  }, [activeSessionId, activeStreamingTurnId, mutations.cancelMutation])
-  const resolveApproval = useCallback(
-    (approvalId: string, decision: ApprovalDecision, resolveOptions?: ApprovalResolveOptions) => {
-      mutations.approvalMutation.mutate({
-        approvalId,
-        decision,
-        ...(resolveOptions?.reason !== undefined ? { reason: resolveOptions.reason } : {}),
-        ...(resolveOptions?.editedArgs !== undefined
-          ? { editedArgs: resolveOptions.editedArgs }
-          : {}),
-      })
-    },
-    [mutations.approvalMutation],
-  )
-  const forkSession = useCallback(
-    (sessionId: string, upToSeq?: number) => {
-      mutations.forkSessionMutation.mutate({
-        sessionId,
-        ...(upToSeq !== undefined ? { upToSeq } : {}),
-      })
-    },
-    [mutations.forkSessionMutation],
-  )
-  const setDefaultModel = useCallback(
-    (modelId: string) => mutations.setDefaultModelMutation.mutate(modelId),
-    [mutations.setDefaultModelMutation],
-  )
-  const archiveSession = useCallback(
-    (sessionId: string) => mutations.archiveSessionMutation.mutate(sessionId),
-    [mutations.archiveSessionMutation],
-  )
-  const createSlashHandlers = useCallback(
-    (callbacks: {
-      readonly onOpenTuning: () => void
-      readonly onOpenCapabilities: () => void
-    }): AgentComposerSlashHandlers => {
-      const { onTogglePlanMode, onChangeApprovalMode } = buildTuningComposerCallbacks(updateTuning)
-      return {
-        onNewSession: startNewSession,
-        ...(activeSessionId !== null ? { onForkSession: () => forkSession(activeSessionId) } : {}),
-        onOpenTuning: callbacks.onOpenTuning,
-        onOpenCapabilities: callbacks.onOpenCapabilities,
-        onApplyPersonaPrompt: (prompt: string) =>
-          updateTuning((current) => ({ ...current, systemPrompt: prompt })),
-        onTogglePlanMode,
-        onChangeApprovalMode,
-      }
-    },
-    [activeSessionId, forkSession, startNewSession, updateTuning],
-  )
+
+  const { projectedPlans, executePlan } = useSessionPlanExecution({
+    rpcClient,
+    activeSessionId,
+    persistedEvents: earlierPagination.mergedPersistedEvents,
+    liveEvents,
+    streamingDrafts,
+    activeTuning,
+    availableToolNames,
+    effectiveModelId,
+    shouldIncludeModelId,
+    updateTuning,
+  })
+
+  const actionCallbacks = useConversationActionCallbacks({
+    activeSessionId,
+    activeStreamingTurnId,
+    mutations,
+    startNewSession,
+    updateTuning,
+  })
 
   const pendingApprovalVariables = mutations.approvalMutation.isPending
     ? mutations.approvalMutation.variables
@@ -881,12 +1109,15 @@ export function useAgentConversationController(
   return {
     activeSessionId,
     sessions: queries.sessions,
+    archivedSessions: queries.archivedSessions,
     activeSession: queries.activeSession,
     isDbOffline: queries.isDbOffline,
     titlesBySessionId,
     persistedEvents: earlierPagination.mergedPersistedEvents,
     liveEvents,
     streamingDrafts,
+    sessionPlans: projectedPlans.plans,
+    sessionPlansById: projectedPlans.plansById,
     hasEarlierMessages: earlierPagination.hasEarlierMessages,
     isLoadingEarlier: earlierPagination.isLoadingEarlier,
     mergedApprovals,
@@ -901,7 +1132,6 @@ export function useAgentConversationController(
     defaultSystemPromptPlaceholder: queries.defaultSystemPromptPlaceholder,
     tools: queries.tools,
     skills: queries.skills,
-    profiles: queries.profiles,
     enabledToolsCount,
     activeTuning,
     activeOverrideCount,
@@ -914,59 +1144,44 @@ export function useAgentConversationController(
     selectSession,
     startNewSession,
     loadEarlier: earlierPagination.handleLoadEarlier,
-    submitMessage,
-    executeApprovedPlan,
-    stopStreaming,
-    resolveApproval,
-    setDefaultModel,
-    archiveSession,
-    forkSession,
+    executePlan,
     updateTuning,
     resetTuning,
-    createSlashHandlers,
+    ...actionCallbacks,
   }
 }
 
-/** Shared drawer visibility state and slash-command handlers for Agent conversation surfaces. */
+/** Shared unified settings drawer visibility state and slash-command handlers. */
 export interface AgentDrawerControls {
-  readonly isTuningOpen: boolean
-  readonly isCapabilitiesOpen: boolean
-  readonly openTuning: () => void
-  readonly closeTuning: () => void
-  readonly openCapabilities: () => void
-  readonly closeCapabilities: () => void
+  readonly isSettingsOpen: boolean
+  readonly openSettings: () => void
+  readonly closeSettings: () => void
   readonly slashHandlers: AgentComposerSlashHandlers
 }
 
 /**
- * Manage tuning and capabilities drawer visibility together with memoized slash-command handlers
+ * Manage unified session settings drawer visibility together with memoized slash-command handlers
  * shared by {@link AgentWorkspacePage} and {@link AgentCompanionPane}.
  *
  * @param createSlashHandlers - Factory returned by {@link useAgentConversationController}.
- * @returns Drawer open states, toggle callbacks, and wired slash handlers.
+ * @returns Settings drawer state, toggle callbacks, and wired slash handlers.
  */
 export function useAgentDrawerControls(
   createSlashHandlers: AgentConversationController['createSlashHandlers'],
 ): AgentDrawerControls {
-  const [isTuningOpen, setIsTuningOpen] = useState(false)
-  const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
-  const openTuning = useCallback(() => setIsTuningOpen(true), [])
-  const closeTuning = useCallback(() => setIsTuningOpen(false), [])
-  const openCapabilities = useCallback(() => setIsCapabilitiesOpen(true), [])
-  const closeCapabilities = useCallback(() => setIsCapabilitiesOpen(false), [])
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const openSettings = useCallback(() => setIsSettingsOpen(true), [])
+  const closeSettings = useCallback(() => setIsSettingsOpen(false), [])
 
   const slashHandlers = useMemo(
-    () => createSlashHandlers({ onOpenTuning: openTuning, onOpenCapabilities: openCapabilities }),
-    [createSlashHandlers, openCapabilities, openTuning],
+    () => createSlashHandlers({ onOpenSettings: openSettings }),
+    [createSlashHandlers, openSettings],
   )
 
   return {
-    isTuningOpen,
-    isCapabilitiesOpen,
-    openTuning,
-    closeTuning,
-    openCapabilities,
-    closeCapabilities,
+    isSettingsOpen,
+    openSettings,
+    closeSettings,
     slashHandlers,
   }
 }

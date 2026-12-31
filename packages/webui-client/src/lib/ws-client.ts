@@ -39,6 +39,9 @@ const DEFAULT_WS_UNAUTHORIZED_REASON = 'WebSocket authentication expired'
 const DEFAULT_AGENT_STREAM_EVENT_TYPE = 'agent.event'
 const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
 const DEFAULT_APPROVAL_STATUS = 'pending'
+const APPROVAL_RESOLVED_KIND = 'resolved'
+const APPROVAL_ID_KEYS = ['id', 'approvalId'] as const
+const SYSTEM_NOTICE_RESTARTING_KIND = 'restarting'
 const DEFAULT_SYSTEM_NOTICE_MESSAGE = '收到一条系统通知'
 const CONTENT_BLOCK_TYPE_TEXT = 'text'
 const CONTENT_BLOCK_TYPE_THINKING = 'thinking'
@@ -46,6 +49,8 @@ const CONTENT_BLOCK_TYPE_TOOL_USE = 'tool_use'
 const CHUNK_TYPE_TEXT_DELTA = 'text_delta'
 const CHUNK_TYPE_THINKING_DELTA = 'thinking_delta'
 const CHUNK_TYPE_BLOCK_START = 'block_start'
+const CHUNK_TYPE_TOOL_INPUT_DELTA = 'tool_input_delta'
+const CHUNK_TYPE_BLOCK_STOP = 'block_stop'
 const CHUNK_TYPE_MESSAGE_STOP = 'message_stop'
 
 /** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks. */
@@ -367,7 +372,30 @@ function toAgentTurnDelta(payload: unknown, timestamp: number): AgentTurnDeltaIn
     chunk.blockType === CONTENT_BLOCK_TYPE_TOOL_USE &&
     typeof chunk.toolName === 'string'
   ) {
-    return { ...baseDelta, toolName: chunk.toolName }
+    return {
+      ...baseDelta,
+      toolName: chunk.toolName,
+      ...(typeof chunk.index === 'number' ? { toolCallIndex: chunk.index } : {}),
+      ...(typeof chunk.toolUseId === 'string' ? { toolCallId: chunk.toolUseId } : {}),
+    }
+  }
+  if (
+    chunk.type === CHUNK_TYPE_TOOL_INPUT_DELTA &&
+    typeof chunk.index === 'number' &&
+    typeof chunk.partialJson === 'string'
+  ) {
+    return {
+      ...baseDelta,
+      toolCallIndex: chunk.index,
+      toolInputDelta: chunk.partialJson,
+    }
+  }
+  if (chunk.type === CHUNK_TYPE_BLOCK_STOP && typeof chunk.index === 'number') {
+    return {
+      ...baseDelta,
+      toolCallIndex: chunk.index,
+      isToolCallComplete: true,
+    }
   }
   if (chunk.type === CHUNK_TYPE_MESSAGE_STOP) {
     return { ...baseDelta, isComplete: true }
@@ -426,7 +454,7 @@ function normalizeApprovalFromEvent(
 
 function formatSystemNotice(payload: unknown): string {
   if (isRecord(payload) && typeof payload.reason === 'string') {
-    return payload.kind === 'restarting'
+    return payload.kind === SYSTEM_NOTICE_RESTARTING_KIND
       ? `服务正在重启：${payload.reason}`
       : `系统通知：${payload.reason}`
   }
@@ -551,9 +579,9 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
   #handleApprovalDelta(payload: Readonly<Record<string, unknown>>): void {
     const state = this.#store.getState()
     const eventRecord = isRecord(payload.event) ? payload.event : payload
-    const approvalId = readFirstOptionalString(eventRecord, ['id', 'approvalId'])
+    const approvalId = readFirstOptionalString(eventRecord, APPROVAL_ID_KEYS)
 
-    if (approvalId && payload.kind === 'resolved') {
+    if (approvalId && payload.kind === APPROVAL_RESOLVED_KIND) {
       state.resolveApprovalItem(approvalId)
     } else if (approvalId) {
       const normalized = normalizeApprovalFromEvent(eventRecord, approvalId)

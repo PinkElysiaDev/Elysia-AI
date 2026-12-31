@@ -312,7 +312,8 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
     />
   )
   const topBanners = props.topBanners ?? renderDefaultTopBanners(props, wsStatus, isReducedMotion)
-  const isCompanionOpen = props.isCompanionOpen === true
+  const isCompanionButtonActive = props.isCompanionOpen === true
+  const hasRightPane = Boolean(props.companionPane)
   const requestedCompanionWidthPx = props.companionWidthPx ?? DEFAULT_AGENT_COMPANION_WIDTH_PX
   const effectiveCompanionWidthPx = resolveEffectiveCompanionWidthPx(
     requestedCompanionWidthPx,
@@ -320,7 +321,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
     isDesktop,
   )
   const shellRootStyle = {
-    [RIGHT_DOCK_WIDTH_CSS_VAR]: isCompanionOpen
+    [RIGHT_DOCK_WIDTH_CSS_VAR]: hasRightPane
       ? `${String(effectiveCompanionWidthPx + COMPANION_GUTTER_PX)}px`
       : ZERO_DOCK_WIDTH_CSS,
   } as CSSProperties
@@ -353,7 +354,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
                 wsStatusBadge={wsStatusBadge}
                 pendingApprovalBadge={pendingApprovalBadge}
                 theme={props.theme}
-                isCompanionOpen={isCompanionOpen}
+                isCompanionOpen={isCompanionButtonActive}
                 onOpenCommandPalette={props.onOpenCommandPalette}
                 onToggleCompanion={props.onToggleCompanion}
                 onToggleInspector={props.onToggleInspector}

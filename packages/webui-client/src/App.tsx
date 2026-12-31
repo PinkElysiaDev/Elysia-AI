@@ -32,6 +32,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { AgentCompanionPane } from './components/agent/AgentCompanionPane.tsx'
 import type { AgentPageContextChip } from './components/agent/AgentComposerDock.tsx'
 import { isPlainRecord } from './components/agent/agent-session-tuning.ts'
+import { PlanDetailPane } from './components/agent/PlanDetailPane.tsx'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
 import { PluginCustomNavPageHost } from './components/PluginUiHost.tsx'
@@ -941,10 +942,13 @@ function useShellUiSlice() {
       isAgentCompanionOpen: state.isAgentCompanionOpen,
       agentCompanionWidthPx: state.agentCompanionWidthPx,
       agentCompanionSessionId: state.agentCompanionSessionId,
+      activePlanSelection: state.activePlanSelection,
+      activeChatPlanSnapshot: state.activeChatPlanSnapshot,
       toggleAgentCompanion: state.toggleAgentCompanion,
       setAgentCompanionOpen: state.setAgentCompanionOpen,
       setAgentCompanionWidthPx: state.setAgentCompanionWidthPx,
       setAgentCompanionSessionId: state.setAgentCompanionSessionId,
+      closePlanSelection: state.closePlanSelection,
       hasUnsavedDraft: state.hasUnsavedDraft,
       unsavedDraftLabel: state.unsavedDraftLabel,
       unsavedDrafts: state.unsavedDrafts,
@@ -1210,6 +1214,62 @@ function useWorkbenchActions(params: {
   }
 }
 
+function renderRightCompanionPane(params: {
+  readonly effectiveRouteKind: StudioRouteKind
+  readonly ui: ReturnType<typeof useShellUiSlice>
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly isReadOnly: boolean
+  readonly currentPageChip: AgentPageContextChip | null
+  readonly onResizingChange: (isResizing: boolean) => void
+  readonly onOpenCompanionInMain: (sessionId: string | null) => void
+}): JSX.Element | null {
+  const { ui } = params
+  const planSelection = ui.activePlanSelection
+  const planSnapshot = ui.activeChatPlanSnapshot
+
+  if (
+    params.effectiveRouteKind === StudioRouteKind.CHAT &&
+    planSelection !== null &&
+    planSnapshot !== null &&
+    planSelection.sessionId === planSnapshot.sessionId
+  ) {
+    const selectedPlan = planSnapshot.plansById.get(planSelection.planId)
+    if (selectedPlan) {
+      return (
+        <PlanDetailPane
+          plan={selectedPlan}
+          widthPx={ui.agentCompanionWidthPx}
+          isReadOnly={planSnapshot.isReadOnly}
+          isSubmitting={planSnapshot.isSubmitting}
+          onResizeWidthPx={ui.setAgentCompanionWidthPx}
+          onResizingChange={params.onResizingChange}
+          onExecutePlan={planSnapshot.onExecutePlan}
+          onClose={() => {
+            planSnapshot.onDismissPlan?.(selectedPlan.planId)
+            ui.closePlanSelection()
+          }}
+        />
+      )
+    }
+  }
+
+  if (!ui.isAgentCompanionOpen) return null
+
+  return (
+    <AgentCompanionPane
+      rpcClient={params.rpcClient}
+      isReadOnly={params.isReadOnly}
+      widthPx={ui.agentCompanionWidthPx}
+      sessionId={ui.agentCompanionSessionId}
+      currentPageChip={params.currentPageChip}
+      onResizeWidthPx={ui.setAgentCompanionWidthPx}
+      onResizingChange={params.onResizingChange}
+      onChangeSessionId={ui.setAgentCompanionSessionId}
+      onOpenInMainWorkspace={params.onOpenCompanionInMain}
+    />
+  )
+}
+
 function StudioWorkbench(props: {
   readonly rpcClient: ControlPlaneRpcClient
   readonly queryClient: QueryClient
@@ -1304,19 +1364,15 @@ function StudioWorkbench(props: {
     navigateGuarded: navigation.navigateGuarded,
   })
 
-  const companionPane = ui.isAgentCompanionOpen ? (
-    <AgentCompanionPane
-      rpcClient={props.rpcClient}
-      isReadOnly={isReadOnly}
-      widthPx={ui.agentCompanionWidthPx}
-      sessionId={ui.agentCompanionSessionId}
-      currentPageChip={currentPageChip}
-      onResizeWidthPx={ui.setAgentCompanionWidthPx}
-      onResizingChange={setIsCompanionResizing}
-      onChangeSessionId={ui.setAgentCompanionSessionId}
-      onOpenInMainWorkspace={actions.handleOpenCompanionInMain}
-    />
-  ) : null
+  const companionPane = renderRightCompanionPane({
+    effectiveRouteKind: effectiveRoute.kind,
+    ui,
+    rpcClient: props.rpcClient,
+    isReadOnly,
+    currentPageChip,
+    onResizingChange: setIsCompanionResizing,
+    onOpenCompanionInMain: actions.handleOpenCompanionInMain,
+  })
 
   return (
     <>

@@ -1,20 +1,25 @@
-import { Maximize2, Plus, SlidersHorizontal, Wrench } from 'lucide-react'
-import { type JSX, type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef } from 'react'
+import { Maximize2, Plus, SlidersHorizontal } from 'lucide-react'
+import { type JSX, useMemo, useState } from 'react'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
-  clampAgentCompanionWidthPx,
-  MAX_AGENT_COMPANION_WIDTH_PX,
-  MIN_AGENT_COMPANION_WIDTH_PX,
-} from '../../lib/store.ts'
-import { StudioButton, StudioSelect, type StudioSelectOptionItem } from '../ui/index.ts'
+  StudioBadge,
+  StudioButton,
+  StudioSelect,
+  type StudioSelectOptionItem,
+} from '../ui/index.ts'
 import { AgentApprovalPanel } from './AgentApprovalPanel.tsx'
-import { AgentCapabilitiesDrawer } from './AgentCapabilitiesDrawer.tsx'
 import { AgentComposerDock, type AgentPageContextChip } from './AgentComposerDock.tsx'
 import { AgentMessageTimeline } from './AgentMessageTimeline.tsx'
-import { AgentTuningDrawer } from './AgentTuningDrawer.tsx'
-import { buildTuningComposerCallbacks } from './agent-session-tuning.ts'
+import { ArchivedSessionBanner } from './AgentSessionRail.tsx'
+import { AgentSessionSettingsDrawer } from './AgentSessionSettingsDrawer.tsx'
+import { ARCHIVED_SESSION_STATUS, buildTuningComposerCallbacks } from './agent-session-tuning.ts'
 import {
-  type AgentConversationController,
+  PlanDetailPane,
+  RIGHT_PANE_CARD_CLASS,
+  RIGHT_PANE_WRAPPER_CLASS,
+  RightPaneResizeGutter,
+} from './PlanDetailPane.tsx'
+import {
   useAgentConversationController,
   useAgentDrawerControls,
 } from './useAgentConversationController.ts'
@@ -23,30 +28,19 @@ const COMPANION_PANE_TEST_ID = 'agent-companion-pane'
 const COMPANION_RESIZE_HANDLE_TEST_ID = 'agent-companion-resize-handle'
 const COMPANION_NEW_BTN_TEST_ID = 'agent-companion-new-btn'
 const COMPANION_MAXIMIZE_BTN_TEST_ID = 'agent-companion-maximize-btn'
-const COMPANION_CAPABILITIES_BTN_TEST_ID = 'agent-companion-capabilities-btn'
-const COMPANION_TUNING_BTN_TEST_ID = 'agent-companion-tuning-btn'
+const SESSION_SETTINGS_BTN_TEST_ID = 'agent-session-settings-btn'
 const COMPANION_SESSION_DRAFT_VALUE = '__new__'
 const COMPANION_SESSION_DRAFT_LABEL = '支线新对话'
 const COMPANION_PANE_ARIA_LABEL = '伴随式 Agent 对话'
 const COMPANION_SESSION_SELECT_ARIA_LABEL = '切换侧栏对话会话'
 const COMPANION_NEW_TITLE = '新建支线对话'
-const COMPANION_CAPABILITIES_TITLE = '工具与技能'
-const COMPANION_TUNING_TITLE = '对话参数'
+const COMPANION_SETTINGS_TITLE = '会话配置与工具'
 const COMPANION_MAXIMIZE_TITLE = '在主工作台打开'
 const COMPANION_RESIZE_ARIA_LABEL = '拖动调整侧栏对话宽度'
 const COMPANION_FALLBACK_SESSION_PREFIX = '会话 '
 const COMPANION_SESSION_SHORT_ID_LEN = 8
 const COMPANION_DRAFT_COMPOSER_KEY = 'companion-draft'
 
-const PANE_WRAPPER_CLASS = 'flex h-full w-full min-w-0'
-const RESIZE_GUTTER_CLASS =
-  'hidden lg:flex relative w-2 shrink-0 h-full items-center justify-center group'
-const RESIZE_HANDLE_CLASS =
-  'absolute inset-0 m-0 border-0 h-full w-full cursor-col-resize bg-transparent'
-const RESIZE_GRIP_PILL_CLASS =
-  'pointer-events-none h-8 w-1 rounded-full bg-[var(--studio-hairline-strong)] opacity-60 group-hover:opacity-100 group-hover:bg-[var(--studio-accent)] group-active:opacity-100 group-active:bg-[var(--studio-accent)] transition-colors'
-const PANE_CARD_CLASS =
-  'flex-1 min-w-0 h-full flex flex-col min-h-0 overflow-clip rounded-[16px] border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] shadow-[var(--studio-shadow-key)]'
 const HEADER_CLASS =
   'h-11 px-2.5 flex items-center justify-between gap-1.5 studio-glass studio-hairline-b shrink-0'
 
@@ -70,12 +64,6 @@ export interface AgentCompanionPaneProps {
   readonly onChangeSessionId: (sessionId: string | null) => void
   /** Navigate to `/chat` with the companion session active and close the side pane. */
   readonly onOpenInMainWorkspace: (sessionId: string | null) => void
-}
-
-interface ResizeDragState {
-  readonly pointerId: number
-  readonly startX: number
-  readonly startWidthPx: number
 }
 
 function formatSessionOptionLabel(sessionId: string, title: string | undefined): string {
@@ -111,10 +99,10 @@ function buildCompanionSessionOptions(
 function CompanionPaneHeader(props: {
   readonly sessionOptions: readonly StudioSelectOptionItem[]
   readonly activeSessionId: string | null
+  readonly activeOverrideCount: number
   readonly onSelectSession: (sessionId: string | null) => void
   readonly onStartNewSession: () => void
-  readonly onOpenCapabilities: () => void
-  readonly onOpenTuning: () => void
+  readonly onOpenSettings: () => void
   readonly onOpenInMainWorkspace: () => void
 }): JSX.Element {
   return (
@@ -146,23 +134,16 @@ function CompanionPaneHeader(props: {
         <StudioButton
           variant="ghost"
           size="xs"
-          isIconOnly
-          icon={Wrench}
-          title={COMPANION_CAPABILITIES_TITLE}
-          aria-label={COMPANION_CAPABILITIES_TITLE}
-          data-testid={COMPANION_CAPABILITIES_BTN_TEST_ID}
-          onClick={props.onOpenCapabilities}
-        />
-        <StudioButton
-          variant="ghost"
-          size="xs"
-          isIconOnly
           icon={SlidersHorizontal}
-          title={COMPANION_TUNING_TITLE}
-          aria-label={COMPANION_TUNING_TITLE}
-          data-testid={COMPANION_TUNING_BTN_TEST_ID}
-          onClick={props.onOpenTuning}
-        />
+          title={COMPANION_SETTINGS_TITLE}
+          aria-label={COMPANION_SETTINGS_TITLE}
+          data-testid={SESSION_SETTINGS_BTN_TEST_ID}
+          onClick={props.onOpenSettings}
+        >
+          {props.activeOverrideCount > 0 && (
+            <StudioBadge tone="accent">{props.activeOverrideCount}</StudioBadge>
+          )}
+        </StudioButton>
         <StudioButton
           variant="ghost"
           size="xs"
@@ -178,106 +159,6 @@ function CompanionPaneHeader(props: {
   )
 }
 
-function useCompanionResizeHandle(
-  widthPx: number,
-  onResizeWidthPx: (nextWidthPx: number) => void,
-  onResizingChange?: (isResizing: boolean) => void,
-) {
-  const dragRef = useRef<ResizeDragState | null>(null)
-  const onResizingChangeRef = useRef(onResizingChange)
-  onResizingChangeRef.current = onResizingChange
-
-  useEffect(() => {
-    return () => {
-      if (dragRef.current !== null) {
-        dragRef.current = null
-        onResizingChangeRef.current?.(false)
-      }
-    }
-  }, [])
-
-  const handlePointerDown = (event: ReactPointerEvent<HTMLHRElement>): void => {
-    event.preventDefault()
-    event.currentTarget.setPointerCapture?.(event.pointerId)
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startWidthPx: widthPx,
-    }
-    onResizingChangeRef.current?.(true)
-  }
-
-  const handlePointerMove = (event: ReactPointerEvent<HTMLHRElement>): void => {
-    const drag = dragRef.current
-    if (drag === null || drag.pointerId !== event.pointerId) return
-    const deltaX = drag.startX - event.clientX
-    onResizeWidthPx(clampAgentCompanionWidthPx(drag.startWidthPx + deltaX))
-  }
-
-  const handlePointerUp = (event: ReactPointerEvent<HTMLHRElement>): void => {
-    const drag = dragRef.current
-    if (drag === null || drag.pointerId !== event.pointerId) return
-    event.currentTarget.releasePointerCapture?.(event.pointerId)
-    dragRef.current = null
-    onResizingChangeRef.current?.(false)
-  }
-
-  return { handlePointerDown, handlePointerMove, handlePointerUp }
-}
-
-/** Props accepted by {@link AgentSessionDrawers}. */
-export interface AgentSessionDrawersProps {
-  readonly controller: AgentConversationController
-  readonly isReadOnly: boolean
-  readonly isTuningOpen: boolean
-  readonly isCapabilitiesOpen: boolean
-  readonly onCloseTuning: () => void
-  readonly onCloseCapabilities: () => void
-}
-
-/**
- * Shared tuning and capabilities drawer pair rendered by both {@link AgentWorkspacePage}
- * and {@link AgentCompanionPane}.
- *
- * @param props - Active conversation controller, read-only guard, and drawer open controls.
- * @returns Paired tuning and capabilities slide-over drawers.
- */
-export function AgentSessionDrawers(props: AgentSessionDrawersProps): JSX.Element {
-  const { controller } = props
-  return (
-    <>
-      <AgentTuningDrawer
-        isOpen={props.isTuningOpen}
-        onClose={props.onCloseTuning}
-        isReadOnly={props.isReadOnly}
-        models={controller.models}
-        effectiveModelId={controller.effectiveModelId}
-        configuredDefaultModel={controller.configuredDefaultModel}
-        isSettingDefaultModel={controller.isSettingDefaultModel}
-        onSelectModelId={controller.selectModelId}
-        onSetDefaultModel={controller.setDefaultModel}
-        tuning={controller.activeTuning}
-        onUpdateTuning={controller.updateTuning}
-        onResetTuning={controller.resetTuning}
-        tools={controller.tools}
-        profiles={controller.profiles}
-        tokenUsage={controller.activeSession?.tokenUsage}
-        defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
-      />
-
-      <AgentCapabilitiesDrawer
-        isOpen={props.isCapabilitiesOpen}
-        onClose={props.onCloseCapabilities}
-        isReadOnly={props.isReadOnly}
-        tuning={controller.activeTuning}
-        onUpdateTuning={controller.updateTuning}
-        tools={controller.tools}
-        skills={controller.skills}
-      />
-    </>
-  )
-}
-
 /**
  * Peer-sibling resizable Agent companion card docked alongside the main workspace card on
  * desktop (`lg+`) and presented as a floating overlay card on narrower viewports.
@@ -289,6 +170,10 @@ export function AgentSessionDrawers(props: AgentSessionDrawersProps): JSX.Elemen
  */
 export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element {
   const currentPageChip = props.currentPageChip ?? null
+  const [selectedPlanState, setSelectedPlanState] = useState<{
+    readonly sessionId: string | null
+    readonly planId: string
+  } | null>(null)
 
   const controller = useAgentConversationController({
     rpcClient: props.rpcClient,
@@ -297,20 +182,28 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
     currentPageChip,
   })
   const drawers = useAgentDrawerControls(controller.createSlashHandlers)
-  const resize = useCompanionResizeHandle(
-    props.widthPx,
-    props.onResizeWidthPx,
-    props.onResizingChange,
-  )
+
+  const activeSessionId = controller.activeSessionId
+  const isSessionArchived = controller.activeSession?.status === ARCHIVED_SESSION_STATUS
+  const selectedPlanId =
+    selectedPlanState !== null && selectedPlanState.sessionId === activeSessionId
+      ? selectedPlanState.planId
+      : null
+  const setSelectedPlanId = (planId: string | null): void => {
+    setSelectedPlanState(planId !== null ? { sessionId: activeSessionId, planId } : null)
+  }
+
+  const selectedPlan =
+    selectedPlanId !== null ? (controller.sessionPlansById.get(selectedPlanId) ?? null) : null
 
   const sessionOptions = useMemo(
     () =>
       buildCompanionSessionOptions(
         controller.sessions,
-        controller.activeSessionId,
+        activeSessionId,
         controller.titlesBySessionId,
       ),
-    [controller.activeSessionId, controller.sessions, controller.titlesBySessionId],
+    [activeSessionId, controller.sessions, controller.titlesBySessionId],
   )
 
   const tuningCallbacks = useMemo(
@@ -318,110 +211,125 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
     [controller.updateTuning],
   )
 
-  const activeSessionId = controller.activeSessionId
-
   return (
-    <div className={PANE_WRAPPER_CLASS}>
-      <div className={RESIZE_GUTTER_CLASS}>
-        <hr
-          aria-orientation="vertical"
-          aria-label={COMPANION_RESIZE_ARIA_LABEL}
-          aria-valuemin={MIN_AGENT_COMPANION_WIDTH_PX}
-          aria-valuemax={MAX_AGENT_COMPANION_WIDTH_PX}
-          aria-valuenow={props.widthPx}
-          data-testid={COMPANION_RESIZE_HANDLE_TEST_ID}
-          onPointerDown={resize.handlePointerDown}
-          onPointerMove={resize.handlePointerMove}
-          onPointerUp={resize.handlePointerUp}
-          onPointerCancel={resize.handlePointerUp}
-          className={RESIZE_HANDLE_CLASS}
-        />
-        <span aria-hidden className={RESIZE_GRIP_PILL_CLASS} />
-      </div>
+    <div className={RIGHT_PANE_WRAPPER_CLASS}>
+      <RightPaneResizeGutter
+        widthPx={props.widthPx}
+        ariaLabel={COMPANION_RESIZE_ARIA_LABEL}
+        testId={COMPANION_RESIZE_HANDLE_TEST_ID}
+        onResizeWidthPx={props.onResizeWidthPx}
+        onResizingChange={props.onResizingChange}
+      />
 
-      <aside
-        data-testid={COMPANION_PANE_TEST_ID}
-        aria-label={COMPANION_PANE_ARIA_LABEL}
-        className={PANE_CARD_CLASS}
-      >
-        <CompanionPaneHeader
-          sessionOptions={sessionOptions}
-          activeSessionId={activeSessionId}
-          onSelectSession={controller.selectSession}
-          onStartNewSession={controller.startNewSession}
-          onOpenCapabilities={drawers.openCapabilities}
-          onOpenTuning={drawers.openTuning}
-          onOpenInMainWorkspace={() => props.onOpenInMainWorkspace(activeSessionId)}
-        />
-
-        {controller.sessionApprovals.length > 0 && (
-          <AgentApprovalPanel
-            approvals={controller.sessionApprovals}
-            isReadOnly={props.isReadOnly}
-            pendingApprovalId={controller.pendingApprovalId}
-            pendingDecision={controller.pendingApprovalDecision}
-            resolveErrorMessage={controller.approvalResolveError}
-            onResolve={controller.resolveApproval}
-          />
-        )}
-
-        <div className="flex-1 min-h-0 overflow-y-auto studio-scroll-stable px-3 py-3">
-          <AgentMessageTimeline
-            isCompact
-            persistedEvents={controller.persistedEvents}
-            liveEvents={controller.liveEvents}
-            streamingDrafts={controller.streamingDrafts}
-            isReadOnly={props.isReadOnly}
-            isSubmitting={controller.isSubmitting}
-            hasEarlierMessages={controller.hasEarlierMessages}
-            isLoadingEarlier={controller.isLoadingEarlier}
-            onLoadEarlier={controller.loadEarlier}
-            onSendPrompt={controller.submitMessage}
-            onRetryPrompt={controller.submitMessage}
-            onExecutePlan={controller.executeApprovedPlan}
-            onForkFromSeq={
-              activeSessionId !== null
-                ? (seq) => controller.forkSession(activeSessionId, seq)
-                : undefined
-            }
-          />
-        </div>
-
-        {/* Render AgentComposerDock directly so closing this pane never unregisters the main chat slot. */}
-        <AgentComposerDock
-          sessionKey={activeSessionId ?? COMPANION_DRAFT_COMPOSER_KEY}
-          isCompact
-          isReadOnly={props.isReadOnly}
+      {selectedPlan !== null ? (
+        <PlanDetailPane
+          plan={selectedPlan}
+          isReadOnly={props.isReadOnly || isSessionArchived}
           isSubmitting={controller.isSubmitting}
-          isStreaming={controller.isStreaming}
-          isCancelling={controller.isCancelling}
-          onSendMessage={controller.submitMessage}
-          onSendSubmission={controller.submitMessage}
-          onStopStreaming={controller.stopStreaming}
-          models={controller.models}
-          effectiveModelId={controller.effectiveModelId}
-          onSelectModelId={controller.selectModelId}
-          reasoningEffort={controller.activeTuning.reasoningEffort}
-          inboxMode={controller.activeTuning.inboxMode}
-          approvalMode={controller.activeTuning.approvalMode}
-          executionMode={controller.activeTuning.executionMode}
-          {...tuningCallbacks}
-          onOpenTuning={drawers.openTuning}
-          onOpenCapabilities={drawers.openCapabilities}
-          defaultPageContextChip={currentPageChip}
-          mentionSources={controller.mentionSources}
-          slashHandlers={drawers.slashHandlers}
+          onExecutePlan={controller.executePlan}
+          onBack={() => setSelectedPlanId(null)}
+          onClose={() => setSelectedPlanId(null)}
         />
+      ) : (
+        <aside
+          data-testid={COMPANION_PANE_TEST_ID}
+          aria-label={COMPANION_PANE_ARIA_LABEL}
+          className={RIGHT_PANE_CARD_CLASS}
+        >
+          <CompanionPaneHeader
+            sessionOptions={sessionOptions}
+            activeSessionId={activeSessionId}
+            activeOverrideCount={controller.activeOverrideCount}
+            onSelectSession={controller.selectSession}
+            onStartNewSession={controller.startNewSession}
+            onOpenSettings={drawers.openSettings}
+            onOpenInMainWorkspace={() => props.onOpenInMainWorkspace(activeSessionId)}
+          />
 
-        <AgentSessionDrawers
-          controller={controller}
-          isReadOnly={props.isReadOnly}
-          isTuningOpen={drawers.isTuningOpen}
-          isCapabilitiesOpen={drawers.isCapabilitiesOpen}
-          onCloseTuning={drawers.closeTuning}
-          onCloseCapabilities={drawers.closeCapabilities}
-        />
-      </aside>
+          {isSessionArchived && (
+            <ArchivedSessionBanner
+              sessionId={activeSessionId}
+              isReadOnly={props.isReadOnly}
+              isCompact
+              onUnarchiveSession={controller.unarchiveSession}
+            />
+          )}
+
+          {controller.sessionApprovals.length > 0 && (
+            <AgentApprovalPanel
+              approvals={controller.sessionApprovals}
+              isReadOnly={props.isReadOnly}
+              pendingApprovalId={controller.pendingApprovalId}
+              pendingDecision={controller.pendingApprovalDecision}
+              resolveErrorMessage={controller.approvalResolveError}
+              onResolve={controller.resolveApproval}
+            />
+          )}
+
+          <div className="flex-1 min-h-0 overflow-y-auto studio-scroll-stable px-3 py-3">
+            <AgentMessageTimeline
+              isCompact
+              persistedEvents={controller.persistedEvents}
+              liveEvents={controller.liveEvents}
+              streamingDrafts={controller.streamingDrafts}
+              plansById={controller.sessionPlansById}
+              isReadOnly={props.isReadOnly || isSessionArchived}
+              isSubmitting={controller.isSubmitting}
+              hasEarlierMessages={controller.hasEarlierMessages}
+              isLoadingEarlier={controller.isLoadingEarlier}
+              onLoadEarlier={controller.loadEarlier}
+              onSendPrompt={controller.submitMessage}
+              onRetryPrompt={controller.submitMessage}
+              onOpenPlan={setSelectedPlanId}
+              onExecutePlan={controller.executePlan}
+              onForkFromSeq={
+                activeSessionId !== null
+                  ? (seq) => controller.forkSession(activeSessionId, seq)
+                  : undefined
+              }
+            />
+          </div>
+
+          {!isSessionArchived && (
+            <AgentComposerDock
+              sessionKey={activeSessionId ?? COMPANION_DRAFT_COMPOSER_KEY}
+              isCompact
+              isReadOnly={props.isReadOnly}
+              isSubmitting={controller.isSubmitting}
+              isStreaming={controller.isStreaming}
+              isCancelling={controller.isCancelling}
+              onSendMessage={controller.submitMessage}
+              onSendSubmission={controller.submitMessage}
+              onStopStreaming={controller.stopStreaming}
+              models={controller.models}
+              effectiveModelId={controller.effectiveModelId}
+              onSelectModelId={controller.selectModelId}
+              reasoningEffort={controller.activeTuning.reasoningEffort}
+              inboxMode={controller.activeTuning.inboxMode}
+              approvalMode={controller.activeTuning.approvalMode}
+              executionMode={controller.activeTuning.executionMode}
+              {...tuningCallbacks}
+              onOpenSettings={drawers.openSettings}
+              defaultPageContextChip={currentPageChip}
+              mentionSources={controller.mentionSources}
+              slashHandlers={drawers.slashHandlers}
+            />
+          )}
+
+          <AgentSessionSettingsDrawer
+            isOpen={drawers.isSettingsOpen}
+            onClose={drawers.closeSettings}
+            isReadOnly={props.isReadOnly}
+            tuning={controller.activeTuning}
+            onUpdateTuning={controller.updateTuning}
+            onResetTuning={controller.resetTuning}
+            tools={controller.tools}
+            skills={controller.skills}
+            tokenUsage={controller.activeSession?.tokenUsage}
+            defaultSystemPromptPlaceholder={controller.defaultSystemPromptPlaceholder}
+          />
+        </aside>
+      )}
     </div>
   )
 }

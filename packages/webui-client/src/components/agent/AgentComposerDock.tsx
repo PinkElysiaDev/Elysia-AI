@@ -257,8 +257,7 @@ export interface AgentComposerDockProps {
   readonly executionMode?: ControlPlaneExecutionMode
   readonly onChangeExecutionMode?: (nextMode: ControlPlaneExecutionMode) => void
   readonly onTogglePlanMode?: () => void
-  readonly onOpenTuning?: () => void
-  readonly onOpenCapabilities?: () => void
+  readonly onOpenSettings?: () => void
   readonly defaultPageContextChip?: AgentPageContextChip | null
   readonly mentionSources?: AgentComposerMentionSources
   readonly slashHandlers?: AgentComposerSlashHandlers
@@ -558,8 +557,7 @@ function dispatchSlashOption(
   option: ComposerSlashOption,
   callbacks: {
     readonly slashHandlers?: AgentComposerSlashHandlers
-    readonly onOpenTuning?: () => void
-    readonly onOpenCapabilities?: () => void
+    readonly onOpenSettings?: () => void
     readonly onTogglePlanMode?: () => void
     readonly onChangeApprovalMode?: (mode: ControlPlaneApprovalMode) => void
     readonly onClearDraft: () => void
@@ -593,16 +591,9 @@ function dispatchSlashOption(
     case 'compact':
       callbacks.onCompactContext()
       return
-    case 'params':
-      ;(callbacks.slashHandlers?.onOpenTuning ?? callbacks.onOpenTuning)?.()
-      return
+    case 'settings':
     case 'tools':
-      ;(callbacks.slashHandlers?.onOpenCapabilities ?? callbacks.onOpenCapabilities)?.()
-      return
-    case 'preset':
-      if (option.prompt) {
-        callbacks.slashHandlers?.onApplyPersonaPrompt?.(option.prompt)
-      }
+      ;(callbacks.slashHandlers?.onOpenSettings ?? callbacks.onOpenSettings)?.()
       return
   }
 }
@@ -1085,37 +1076,18 @@ function useComposerCommandMenus(params: {
   return { mentionMatch, slashMatch, mentionOptions, slashOptions }
 }
 
-/**
- * Integrated two-tier Columbina ADE multimodal composer card supporting drag-and-drop and pasted
- * image/file attachments, `@` context mentions, `/` slash quick actions, per-session draft
- * preservation, inline model/effort controls, and durable inbox streaming controls.
- *
- * @param props - Session key, streaming/submission handlers, tuning controls, and mention/slash sources.
- * @returns Multimodal composer dock region and image preview modal.
- */
-export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
-  const effectiveSessionKey = props.sessionKey ?? DEFAULT_DRAFT_SESSION_KEY
-  const [isFocused, setIsFocused] = useState(false)
-  const draftState = useComposerDraftState(effectiveSessionKey)
-  const attachmentState = useComposerAttachments(props.isReadOnly)
-  const chipState = useComposerContextChips(
-    effectiveSessionKey,
-    props.defaultPageContextChip ?? null,
-  )
-  const menus = useComposerCommandMenus({
-    isReadOnly: props.isReadOnly,
-    isMenuDismissed: draftState.isMenuDismissed,
-    draftText: draftState.draftText,
-    cursorPosition: draftState.cursorPosition,
-    mentionSources: props.mentionSources,
-  })
-
-  const isCompact = props.isCompact ?? false
-  const executionMode = props.executionMode ?? DEFAULT_EXECUTION_MODE
-  const approvalMode = props.approvalMode ?? DEFAULT_APPROVAL_MODE
-  const isPlanMode = executionMode === PLAN_EXECUTION_MODE
-  const canTogglePlanMode =
-    props.onTogglePlanMode !== undefined || props.onChangeExecutionMode !== undefined
+function useComposerInteractionHandlers(params: {
+  readonly props: AgentComposerDockProps
+  readonly executionMode: ControlPlaneExecutionMode
+  readonly isPlanMode: boolean
+  readonly trimmedText: string
+  readonly canSend: boolean
+  readonly draftState: ReturnType<typeof useComposerDraftState>
+  readonly attachmentState: ReturnType<typeof useComposerAttachments>
+  readonly chipState: ReturnType<typeof useComposerContextChips>
+  readonly menus: ReturnType<typeof useComposerCommandMenus>
+}) {
+  const { props, draftState, attachmentState, chipState, menus } = params
 
   const activatePlanMode = (): void => {
     if (props.onChangeExecutionMode) {
@@ -1130,22 +1102,8 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
       props.onTogglePlanMode()
       return
     }
-    props.onChangeExecutionMode?.(toggleSessionExecutionMode(executionMode))
+    props.onChangeExecutionMode?.(toggleSessionExecutionMode(params.executionMode))
   }
-
-  const trimmedText = draftState.draftText.trim()
-  const canSend =
-    !props.isReadOnly &&
-    !props.isSubmitting &&
-    (trimmedText.length > 0 || attachmentState.attachments.length > 0)
-  const dockRadiusClass = isCompact ? DOCK_RADIUS_COMPACT_CLASS : DOCK_RADIUS_REGULAR_CLASS
-  const dockMaxWidthClass = isCompact ? DOCK_MAX_WIDTH_COMPACT_CLASS : DOCK_MAX_WIDTH_REGULAR_CLASS
-  const dockStateClass = resolveDockStateClass({
-    isDragOver: attachmentState.dragDrop.isDragOver,
-    isPlanMode,
-    isFocused,
-  })
-  const placeholderText = resolveComposerPlaceholder(props.isReadOnly, isPlanMode)
 
   const clearDraftAndAttachments = (): void => {
     draftState.resetDraft()
@@ -1168,26 +1126,30 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
         ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
         ...(executionModeOverride !== undefined ? { executionModeOverride } : {}),
       })
-    } else {
-      props.onSendMessage(textToSend)
+      return
     }
+    props.onSendMessage(textToSend)
   }
 
   const submitMessage = (): void => {
-    if (!canSend) return
-    const inlinePlanMatch = INLINE_PLAN_PREFIX_PATTERN.exec(trimmedText)
-    if (inlinePlanMatch?.[1]) {
-      if (!isPlanMode) activatePlanMode()
+    if (!params.canSend) return
+    const inlinePlanMatch = INLINE_PLAN_PREFIX_PATTERN.exec(params.trimmedText)
+    const inlinePlanPrompt = inlinePlanMatch?.[1]?.trim()
+    if (inlinePlanPrompt) {
+      if (!params.isPlanMode) activatePlanMode()
       dispatchSubmission(
-        inlinePlanMatch[1].trim(),
+        inlinePlanPrompt,
         attachmentState.attachments,
         chipState.activeContextChips,
         PLAN_EXECUTION_MODE,
       )
-      clearDraftAndAttachments()
-      return
+    } else {
+      dispatchSubmission(
+        params.trimmedText,
+        attachmentState.attachments,
+        chipState.activeContextChips,
+      )
     }
-    dispatchSubmission(trimmedText, attachmentState.attachments, chipState.activeContextChips)
     clearDraftAndAttachments()
   }
 
@@ -1212,8 +1174,7 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
     draftState.updateDraft('', 0)
     dispatchSlashOption(option, {
       slashHandlers: props.slashHandlers,
-      onOpenTuning: props.onOpenTuning,
-      onOpenCapabilities: props.onOpenCapabilities,
+      onOpenSettings: props.onOpenSettings,
       onTogglePlanMode: handleTogglePlanMode,
       onChangeApprovalMode: props.onChangeApprovalMode,
       onClearDraft: clearDraftAndAttachments,
@@ -1252,6 +1213,73 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
     submitMessage()
   }
 
+  return {
+    handleTogglePlanMode,
+    submitMessage,
+    handleSelectMention,
+    handleSelectSlash,
+    handleKeyDown,
+  }
+}
+
+/**
+ * Integrated two-tier Columbina ADE multimodal composer card supporting drag-and-drop and pasted
+ * image/file attachments, `@` context mentions, `/` slash quick actions, per-session draft
+ * preservation, inline model/effort controls, and durable inbox streaming controls.
+ *
+ * @param props - Session key, streaming/submission handlers, tuning controls, and mention/slash sources.
+ * @returns Multimodal composer dock region and image preview modal.
+ */
+export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
+  const effectiveSessionKey = props.sessionKey ?? DEFAULT_DRAFT_SESSION_KEY
+  const [isFocused, setIsFocused] = useState(false)
+  const draftState = useComposerDraftState(effectiveSessionKey)
+  const attachmentState = useComposerAttachments(props.isReadOnly)
+  const chipState = useComposerContextChips(
+    effectiveSessionKey,
+    props.defaultPageContextChip ?? null,
+  )
+  const menus = useComposerCommandMenus({
+    isReadOnly: props.isReadOnly,
+    isMenuDismissed: draftState.isMenuDismissed,
+    draftText: draftState.draftText,
+    cursorPosition: draftState.cursorPosition,
+    mentionSources: props.mentionSources,
+  })
+
+  const isCompact = props.isCompact ?? false
+  const executionMode = props.executionMode ?? DEFAULT_EXECUTION_MODE
+  const approvalMode = props.approvalMode ?? DEFAULT_APPROVAL_MODE
+  const isPlanMode = executionMode === PLAN_EXECUTION_MODE
+  const canTogglePlanMode =
+    props.onTogglePlanMode !== undefined || props.onChangeExecutionMode !== undefined
+
+  const trimmedText = draftState.draftText.trim()
+  const canSend =
+    !props.isReadOnly &&
+    !props.isSubmitting &&
+    (trimmedText.length > 0 || attachmentState.attachments.length > 0)
+  const dockRadiusClass = isCompact ? DOCK_RADIUS_COMPACT_CLASS : DOCK_RADIUS_REGULAR_CLASS
+  const dockMaxWidthClass = isCompact ? DOCK_MAX_WIDTH_COMPACT_CLASS : DOCK_MAX_WIDTH_REGULAR_CLASS
+  const dockStateClass = resolveDockStateClass({
+    isDragOver: attachmentState.dragDrop.isDragOver,
+    isPlanMode,
+    isFocused,
+  })
+  const placeholderText = resolveComposerPlaceholder(props.isReadOnly, isPlanMode)
+
+  const handlers = useComposerInteractionHandlers({
+    props,
+    executionMode,
+    isPlanMode,
+    trimmedText,
+    canSend,
+    draftState,
+    attachmentState,
+    chipState,
+    menus,
+  })
+
   return (
     <div className={isCompact ? DOCK_OUTER_COMPACT_CLASS : DOCK_OUTER_REGULAR_CLASS}>
       <section
@@ -1271,8 +1299,8 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
           slashOptions={menus.slashOptions}
           activeIndex={draftState.activeMenuIndex}
           onHoverIndex={draftState.setActiveMenuIndex}
-          onSelectMention={handleSelectMention}
-          onSelectSlash={handleSelectSlash}
+          onSelectMention={handlers.handleSelectMention}
+          onSelectSlash={handlers.handleSelectSlash}
         />
 
         <ComposerDragOverlay
@@ -1317,7 +1345,7 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
           onClick={(event) => draftState.syncCursorFromTextarea(event.currentTarget)}
           onKeyUp={(event) => draftState.syncCursorFromTextarea(event.currentTarget)}
           onSelect={(event) => draftState.syncCursorFromTextarea(event.currentTarget)}
-          onKeyDown={handleKeyDown}
+          onKeyDown={handlers.handleKeyDown}
           onPaste={attachmentState.handlePaste}
           rows={computeRowsForText(draftState.draftText)}
           placeholder={placeholderText}
@@ -1344,10 +1372,10 @@ export function AgentComposerDock(props: AgentComposerDockProps): JSX.Element {
           approvalMode={approvalMode}
           onChangeApprovalMode={props.onChangeApprovalMode}
           canTogglePlanMode={canTogglePlanMode}
-          onTogglePlanMode={handleTogglePlanMode}
+          onTogglePlanMode={handlers.handleTogglePlanMode}
           onTriggerFilePicker={attachmentState.triggerFilePicker}
           onStopStreaming={props.onStopStreaming}
-          onSubmit={submitMessage}
+          onSubmit={handlers.submitMessage}
         />
       </section>
 

@@ -1,17 +1,19 @@
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
+  Copy,
   FileDiff,
   FilePenLine,
   FilePlus2,
   HelpCircle,
   ListChecks,
+  NotepadText,
   Play,
-  Sparkles,
 } from 'lucide-react'
-import { type JSX, useState } from 'react'
+import { type JSX, type MouseEvent as ReactMouseEvent, useState } from 'react'
 import {
   LunarDiamondDot,
   StudioBadge,
@@ -20,12 +22,24 @@ import {
   StudioCollapse,
   StudioInput,
 } from '../ui/index.ts'
+import { AgentMarkdownContent, useClipboardCopyFeedback } from './AgentMarkdownContent.tsx'
 import { isPlainRecord } from './agent-session-tuning.ts'
+import {
+  PLAN_STATUS_EXECUTED,
+  PLAN_STATUS_PENDING,
+  PLAN_STATUS_STREAMING,
+  PLAN_STATUS_SUPERSEDED,
+  type SessionPlanItem,
+  type SessionPlanStatus,
+} from './plan-projection.ts'
 
 const DIFF_CARD_TEST_ID = 'harness-diff-card'
 const TODO_CARD_TEST_ID = 'harness-todo-card'
 const QUESTION_CARD_TEST_ID = 'harness-question-card'
-const PLAN_CARD_TEST_ID = 'harness-plan-card'
+const PLAN_ARTIFACT_CARD_TEST_ID = 'agent-plan-card'
+const OPEN_PLAN_PANE_BTN_TEST_ID = 'agent-open-plan-pane-btn'
+const EXECUTE_PLAN_BTN_TEST_ID = 'agent-execute-plan-btn'
+const PLAN_EXECUTED_BADGE_TEST_ID = 'agent-plan-executed-badge'
 
 const NEWLINE_CHAR = '\n'
 const DIFF_ADD_PREFIX = '+'
@@ -36,13 +50,11 @@ const DIFF_HUNK_PREFIX = '@@'
 const DIFF_INDEX_PREFIX = 'diff '
 const DIFF_INDEX_ALT_PREFIX = 'index '
 const DIFF_KEY_PREFIX_LENGTH = 12
-const PLAN_STEP_KEY_PREFIX_LENGTH = 16
 
 const METADATA_KIND_FILE_MUTATION = 'file_mutation' as const
 const METADATA_KIND_PATCH_MUTATION = 'patch_mutation' as const
 const METADATA_KIND_TODO_LIST = 'todo_list' as const
 const METADATA_KIND_ASK_USER_QUESTION = 'ask_user_question' as const
-const METADATA_KIND_PLAN_TRANSITION = 'plan_transition' as const
 const FILE_OP_WRITE = 'write' as const
 const FILE_OP_EDIT = 'edit' as const
 const PATCH_OPERATION_KEY = 'patch'
@@ -50,8 +62,6 @@ const DEFAULT_PATCH_OPERATION = 'update'
 const TODO_STATUS_PENDING = 'pending' as const
 const TODO_STATUS_IN_PROGRESS = 'in_progress' as const
 const TODO_STATUS_COMPLETED = 'completed' as const
-const PLAN_TARGET_MODE_DEFAULT = 'default' as const
-const PLAN_TARGET_MODE_PLAN = 'plan' as const
 
 const OPERATION_BADGE_MAP: Readonly<
   Record<string, { readonly label: string; readonly tone: StudioBadgeTone }>
@@ -85,15 +95,38 @@ const QUESTION_SUBMITTED_LABEL = '已提交回答'
 const ANSWER_OPTION_SEPARATOR = '、'
 const ANSWER_PART_SEPARATOR = '；'
 const ANSWER_NOTE_PREFIX = '补充：'
-const PLAN_HEADER_LABEL = '执行计划'
-const PLAN_APPROVE_LABEL = '批准并执行计划'
+const PLAN_EXECUTE_LABEL = '执行此计划'
+const PLAN_VIEW_FULL_LABEL = '在侧栏查看完整计划 →'
+const PLAN_FEEDBACK_HINT = '可在下方输入框直接提修改意见'
+const PLAN_COPY_ARIA_LABEL = '复制计划 Markdown'
+const PLAN_COPIED_LABEL = '已复制'
+const PLAN_STREAMING_EMPTY_LABEL = '正在生成实施计划…'
+const INTERACTIVE_CLICK_SELECTOR = 'button, a, input, textarea, select'
 const PATCH_HEADER_PREFIX = '多文件补丁 · '
 const PATCH_FILE_COUNT_SUFFIX = ' 个文件'
+
+const PLAN_STATUS_META: Readonly<
+  Record<SessionPlanStatus, { readonly label: string; readonly tone: StudioBadgeTone }>
+> = {
+  [PLAN_STATUS_STREAMING]: { label: '生成中…', tone: 'accent' },
+  [PLAN_STATUS_PENDING]: { label: '待确认', tone: 'warn' },
+  [PLAN_STATUS_EXECUTED]: { label: '✓ 已执行', tone: 'ok' },
+  [PLAN_STATUS_SUPERSEDED]: { label: '已修订', tone: 'neutral' },
+}
+
+const PLAN_COPY_BUTTON_BASE_CLASS =
+  'inline-flex shrink-0 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] disabled:opacity-40 cursor-pointer transition-colors'
+const PLAN_COPY_BUTTON_SM_CLASS = `${PLAN_COPY_BUTTON_BASE_CLASS} h-6 w-6`
+const PLAN_COPY_BUTTON_MD_CLASS = `${PLAN_COPY_BUTTON_BASE_CLASS} h-7 w-7`
 
 const CARD_BASE_CLASS =
   'rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)] overflow-hidden'
 const PLAN_CARD_CLASS =
-  'rounded-[var(--studio-radius-md)] border border-[var(--studio-selenite-border)] bg-[var(--studio-selenite-soft)]/45 overflow-hidden'
+  'rounded-[var(--studio-radius-md)] border border-[var(--studio-selenite-border)] bg-[var(--studio-surface)] overflow-hidden shadow-[var(--studio-shadow-key)]'
+const PLAN_OPEN_PILL_CLASS =
+  'inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-selenite-border)] bg-[var(--studio-surface)]/95 px-3 py-1 text-xs font-medium text-[var(--studio-selenite)] shadow-[var(--studio-shadow-key)] backdrop-blur-sm hover:bg-[var(--studio-selenite-soft)] transition-colors cursor-pointer'
+const PLAN_BODY_FADE_CLASS =
+  'pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-[var(--studio-surface)] via-[var(--studio-surface)]/85 to-transparent'
 const CARD_HEADER_CLASS =
   'flex items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--studio-ink-secondary)]'
 const DIFF_LINE_ADD_CLASS = 'bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
@@ -161,22 +194,12 @@ export interface AskUserQuestionMetadata {
   readonly questions: readonly AskUserQuestionItem[]
 }
 
-/** Structured metadata emitted by Harness `enter_plan_mode` / `exit_plan_mode`. */
-export interface PlanTransitionMetadata {
-  readonly kind: 'plan_transition'
-  readonly targetMode: 'default' | 'plan'
-  readonly title?: string
-  readonly summary?: string
-  readonly steps?: readonly string[]
-}
-
 /** Discriminated union of all structured Harness tool result metadata kinds rendered as cards. */
 export type HarnessToolMetadata =
   | FileMutationMetadata
   | PatchMutationMetadata
   | TodoListMetadata
   | AskUserQuestionMetadata
-  | PlanTransitionMetadata
 
 function readOptionalFiniteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
@@ -285,23 +308,6 @@ function parseQuestionItems(rawQuestions: unknown): readonly AskUserQuestionItem
   return questions.length > 0 ? questions : null
 }
 
-function parsePlanTransitionMetadata(
-  rawMetadata: Readonly<Record<string, unknown>>,
-): PlanTransitionMetadata | null {
-  const targetMode = rawMetadata.targetMode
-  if (targetMode !== PLAN_TARGET_MODE_DEFAULT && targetMode !== PLAN_TARGET_MODE_PLAN) return null
-  const title = readOptionalString(rawMetadata.title)
-  const summary = readOptionalString(rawMetadata.summary)
-  const steps = filterNonEmptyStrings(rawMetadata.steps)
-  return {
-    kind: METADATA_KIND_PLAN_TRANSITION,
-    targetMode,
-    ...(title !== undefined ? { title } : {}),
-    ...(summary !== undefined ? { summary } : {}),
-    ...(steps !== null ? { steps } : {}),
-  }
-}
-
 /**
  * Safely parse raw `tool.result` metadata into a typed {@link HarnessToolMetadata} payload.
  *
@@ -326,9 +332,6 @@ export function extractHarnessToolMetadata(rawMetadata: unknown): HarnessToolMet
   if (kind === METADATA_KIND_ASK_USER_QUESTION) {
     const questions = parseQuestionItems(rawMetadata.questions)
     return questions ? { kind, questions } : null
-  }
-  if (kind === METADATA_KIND_PLAN_TRANSITION) {
-    return parsePlanTransitionMetadata(rawMetadata)
   }
 
   return null
@@ -428,7 +431,7 @@ function FileMutationDiffCard(props: { readonly metadata: FileMutationMetadata }
   const { metadata } = props
   const badge = resolveOperationBadge(metadata.operation)
   const OpIcon = metadata.operation === FILE_OP_WRITE ? FilePlus2 : FilePenLine
-  const diffText = metadata.diff && metadata.diff.length > 0 ? metadata.diff : undefined
+  const diffText = metadata.diff || undefined
 
   return (
     <div data-testid={DIFF_CARD_TEST_ID} className={CARD_BASE_CLASS}>
@@ -501,7 +504,7 @@ function PatchMutationDiffCard(props: { readonly metadata: PatchMutationMetadata
                   </span>
                   <DiffLineCounts linesAdded={file.linesAdded} linesRemoved={file.linesRemoved} />
                 </div>
-                {file.diff && file.diff.length > 0 && <DiffCodeSection diff={file.diff} />}
+                {file.diff ? <DiffCodeSection diff={file.diff} /> : null}
               </div>
             )
           })}
@@ -736,62 +739,172 @@ export function HarnessQuestionCard(props: {
 }
 
 /**
- * Selenite-bordered plan summary card emitted by `exit_plan_mode` (`targetMode === 'default'`)
- * with numbered steps and an inline approval trigger.
+ * Render the lifecycle badge shared by inline {@link PlanArtifactCard} and {@link PlanDetailPane}.
  */
-export function HarnessPlanCard(props: {
-  readonly metadata: PlanTransitionMetadata
-  readonly isReadOnly: boolean
-  readonly isSubmitting: boolean
-  readonly onExecutePlan?: () => void
-}): JSX.Element | null {
-  const { metadata } = props
-  if (
-    metadata.targetMode !== PLAN_TARGET_MODE_DEFAULT ||
-    !metadata.steps ||
-    metadata.steps.length === 0
-  ) {
-    return null
-  }
-  const isExecuteDisabled = props.isReadOnly || props.isSubmitting
+export function PlanStatusBadge(props: {
+  readonly status: SessionPlanStatus
+  readonly testId?: string
+}): JSX.Element {
+  const meta = PLAN_STATUS_META[props.status]
+  return (
+    <span data-testid={props.testId} className="inline-flex shrink-0">
+      <StudioBadge tone={meta.tone}>{meta.label}</StudioBadge>
+    </span>
+  )
+}
+
+/**
+ * Shared copy-Markdown icon button with transient checkmark feedback used by
+ * {@link PlanArtifactCard} and {@link PlanDetailPane}.
+ */
+export function PlanCopyButton(props: {
+  readonly markdown: string
+  readonly size?: 'sm' | 'md'
+}): JSX.Element {
+  const { isCopied, copyText } = useClipboardCopyFeedback()
+  const label = isCopied ? PLAN_COPIED_LABEL : PLAN_COPY_ARIA_LABEL
+  const sizeClass = props.size === 'md' ? PLAN_COPY_BUTTON_MD_CLASS : PLAN_COPY_BUTTON_SM_CLASS
 
   return (
-    <div data-testid={PLAN_CARD_TEST_ID} className={PLAN_CARD_CLASS}>
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={props.markdown.length === 0}
+      onClick={() => copyText(props.markdown)}
+      className={sizeClass}
+    >
+      {isCopied ? (
+        <Check className="h-3.5 w-3.5 text-[var(--studio-ok)]" />
+      ) : (
+        <Copy className="h-3.5 w-3.5" />
+      )}
+    </button>
+  )
+}
+
+function isInteractiveClickTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest(INTERACTIVE_CLICK_SELECTOR) !== null
+}
+
+function PlanArtifactFooter(props: {
+  readonly planId: string
+  readonly status: SessionPlanStatus
+  readonly canExecute: boolean
+  readonly onExecutePlan?: (planId: string) => void
+}): JSX.Element | null {
+  if (props.status === PLAN_STATUS_STREAMING) return null
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 studio-hairline-t bg-[var(--studio-surface-subtle)]/50">
+      {props.status === PLAN_STATUS_PENDING && (
+        <>
+          <span className="text-[11px] text-[var(--studio-ink-muted)]">{PLAN_FEEDBACK_HINT}</span>
+          <StudioButton
+            variant="primary"
+            size="xs"
+            icon={Play}
+            data-testid={EXECUTE_PLAN_BTN_TEST_ID}
+            disabled={!props.canExecute}
+            onClick={() => props.onExecutePlan?.(props.planId)}
+          >
+            {PLAN_EXECUTE_LABEL}
+          </StudioButton>
+        </>
+      )}
+      {props.status === PLAN_STATUS_EXECUTED && (
+        <span className="ml-auto inline-flex">
+          <PlanStatusBadge status={PLAN_STATUS_EXECUTED} testId={PLAN_EXECUTED_BADGE_TEST_ID} />
+        </span>
+      )}
+      {props.status === PLAN_STATUS_SUPERSEDED && (
+        <span className="ml-auto inline-flex">
+          <PlanStatusBadge status={PLAN_STATUS_SUPERSEDED} />
+        </span>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Inline ZCode-style plan artifact card replacing raw `exit_plan_mode` tool rows.
+ * Renders a clipped Markdown preview, a floating trigger opening the peer detail pane,
+ * and a single-use execution lock footer.
+ */
+export function PlanArtifactCard(props: {
+  readonly plan: Pick<SessionPlanItem, 'planId' | 'title' | 'plan' | 'status'>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
+}): JSX.Element {
+  const { plan } = props
+  const canOpenPane = props.onOpenPlan !== undefined
+  const canExecute =
+    plan.status === PLAN_STATUS_PENDING &&
+    !props.isReadOnly &&
+    !props.isSubmitting &&
+    props.onExecutePlan !== undefined
+
+  const handleOpenPane = (): void => {
+    props.onOpenPlan?.(plan.planId)
+  }
+
+  const handleBodyClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (!canOpenPane || isInteractiveClickTarget(event.target)) return
+    handleOpenPane()
+  }
+
+  return (
+    <div
+      data-testid={PLAN_ARTIFACT_CARD_TEST_ID}
+      data-plan-id={plan.planId}
+      data-plan-status={plan.status}
+      className={PLAN_CARD_CLASS}
+    >
       <div className={`${CARD_HEADER_CLASS} border-b border-[var(--studio-selenite-border)]/70`}>
         <span className="inline-flex items-center gap-2 font-medium text-[var(--studio-ink-primary)] min-w-0">
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--studio-selenite)]" />
-          <span className="truncate">{metadata.title ?? PLAN_HEADER_LABEL}</span>
+          <NotepadText className="h-3.5 w-3.5 shrink-0 text-[var(--studio-selenite)]" />
+          <span className="truncate">{plan.title}</span>
         </span>
-        <StudioBadge tone="accent">{PLAN_HEADER_LABEL}</StudioBadge>
+        <span className="inline-flex items-center gap-1.5 shrink-0">
+          <PlanStatusBadge status={plan.status} />
+          <PlanCopyButton markdown={plan.plan} size="sm" />
+        </span>
       </div>
-      <div className="p-3 space-y-2.5 text-xs">
-        {metadata.summary && (
-          <p className="leading-relaxed text-[var(--studio-ink-secondary)]">{metadata.summary}</p>
+
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: delegates non-button preview clicks to the explicit floating button */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: keyboard activation is handled by the nested floating button */}
+      <div
+        onClick={handleBodyClick}
+        className={`relative max-h-56 overflow-hidden px-3.5 pt-3 pb-10 text-xs ${canOpenPane ? 'cursor-pointer' : ''}`}
+      >
+        {plan.plan.length > 0 ? (
+          <AgentMarkdownContent text={plan.plan} />
+        ) : (
+          <p className="text-[var(--studio-ink-muted)]">{PLAN_STREAMING_EMPTY_LABEL}</p>
         )}
-        <ol className="space-y-1.5 pl-4 list-decimal text-[var(--studio-ink-primary)]">
-          {metadata.steps.map((step, index) => (
-            <li
-              key={`${String(index)}-${step.slice(0, PLAN_STEP_KEY_PREFIX_LENGTH)}`}
-              className="leading-relaxed"
+        <div aria-hidden className={PLAN_BODY_FADE_CLASS} />
+        {canOpenPane && (
+          <div className="absolute inset-x-0 bottom-2.5 flex justify-center">
+            <button
+              type="button"
+              data-testid={OPEN_PLAN_PANE_BTN_TEST_ID}
+              onClick={handleOpenPane}
+              className={PLAN_OPEN_PILL_CLASS}
             >
-              {step}
-            </li>
-          ))}
-        </ol>
-        {props.onExecutePlan && (
-          <div className="flex justify-end pt-1">
-            <StudioButton
-              variant="primary"
-              size="xs"
-              icon={Play}
-              disabled={isExecuteDisabled}
-              onClick={props.onExecutePlan}
-            >
-              {PLAN_APPROVE_LABEL}
-            </StudioButton>
+              {PLAN_VIEW_FULL_LABEL}
+            </button>
           </div>
         )}
       </div>
+
+      <PlanArtifactFooter
+        planId={plan.planId}
+        status={plan.status}
+        canExecute={canExecute}
+        onExecutePlan={props.onExecutePlan}
+      />
     </div>
   )
 }
@@ -804,8 +917,7 @@ export function HarnessToolCard(props: {
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onSendPrompt?: (prompt: string) => void
-  readonly onExecutePlan?: () => void
-}): JSX.Element | null {
+}): JSX.Element {
   const { metadata } = props
   if (
     metadata.kind === METADATA_KIND_FILE_MUTATION ||
@@ -816,22 +928,12 @@ export function HarnessToolCard(props: {
   if (metadata.kind === METADATA_KIND_TODO_LIST) {
     return <HarnessTodoCard metadata={metadata} />
   }
-  if (metadata.kind === METADATA_KIND_ASK_USER_QUESTION) {
-    return (
-      <HarnessQuestionCard
-        metadata={metadata}
-        isReadOnly={props.isReadOnly}
-        isSubmitting={props.isSubmitting}
-        onSendPrompt={props.onSendPrompt}
-      />
-    )
-  }
   return (
-    <HarnessPlanCard
+    <HarnessQuestionCard
       metadata={metadata}
       isReadOnly={props.isReadOnly}
       isSubmitting={props.isSubmitting}
-      onExecutePlan={props.onExecutePlan}
+      onSendPrompt={props.onSendPrompt}
     />
   )
 }

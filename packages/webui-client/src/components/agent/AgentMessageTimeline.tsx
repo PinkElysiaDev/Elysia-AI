@@ -7,8 +7,6 @@ import {
   Copy,
   FileText,
   GitFork,
-  ListTodo,
-  Play,
   RotateCcw,
   Sparkles,
 } from 'lucide-react'
@@ -22,8 +20,23 @@ import {
   StudioModal,
 } from '../ui/index.ts'
 import { AgentMarkdownContent, useClipboardCopyFeedback } from './AgentMarkdownContent.tsx'
-import { extractHarnessToolMetadata, HarnessToolCard } from './AgentRichToolCards.tsx'
-import { isPlainRecord, PLAN_EXECUTION_MODE } from './agent-session-tuning.ts'
+import {
+  extractHarnessToolMetadata,
+  HarnessToolCard,
+  PlanArtifactCard,
+} from './AgentRichToolCards.tsx'
+import { isPlainRecord, readNonEmptyString, unwrapEventPayload } from './agent-session-tuning.ts'
+import {
+  DEFAULT_PLAN_TITLE,
+  EXIT_PLAN_MODE_TOOL_NAME,
+  PLAN_RESOLVED_EVENT_TYPE,
+  PLAN_STATUS_PENDING,
+  PLAN_STATUS_STREAMING,
+  PLAN_SUBMITTED_EVENT_TYPE,
+  projectSessionPlans,
+  SESSION_MODE_CHANGED_EVENT_TYPE,
+  type SessionPlanItem,
+} from './plan-projection.ts'
 
 const JSON_INDENT_SPACES = 2
 const SNIPPET_MAX_CHARS = 28
@@ -63,10 +76,12 @@ const LEADING_AT_CHAR = '@'
 const PERSISTED_KEY_PREFIX = 'persisted-'
 const LIVE_KEY_PREFIX = 'live-'
 const STREAMING_KEY_PREFIX = 'streaming-'
+const STREAMING_PLAN_KEY_PREFIX = 'streaming-plan-'
+const INLINE_PLAN_FALLBACK_ID = 'inline-plan'
 const LIVE_EVENT_TEST_ID_PREFIX = 'agent-live-event-'
 const STREAMING_DRAFT_TEST_ID_PREFIX = 'agent-streaming-draft-'
 const LOAD_EARLIER_BTN_TEST_ID = 'agent-load-earlier-btn'
-const EXECUTE_PLAN_BTN_TEST_ID = 'agent-execute-plan-btn'
+const EMPTY_PLAN_ID_SET: ReadonlySet<string> = new Set()
 
 const TEXT_PAYLOAD_KEYS = ['text', 'preview'] as const
 const THINKING_PAYLOAD_KEYS = ['thinking'] as const
@@ -91,8 +106,6 @@ const COPIED_REPLY_LABEL = '已复制'
 const REGENERATE_LABEL = '重新生成'
 const FORK_HERE_LABEL = '分叉会话'
 const FORK_HERE_ARIA_LABEL = '从此分叉会话'
-const PLAN_BADGE_LABEL = '规划'
-const EXECUTE_PLAN_LABEL = '批准并执行计划'
 const RETRY_LABEL = '重试'
 const RETRY_TURN_ARIA_LABEL = '重试本轮提问'
 const LOAD_EARLIER_LABEL = '加载更早消息'
@@ -103,10 +116,6 @@ const DEFAULT_IMAGE_PREVIEW_TITLE = '图片预览'
 const ASSISTANT_INDENT_CLASS = 'pl-9'
 const ACTION_BUTTON_CLASS =
   'inline-flex items-center gap-1 rounded-[var(--studio-radius-xs)] px-1.5 py-0.5 text-[11px] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] transition-colors cursor-pointer'
-const PLAN_BADGE_CLASS =
-  'inline-flex items-center gap-1 rounded-full border border-[var(--studio-selenite-border)] bg-[var(--studio-selenite-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--studio-selenite)]'
-const EXECUTE_PLAN_BUTTON_CLASS =
-  'inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-selenite-border)] bg-[var(--studio-selenite-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--studio-selenite)] hover:opacity-90 transition-opacity cursor-pointer'
 const CREST_AVATAR_CLASS =
   'mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rotate-45 rounded-[var(--studio-radius-xs)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent)]'
 const TURN_NOTICE_BASE_CLASS =
@@ -161,6 +170,8 @@ const SILENT_EVENT_TYPES: ReadonlySet<string> = new Set([
   'compaction.applied',
   'skill.loaded',
   'recovery.applied',
+  PLAN_RESOLVED_EVENT_TYPE,
+  SESSION_MODE_CHANGED_EVENT_TYPE,
 ])
 
 const STARTER_PROMPTS: readonly string[] = [
@@ -193,7 +204,6 @@ interface ExtractedEventDetails {
   readonly toolResultMetadata?: unknown
   readonly isToolError: boolean
   readonly errorMessage?: string
-  readonly isPlanMode: boolean
 }
 
 interface PairedToolOutcome {
@@ -207,18 +217,10 @@ interface TimelineEntry {
   readonly key: string
   readonly eventType: string
   readonly details: ExtractedEventDetails
+  readonly planId?: string
   readonly testId?: string
   readonly seq?: number
   readonly precedingUserText?: string
-  readonly isPrecedingTurnPlan?: boolean
-}
-
-function readNonEmptyString(
-  record: Readonly<Record<string, unknown>>,
-  key: string,
-): string | undefined {
-  const candidate = record[key]
-  return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
 }
 
 function readOptionalText(
@@ -375,7 +377,7 @@ function extractDetailsFromRecord(
     readonly toolName?: string
   },
 ): ExtractedEventDetails {
-  const payload = isPlainRecord(rawPayload.payload) ? rawPayload.payload : rawPayload
+  const payload = unwrapEventPayload(rawPayload)
   const blocks = extractBlocksFromContent(payload.content)
   const payloadAttachments = extractAttachmentsFromArray(payload.attachments)
   const isToolResult = eventType === TOOL_RESULT_EVENT_TYPE
@@ -395,7 +397,6 @@ function extractDetailsFromRecord(
   const toolResultMetadata = isToolResult ? extractToolResultMetadata(payload) : undefined
   const isToolError = payload.isError === true || payload.ok === false
   const errorMessage = readOptionalText(payload, ERROR_MESSAGE_PAYLOAD_KEYS)
-  const isPlanMode = payload.executionMode === PLAN_EXECUTION_MODE
 
   return {
     ...(parsedContext.text !== undefined ? { text: parsedContext.text } : {}),
@@ -410,7 +411,6 @@ function extractDetailsFromRecord(
     ...(toolResultMetadata !== undefined ? { toolResultMetadata } : {}),
     isToolError,
     ...(errorMessage !== undefined ? { errorMessage } : {}),
-    isPlanMode,
   }
 }
 
@@ -594,45 +594,59 @@ function pairToolOutcomes(entries: readonly TimelineEntry[]): {
   return { resultsByCallId, pairedCallIds }
 }
 
+function extractPlanIdForEntry(
+  eventType: string,
+  rawPayload: Readonly<Record<string, unknown>>,
+): string | undefined {
+  if (eventType !== PLAN_SUBMITTED_EVENT_TYPE) return undefined
+  return readNonEmptyString(unwrapEventPayload(rawPayload), 'planId')
+}
+
 function buildTimelineEntries(
   persistedEvents: readonly ControlPlaneAgentEventItem[],
   liveEvents: readonly LiveAgentStreamEvent[],
 ): readonly TimelineEntry[] {
   const rawEntries: TimelineEntry[] = [
-    ...persistedEvents.map((persistedEvent) => ({
-      key: `${PERSISTED_KEY_PREFIX}${String(persistedEvent.seq)}`,
-      eventType: persistedEvent.type,
-      details: extractDetailsFromRecord(persistedEvent.type, persistedEvent.payload),
-      seq: persistedEvent.seq,
-    })),
-    ...liveEvents.map((event) => ({
-      key: `${LIVE_KEY_PREFIX}${String(event.seq)}-${String(event.timestamp)}`,
-      eventType: event.type,
-      details: extractDetailsFromRecord(event.type, event.payload ?? {}, {
-        text: event.text,
-        thinking: event.thinking,
-        toolName: event.toolName,
-      }),
-      testId: `${LIVE_EVENT_TEST_ID_PREFIX}${String(event.seq)}`,
-      ...(event.seq > 0 ? { seq: event.seq } : {}),
-    })),
+    ...persistedEvents.map((persistedEvent) => {
+      const planId = extractPlanIdForEntry(persistedEvent.type, persistedEvent.payload)
+      return {
+        key: `${PERSISTED_KEY_PREFIX}${String(persistedEvent.seq)}`,
+        eventType: persistedEvent.type,
+        details: extractDetailsFromRecord(persistedEvent.type, persistedEvent.payload),
+        ...(planId !== undefined ? { planId } : {}),
+        seq: persistedEvent.seq,
+      }
+    }),
+    ...liveEvents.map((event) => {
+      const payload = event.payload ?? {}
+      const planId = extractPlanIdForEntry(event.type, payload)
+      return {
+        key: `${LIVE_KEY_PREFIX}${String(event.seq)}-${String(event.timestamp)}`,
+        eventType: event.type,
+        details: extractDetailsFromRecord(event.type, payload, {
+          text: event.text,
+          thinking: event.thinking,
+          toolName: event.toolName,
+        }),
+        ...(planId !== undefined ? { planId } : {}),
+        testId: `${LIVE_EVENT_TEST_ID_PREFIX}${String(event.seq)}`,
+        ...(event.seq > 0 ? { seq: event.seq } : {}),
+      }
+    }),
   ]
 
   let lastUserText: string | undefined
-  let isLastUserPlan = false
   return rawEntries.map((entry) => {
     if (entry.eventType === USER_MESSAGE_EVENT_TYPE) {
-      isLastUserPlan = entry.details.isPlanMode
       if (entry.details.text) {
         lastUserText = entry.details.text
       }
       return entry
     }
-    if (!lastUserText && !isLastUserPlan) return entry
+    if (!lastUserText) return entry
     return {
       ...entry,
-      ...(lastUserText ? { precedingUserText: lastUserText } : {}),
-      ...(isLastUserPlan ? { isPrecedingTurnPlan: true } : {}),
+      precedingUserText: lastUserText,
     }
   })
 }
@@ -790,21 +804,14 @@ function UserMessageBubble(props: {
   readonly images: readonly TimelineImageAttachment[]
   readonly files: readonly TimelineFileAttachment[]
   readonly contextTags: readonly string[]
-  readonly isPlanMode?: boolean
   readonly testId?: string
   readonly onPreviewImage: (image: TimelineImageAttachment) => void
 }): JSX.Element {
   return (
     <div data-testid={props.testId} className="flex justify-end">
       <div className="max-w-[82%] space-y-2 rounded-[var(--studio-radius-md)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] px-4 py-2.5 text-sm leading-relaxed text-[var(--studio-ink-primary)]">
-        {(props.isPlanMode || props.contextTags.length > 0) && (
+        {props.contextTags.length > 0 && (
           <div className="flex flex-wrap gap-1">
-            {props.isPlanMode && (
-              <span className={PLAN_BADGE_CLASS}>
-                <ListTodo className="h-2.5 w-2.5 shrink-0" />
-                <span>{PLAN_BADGE_LABEL}</span>
-              </span>
-            )}
             {props.contextTags.map((tag, index) => (
               <span
                 key={`${tag}-${String(index)}`}
@@ -879,15 +886,13 @@ function AssistantActionBar(props: {
   readonly text?: string
   readonly seq?: number
   readonly precedingUserText?: string
-  readonly isPlanReply?: boolean
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
-  readonly onExecutePlan?: () => void
 }): JSX.Element | null {
   const { isCopied, copyText } = useClipboardCopyFeedback()
-  const { text, seq, precedingUserText, onRetryPrompt, onForkFromSeq, onExecutePlan } = props
+  const { text, seq, precedingUserText, onRetryPrompt, onForkFromSeq } = props
 
   const handleCopy = text ? () => copyText(text) : undefined
   const handleRetry = createRetryHandler(
@@ -900,27 +905,11 @@ function AssistantActionBar(props: {
     !props.isReadOnly && onForkFromSeq && seq !== undefined && seq > 0
       ? () => onForkFromSeq(seq)
       : undefined
-  const handleExecutePlan =
-    props.isPlanReply && !props.isReadOnly && !props.isSubmitting && onExecutePlan
-      ? onExecutePlan
-      : undefined
 
-  if (!handleCopy && !handleRetry && !handleFork && !handleExecutePlan) return null
+  if (!handleCopy && !handleRetry && !handleFork) return null
 
   return (
     <div className="flex flex-wrap items-center gap-1 pt-0.5">
-      {handleExecutePlan && (
-        <button
-          type="button"
-          data-testid={EXECUTE_PLAN_BTN_TEST_ID}
-          aria-label={EXECUTE_PLAN_LABEL}
-          onClick={handleExecutePlan}
-          className={EXECUTE_PLAN_BUTTON_CLASS}
-        >
-          <Play className="h-3 w-3 fill-current shrink-0" />
-          <span>{EXECUTE_PLAN_LABEL}</span>
-        </button>
-      )}
       {handleCopy && (
         <button
           type="button"
@@ -971,14 +960,12 @@ function AssistantMessageBlock(props: {
   readonly shouldShowCaret?: boolean
   readonly seq?: number
   readonly precedingUserText?: string
-  readonly isPlanReply?: boolean
   readonly isReadOnly?: boolean
   readonly isSubmitting?: boolean
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
-  readonly onExecutePlan?: () => void
 }): JSX.Element {
-  const shouldRenderText = Boolean(props.text) || Boolean(props.shouldShowCaret)
+  const shouldRenderText = Boolean(props.text || props.shouldShowCaret)
   const caretElement = props.shouldShowCaret ? (
     <span
       aria-hidden
@@ -993,7 +980,7 @@ function AssistantMessageBlock(props: {
         {props.thinking && (
           <ThinkingSection thinking={props.thinking} isStreaming={props.isStreaming} />
         )}
-        {props.toolName && (
+        {props.toolName && props.toolName !== EXIT_PLAN_MODE_TOOL_NAME && (
           <ToolCallRow toolName={props.toolName} tone="accent" isBreathing={props.isStreaming} />
         )}
         {shouldRenderText && (
@@ -1004,12 +991,10 @@ function AssistantMessageBlock(props: {
             text={props.text}
             seq={props.seq}
             precedingUserText={props.precedingUserText}
-            isPlanReply={props.isPlanReply}
             isReadOnly={props.isReadOnly ?? false}
             isSubmitting={props.isSubmitting ?? false}
             onRetryPrompt={props.onRetryPrompt}
             onForkFromSeq={props.onForkFromSeq}
-            onExecutePlan={props.onExecutePlan}
           />
         )}
       </div>
@@ -1043,20 +1028,93 @@ function TurnStatusNotice(props: {
   )
 }
 
+function resolvePlanForToolCall(
+  toolCallId: string | undefined,
+  plansById: ReadonlyMap<string, SessionPlanItem>,
+  toolInput: unknown,
+  rawMetadata?: unknown,
+): SessionPlanItem | null {
+  const metadataPlanId = isPlainRecord(rawMetadata)
+    ? readNonEmptyString(rawMetadata, 'planId')
+    : undefined
+  const matchedByMetadata = metadataPlanId ? plansById.get(metadataPlanId) : undefined
+  if (matchedByMetadata) return matchedByMetadata
+
+  const matchedByCallId = toolCallId ? plansById.get(toolCallId) : undefined
+  if (matchedByCallId) return matchedByCallId
+
+  if (isPlainRecord(toolInput) && typeof toolInput.plan === 'string' && toolInput.plan.length > 0) {
+    return {
+      planId: toolCallId ?? INLINE_PLAN_FALLBACK_ID,
+      title: readNonEmptyString(toolInput, 'title') ?? DEFAULT_PLAN_TITLE,
+      plan: toolInput.plan,
+      status: PLAN_STATUS_PENDING,
+      seq: 0,
+    }
+  }
+  return null
+}
+
+function renderPlanCardEntry(params: {
+  readonly entryKey: string
+  readonly testId?: string
+  readonly plan: SessionPlanItem
+  readonly renderedPlanIds: Set<string>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
+}): JSX.Element | null {
+  if (params.renderedPlanIds.has(params.plan.planId)) return null
+  params.renderedPlanIds.add(params.plan.planId)
+  return (
+    <div key={params.entryKey} data-testid={params.testId} className={ASSISTANT_INDENT_CLASS}>
+      <PlanArtifactCard
+        plan={params.plan}
+        isReadOnly={params.isReadOnly}
+        isSubmitting={params.isSubmitting}
+        onOpenPlan={params.onOpenPlan}
+        onExecutePlan={params.onExecutePlan}
+      />
+    </div>
+  )
+}
+
 function renderToolRowWithHarnessCard(params: {
   readonly entryKey: string
   readonly testId?: string
   readonly toolName: string
+  readonly toolCallId?: string
   readonly tone: LunarTone
   readonly isBreathing?: boolean
   readonly args?: unknown
   readonly result?: unknown
   readonly rawMetadata?: unknown
+  readonly plansById: ReadonlyMap<string, SessionPlanItem>
+  readonly renderedPlanIds: Set<string>
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onSendPrompt?: (prompt: string) => void
-  readonly onExecutePlan?: () => void
-}): JSX.Element {
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
+}): JSX.Element | null {
+  const resolvedPlan =
+    params.toolName === EXIT_PLAN_MODE_TOOL_NAME
+      ? resolvePlanForToolCall(params.toolCallId, params.plansById, params.args, params.rawMetadata)
+      : null
+  if (resolvedPlan) {
+    return renderPlanCardEntry({
+      entryKey: params.entryKey,
+      testId: params.testId,
+      plan: resolvedPlan,
+      renderedPlanIds: params.renderedPlanIds,
+      isReadOnly: params.isReadOnly,
+      isSubmitting: params.isSubmitting,
+      onOpenPlan: params.onOpenPlan,
+      onExecutePlan: params.onExecutePlan,
+    })
+  }
+
   const harnessMetadata = extractHarnessToolMetadata(params.rawMetadata)
   return (
     <div
@@ -1077,7 +1135,6 @@ function renderToolRowWithHarnessCard(params: {
           isReadOnly={params.isReadOnly}
           isSubmitting={params.isSubmitting}
           onSendPrompt={params.onSendPrompt}
-          onExecutePlan={params.onExecutePlan}
         />
       )}
     </div>
@@ -1087,11 +1144,14 @@ function renderToolRowWithHarnessCard(params: {
 function renderToolCallEntry(params: {
   readonly entry: TimelineEntry
   readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
+  readonly plansById: ReadonlyMap<string, SessionPlanItem>
+  readonly renderedPlanIds: Set<string>
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onSendPrompt?: (prompt: string) => void
-  readonly onExecutePlan?: () => void
-}): JSX.Element {
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
+}): JSX.Element | null {
   const { entry, resultsByCallId } = params
   const outcome = entry.details.toolCallId
     ? resultsByCallId.get(entry.details.toolCallId)
@@ -1100,14 +1160,18 @@ function renderToolCallEntry(params: {
     entryKey: entry.key,
     testId: entry.testId,
     toolName: entry.details.toolName ?? outcome?.toolName ?? UNKNOWN_TOOL_LABEL,
+    toolCallId: entry.details.toolCallId,
     tone: resolveToolCallTone(outcome),
     isBreathing: outcome === undefined,
     args: entry.details.toolInput,
     result: outcome?.resultContent,
     rawMetadata: outcome?.metadata,
+    plansById: params.plansById,
+    renderedPlanIds: params.renderedPlanIds,
     isReadOnly: params.isReadOnly,
     isSubmitting: params.isSubmitting,
     onSendPrompt: params.onSendPrompt,
+    onOpenPlan: params.onOpenPlan,
     onExecutePlan: params.onExecutePlan,
   })
 }
@@ -1115,10 +1179,13 @@ function renderToolCallEntry(params: {
 function renderToolResultEntry(params: {
   readonly entry: TimelineEntry
   readonly pairedCallIds: ReadonlySet<string>
+  readonly plansById: ReadonlyMap<string, SessionPlanItem>
+  readonly renderedPlanIds: Set<string>
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onSendPrompt?: (prompt: string) => void
-  readonly onExecutePlan?: () => void
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
 }): JSX.Element | null {
   const { entry, pairedCallIds } = params
   if (entry.details.toolCallId && pairedCallIds.has(entry.details.toolCallId)) return null
@@ -1126,12 +1193,16 @@ function renderToolResultEntry(params: {
     entryKey: entry.key,
     testId: entry.testId,
     toolName: entry.details.toolName ?? TOOL_RESULT_FALLBACK_LABEL,
+    toolCallId: entry.details.toolCallId,
     tone: entry.details.isToolError ? 'danger' : 'ok',
     result: entry.details.toolResult,
     rawMetadata: entry.details.toolResultMetadata,
+    plansById: params.plansById,
+    renderedPlanIds: params.renderedPlanIds,
     isReadOnly: params.isReadOnly,
     isSubmitting: params.isSubmitting,
     onSendPrompt: params.onSendPrompt,
+    onOpenPlan: params.onOpenPlan,
     onExecutePlan: params.onExecutePlan,
   })
 }
@@ -1171,32 +1242,75 @@ function hasVisibleUserMessageContent(details: ExtractedEventDetails): boolean {
   )
 }
 
+function renderStandaloneSubmittedPlanEntry(params: {
+  readonly entry: TimelineEntry
+  readonly plansById: ReadonlyMap<string, SessionPlanItem>
+  readonly renderedPlanIds: Set<string>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
+}): JSX.Element | null {
+  const { entry } = params
+  if (!entry.planId) return null
+  const planItem = params.plansById.get(entry.planId)
+  if (!planItem) return null
+  return renderPlanCardEntry({
+    entryKey: entry.key,
+    testId: entry.testId,
+    plan: planItem,
+    renderedPlanIds: params.renderedPlanIds,
+    isReadOnly: params.isReadOnly,
+    isSubmitting: params.isSubmitting,
+    onOpenPlan: params.onOpenPlan,
+    onExecutePlan: params.onExecutePlan,
+  })
+}
+
 function renderExtractedEvent(params: {
   readonly entry: TimelineEntry
   readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
   readonly pairedCallIds: ReadonlySet<string>
+  readonly plansById: ReadonlyMap<string, SessionPlanItem>
+  readonly renderedPlanIds: Set<string>
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onPreviewImage: (image: TimelineImageAttachment) => void
   readonly onSendPrompt?: (prompt: string) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
-  readonly onExecutePlan?: () => void
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
 }): JSX.Element | null {
   const {
     entry,
     resultsByCallId,
     pairedCallIds,
+    plansById,
+    renderedPlanIds,
     isReadOnly,
     isSubmitting,
     onPreviewImage,
     onSendPrompt,
     onRetryPrompt,
     onForkFromSeq,
+    onOpenPlan,
     onExecutePlan,
   } = params
   const { eventType, details } = entry
   if (SILENT_EVENT_TYPES.has(eventType)) return null
+
+  if (eventType === PLAN_SUBMITTED_EVENT_TYPE) {
+    return renderStandaloneSubmittedPlanEntry({
+      entry,
+      plansById,
+      renderedPlanIds,
+      isReadOnly,
+      isSubmitting,
+      onOpenPlan,
+      onExecutePlan,
+    })
+  }
 
   if (eventType === USER_MESSAGE_EVENT_TYPE) {
     if (!hasVisibleUserMessageContent(details)) return null
@@ -1208,7 +1322,6 @@ function renderExtractedEvent(params: {
         images={details.images}
         files={details.files}
         contextTags={details.contextTags}
-        isPlanMode={details.isPlanMode}
         onPreviewImage={onPreviewImage}
       />
     )
@@ -1218,9 +1331,12 @@ function renderExtractedEvent(params: {
     return renderToolCallEntry({
       entry,
       resultsByCallId,
+      plansById,
+      renderedPlanIds,
       isReadOnly,
       isSubmitting,
       onSendPrompt,
+      onOpenPlan,
       onExecutePlan,
     })
   }
@@ -1229,9 +1345,12 @@ function renderExtractedEvent(params: {
     return renderToolResultEntry({
       entry,
       pairedCallIds,
+      plansById,
+      renderedPlanIds,
       isReadOnly,
       isSubmitting,
       onSendPrompt,
+      onOpenPlan,
       onExecutePlan,
     })
   }
@@ -1250,12 +1369,10 @@ function renderExtractedEvent(params: {
       toolName={details.toolName}
       seq={entry.seq}
       precedingUserText={entry.precedingUserText}
-      isPlanReply={entry.isPrecedingTurnPlan}
       isReadOnly={isReadOnly}
       isSubmitting={isSubmitting}
       onRetryPrompt={onRetryPrompt}
       onForkFromSeq={onForkFromSeq}
-      onExecutePlan={onExecutePlan}
     />
   )
 }
@@ -1314,6 +1431,7 @@ export interface AgentMessageTimelineProps {
   readonly persistedEvents: readonly ControlPlaneAgentEventItem[]
   readonly liveEvents: readonly LiveAgentStreamEvent[]
   readonly streamingDrafts: readonly StreamingAgentDraft[]
+  readonly plansById?: ReadonlyMap<string, SessionPlanItem>
   readonly isCompact?: boolean
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
@@ -1323,13 +1441,38 @@ export interface AgentMessageTimelineProps {
   readonly onSendPrompt: (prompt: string) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
-  readonly onExecutePlan?: () => void
+  readonly onOpenPlan?: (planId: string) => void
+  readonly onExecutePlan?: (planId: string) => void
+}
+
+function TimelineImagePreviewModal(props: {
+  readonly previewImage: TimelineImageAttachment | null
+  readonly onClose: () => void
+}): JSX.Element {
+  return (
+    <StudioModal
+      isOpen={props.previewImage !== null}
+      onClose={props.onClose}
+      size="lg"
+      title={props.previewImage?.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
+    >
+      {props.previewImage && (
+        <div className="flex items-center justify-center">
+          <img
+            src={props.previewImage.src}
+            alt={props.previewImage.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
+            className="max-h-[60vh] w-auto rounded-[var(--studio-radius-sm)] object-contain"
+          />
+        </div>
+      )}
+    </StudioModal>
+  )
 }
 
 /**
  * Clean conversational timeline rendering multimodal user bubbles (images, files, context pills),
  * Markdown assistant turns with code copy, collapsible thinking traces, paired tool calls,
- * retry/fork actions, and live streaming drafts.
+ * ZCode-style plan artifact cards, retry/fork actions, and live streaming drafts.
  *
  * @param props - Persisted events, live WS events, streaming drafts, and action callbacks.
  * @returns Conversational timeline or empty welcome state.
@@ -1344,37 +1487,68 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
     [props.liveEvents, props.persistedEvents, props.streamingDrafts],
   )
 
+  const plansById = useMemo(
+    () =>
+      props.plansById ??
+      projectSessionPlans({
+        persistedEvents: props.persistedEvents,
+        liveEvents: dedupedLiveEvents,
+        streamingDrafts: visibleDrafts,
+        optimisticExecutedPlanIds: EMPTY_PLAN_ID_SET,
+      }).plansById,
+    [dedupedLiveEvents, props.persistedEvents, props.plansById, visibleDrafts],
+  )
+
+  const streamingPlans = useMemo(() => {
+    const items: SessionPlanItem[] = []
+    for (const plan of plansById.values()) {
+      if (plan.status === PLAN_STATUS_STREAMING) items.push(plan)
+    }
+    return items
+  }, [plansById])
+
   const renderedEntries = useMemo(() => {
     const allEntries = buildTimelineEntries(props.persistedEvents, dedupedLiveEvents)
     const { resultsByCallId, pairedCallIds } = pairToolOutcomes(allEntries)
+    const renderedPlanIds = new Set<string>()
     return allEntries
       .map((entry) =>
         renderExtractedEvent({
           entry,
           resultsByCallId,
           pairedCallIds,
+          plansById,
+          renderedPlanIds,
           isReadOnly: props.isReadOnly,
           isSubmitting: props.isSubmitting,
           onPreviewImage: setPreviewImage,
           onSendPrompt: props.onSendPrompt,
           onRetryPrompt: props.onRetryPrompt ?? props.onSendPrompt,
           onForkFromSeq: props.onForkFromSeq,
+          onOpenPlan: props.onOpenPlan,
           onExecutePlan: props.onExecutePlan,
         }),
       )
       .filter((renderedElement): renderedElement is JSX.Element => renderedElement !== null)
   }, [
     dedupedLiveEvents,
+    plansById,
     props.isReadOnly,
     props.isSubmitting,
     props.onExecutePlan,
     props.onForkFromSeq,
+    props.onOpenPlan,
     props.onRetryPrompt,
     props.onSendPrompt,
     props.persistedEvents,
   ])
 
-  if (renderedEntries.length === 0 && visibleDrafts.length === 0 && !props.hasEarlierMessages) {
+  if (
+    renderedEntries.length === 0 &&
+    visibleDrafts.length === 0 &&
+    streamingPlans.length === 0 &&
+    !props.hasEarlierMessages
+  ) {
     return (
       <EmptyWelcomeState
         isCompact={isCompact}
@@ -1405,23 +1579,22 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
           shouldShowCaret={!draft.isComplete}
         />
       ))}
+      {streamingPlans.map((plan) => (
+        <div key={`${STREAMING_PLAN_KEY_PREFIX}${plan.planId}`} className={ASSISTANT_INDENT_CLASS}>
+          <PlanArtifactCard
+            plan={plan}
+            isReadOnly={props.isReadOnly}
+            isSubmitting={props.isSubmitting}
+            onOpenPlan={props.onOpenPlan}
+            onExecutePlan={props.onExecutePlan}
+          />
+        </div>
+      ))}
 
-      <StudioModal
-        isOpen={previewImage !== null}
+      <TimelineImagePreviewModal
+        previewImage={previewImage}
         onClose={() => setPreviewImage(null)}
-        size="lg"
-        title={previewImage?.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
-      >
-        {previewImage && (
-          <div className="flex items-center justify-center">
-            <img
-              src={previewImage.src}
-              alt={previewImage.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
-              className="max-h-[60vh] w-auto rounded-[var(--studio-radius-sm)] object-contain"
-            />
-          </div>
-        )}
-      </StudioModal>
+      />
     </div>
   )
 }

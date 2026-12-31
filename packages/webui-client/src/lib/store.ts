@@ -37,6 +37,7 @@ const MAX_VISIBLE_TOASTS = 4
 const INITIAL_TOAST_ID = 1
 const DEFAULT_TOAST_TONE: StudioToastTone = 'info'
 const PENDING_APPROVAL_STATUS = 'pending'
+const DEFAULT_TOOL_CALL_INDEX = 0
 
 const ASSISTANT_MESSAGE_EVENT_TYPE = 'assistant.message'
 const TERMINAL_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
@@ -86,8 +87,21 @@ export interface AgentTurnDeltaInput {
   readonly textDelta?: string
   readonly thinkingDelta?: string
   readonly toolName?: string
+  readonly toolCallIndex?: number
+  readonly toolCallId?: string
+  readonly toolInputDelta?: string
+  readonly isToolCallComplete?: boolean
   readonly isComplete?: boolean
   readonly timestamp: number
+}
+
+/** Accumulated partial tool call payload streamed during an in-flight turn step. */
+export interface StreamingToolCallDraft {
+  readonly index: number
+  readonly id: string
+  readonly name: string
+  readonly partialJson: string
+  readonly isComplete: boolean
 }
 
 /** In-flight streaming draft accumulated from volatile `agent.turnDelta` chunks. */
@@ -98,8 +112,36 @@ export interface StreamingAgentDraft {
   readonly text: string
   readonly thinking: string
   readonly toolName?: string
+  readonly toolCalls?: readonly StreamingToolCallDraft[]
   readonly isComplete: boolean
   readonly updatedAt: number
+}
+
+/** Selected plan artifact displayed inside the peer right-side plan detail card. */
+export interface ActivePlanSelection {
+  readonly sessionId: string
+  readonly planId: string
+}
+
+/** Lifecycle status of a projected chat implementation plan. */
+export type StudioPlanStatus = 'streaming' | 'pending' | 'executed' | 'superseded'
+
+/** Summary of a single chat implementation plan rendered in the peer detail pane. */
+export interface StudioPlanSummary {
+  readonly planId: string
+  readonly title: string
+  readonly plan: string
+  readonly status: StudioPlanStatus
+}
+
+/** Snapshot of the active `/chat` plan projection surfaced to `App.tsx` for peer card rendering. */
+export interface ActiveChatPlanSnapshot {
+  readonly sessionId: string
+  readonly plansById: ReadonlyMap<string, StudioPlanSummary>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onExecutePlan: (planId: string) => void
+  readonly onDismissPlan?: (planId: string) => void
 }
 
 /** Single streamed log line emitted by WS `plugin.install.log` during install/uninstall jobs. */
@@ -194,6 +236,8 @@ export interface StudioStoreState {
   readonly isAgentCompanionOpen: boolean
   readonly agentCompanionWidthPx: number
   readonly agentCompanionSessionId: string | null
+  readonly activePlanSelection: ActivePlanSelection | null
+  readonly activeChatPlanSnapshot: ActiveChatPlanSnapshot | null
   readonly hasUnsavedDraft: boolean
   readonly unsavedDraftLabel: string | null
   readonly unsavedDrafts: Readonly<Record<string, UnsavedDraftEntry>>
@@ -239,6 +283,9 @@ export interface StudioStoreState {
   readonly setAgentCompanionOpen: (isOpen: boolean) => void
   readonly setAgentCompanionWidthPx: (widthPx: number) => void
   readonly setAgentCompanionSessionId: (sessionId: string | null) => void
+  readonly openPlanSelection: (sessionId: string, planId: string) => void
+  readonly closePlanSelection: () => void
+  readonly setActiveChatPlanSnapshot: (snapshot: ActiveChatPlanSnapshot | null) => void
   readonly upsertUnsavedDraft: (entry: UnsavedDraftEntry) => void
   readonly removeUnsavedDraft: (sourceId: string) => void
   readonly clearAllUnsavedDrafts: () => void
@@ -398,6 +445,36 @@ function pruneSettledStreamingDrafts(
   return nextMap ?? existing
 }
 
+function mergeStreamingToolCallDraft(
+  existingCalls: readonly StreamingToolCallDraft[] | undefined,
+  delta: AgentTurnDeltaInput,
+): readonly StreamingToolCallDraft[] | undefined {
+  const hasToolChunk =
+    delta.toolCallIndex !== undefined ||
+    delta.toolCallId !== undefined ||
+    delta.toolInputDelta !== undefined ||
+    delta.isToolCallComplete === true
+  if (!hasToolChunk && !delta.toolName) return existingCalls
+
+  const index = delta.toolCallIndex ?? DEFAULT_TOOL_CALL_INDEX
+  const currentList = [...(existingCalls ?? [])]
+  const existingIndex = currentList.findIndex((item) => item.index === index)
+  const previous = existingIndex >= 0 ? currentList[existingIndex] : undefined
+  const updated: StreamingToolCallDraft = {
+    index,
+    id: delta.toolCallId ?? previous?.id ?? '',
+    name: delta.toolName ?? previous?.name ?? '',
+    partialJson: `${previous?.partialJson ?? ''}${delta.toolInputDelta ?? ''}`,
+    isComplete: Boolean(delta.isToolCallComplete || previous?.isComplete),
+  }
+  if (existingIndex >= 0) {
+    currentList[existingIndex] = updated
+  } else {
+    currentList.push(updated)
+  }
+  return currentList
+}
+
 function mergeStreamingTurnDeltaBatch(
   existing: Readonly<Record<string, readonly StreamingAgentDraft[]>>,
   incoming: readonly AgentTurnDeltaInput[],
@@ -410,6 +487,7 @@ function mergeStreamingTurnDeltaBatch(
       (draft) => draft.turnId === delta.turnId && draft.stepId === delta.stepId,
     )
     const previous = existingIndex >= 0 ? currentDrafts[existingIndex] : undefined
+    const nextToolCalls = mergeStreamingToolCallDraft(previous?.toolCalls, delta)
     const updated: StreamingAgentDraft = {
       sessionId: delta.sessionId,
       turnId: delta.turnId,
@@ -417,6 +495,7 @@ function mergeStreamingTurnDeltaBatch(
       text: `${previous?.text ?? ''}${delta.textDelta ?? ''}`,
       thinking: `${previous?.thinking ?? ''}${delta.thinkingDelta ?? ''}`,
       toolName: delta.toolName ?? previous?.toolName,
+      ...(nextToolCalls !== undefined ? { toolCalls: nextToolCalls } : {}),
       isComplete: Boolean(delta.isComplete || previous?.isComplete),
       updatedAt: delta.timestamp,
     }
@@ -571,6 +650,8 @@ function buildUiSlice(set: StoreSetter) {
     isAgentCompanionOpen: false,
     agentCompanionWidthPx: readStoredCompanionWidthPx(),
     agentCompanionSessionId: null as string | null,
+    activePlanSelection: null as ActivePlanSelection | null,
+    activeChatPlanSnapshot: null as ActiveChatPlanSnapshot | null,
     ...EMPTY_UNSAVED_DRAFTS_STATE,
     draftDiscardNonce: 0,
     setActivePage: (activePage: StudioPage) =>
@@ -636,6 +717,11 @@ function buildUiSlice(set: StoreSetter) {
       }),
     setAgentCompanionSessionId: (agentCompanionSessionId: string | null) =>
       set({ agentCompanionSessionId }),
+    openPlanSelection: (sessionId: string, planId: string) =>
+      set({ activePlanSelection: { sessionId, planId } }),
+    closePlanSelection: () => set({ activePlanSelection: null }),
+    setActiveChatPlanSnapshot: (activeChatPlanSnapshot: ActiveChatPlanSnapshot | null) =>
+      set({ activeChatPlanSnapshot }),
     upsertUnsavedDraft: (entry: UnsavedDraftEntry) =>
       set((state) => {
         const unsavedDrafts = { ...state.unsavedDrafts, [entry.sourceId]: entry }
