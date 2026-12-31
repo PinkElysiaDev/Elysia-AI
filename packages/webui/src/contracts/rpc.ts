@@ -678,6 +678,7 @@ export interface AgentListSessionsInput {
   readonly cursor?: string
   readonly limit?: number
   readonly status?: string
+  readonly includeArchived?: boolean
   readonly platform?: string
   readonly channelId?: string
 }
@@ -721,6 +722,52 @@ export interface AgentArchiveSessionInput {
 export interface AgentArchiveSessionOutput {
   readonly sessionId: string
   readonly isArchived: boolean
+}
+
+/** Input payload for `agent/unarchiveSession`. */
+export interface AgentUnarchiveSessionInput {
+  readonly sessionId: string
+}
+
+/** Output payload for `agent/unarchiveSession`. */
+export interface AgentUnarchiveSessionOutput {
+  readonly sessionId: string
+  readonly isUnarchived: boolean
+}
+
+/** Input payload for `agent/deleteSession`. */
+export interface AgentDeleteSessionInput {
+  readonly sessionId: string
+}
+
+/** Output payload for `agent/deleteSession`. */
+export interface AgentDeleteSessionOutput {
+  readonly sessionId: string
+  readonly isDeleted: boolean
+}
+
+/** Input payload for `agent/executePlan`. */
+export interface AgentExecutePlanInput {
+  readonly sessionId: string
+  readonly planId: string
+  readonly modelId?: string
+  readonly approvalMode?: ControlPlaneApprovalMode
+  readonly workingDirectory?: string
+  readonly systemPrompt?: string
+  readonly temperature?: number
+  readonly maxOutputTokens?: number
+  readonly reasoningEffort?: ControlPlaneReasoningEffort
+  readonly maxSteps?: number
+  readonly disabledTools?: readonly string[]
+  readonly isMemoryEnabled?: boolean
+}
+
+/** Output payload for `agent/executePlan`. */
+export interface AgentExecutePlanOutput {
+  readonly sessionId: string
+  readonly planId: string
+  readonly turnId: string
+  readonly isQueued: boolean
 }
 
 /** Input payload for `agent/forkSession`. */
@@ -806,6 +853,7 @@ export interface AgentSubmitMessageInput {
   readonly inboxMode?: ControlPlaneInboxMode
   readonly approvalMode?: ControlPlaneApprovalMode
   readonly executionMode?: ControlPlaneExecutionMode
+  readonly workingDirectory?: string
 }
 
 /** Output payload for `agent.submitMessage`. */
@@ -1390,6 +1438,18 @@ export interface BuiltinRpcContractMap {
   readonly 'agent/archiveSession': {
     readonly input: AgentArchiveSessionInput
     readonly output: AgentArchiveSessionOutput
+  }
+  readonly 'agent/unarchiveSession': {
+    readonly input: AgentUnarchiveSessionInput
+    readonly output: AgentUnarchiveSessionOutput
+  }
+  readonly 'agent/deleteSession': {
+    readonly input: AgentDeleteSessionInput
+    readonly output: AgentDeleteSessionOutput
+  }
+  readonly 'agent/executePlan': {
+    readonly input: AgentExecutePlanInput
+    readonly output: AgentExecutePlanOutput
   }
   readonly 'agent/forkSession': {
     readonly input: AgentForkSessionInput

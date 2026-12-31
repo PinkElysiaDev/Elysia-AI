@@ -60,6 +60,7 @@ const MAX_MEMORIES_LIMIT = 500
 const MIN_MEMORY_CONFIDENCE = 0
 const MAX_MEMORY_CONFIDENCE = 1
 const MAX_SYSTEM_PROMPT_CHARS = 32_000
+const MAX_WORKING_DIRECTORY_CHARS = 1024
 const MIN_TEMPERATURE = 0
 const MAX_TEMPERATURE = 2
 const MAX_OUTPUT_TOKENS_LIMIT = 262_144
@@ -71,6 +72,8 @@ const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES = 3 * 1024 * 1024
 const MAX_SINGLE_TEXT_ATTACHMENT_CHARS = 512_000
 const MAX_CONTEXT_BLOCKS_PER_TURN = 16
 const AGENT_SERVICE_KEY = 'agent'
+const APPROVALS_NAMESPACE = 'approvals' as const
+const AGENT_NAMESPACE = 'agent' as const
 const CONFIG_SERVICE_KEY = 'config'
 const DB_SERVICE_KEY = 'db'
 const IDENTITY_SERVICE_KEY = 'identity'
@@ -119,6 +122,11 @@ const EXECUTION_MODE_VALUES = [
   PLAN_EXECUTION_MODE,
 ] as const satisfies readonly ControlPlaneExecutionMode[]
 const FULL_CONTROL_ALLOWED_ROLES: ReadonlySet<string> = new Set([WebuiRole.OWNER, ADMIN_ROLE_NAME])
+const REASONING_EFFORT_VALUES = ['off', 'low', 'medium', 'high'] as const
+const INBOX_MODE_VALUES = ['followup', 'steer'] as const
+const MEMORY_NAMESPACE_TYPE_VALUES = ['global', 'guild', 'channel', 'user'] as const
+const MEMORY_CATEGORY_VALUES = ['fact', 'preference', 'rule', 'summary', 'episode'] as const
+const MEMORY_VISIBILITY_VALUES = ['private', 'public'] as const
 
 const ApprovalStatusSchema = z.enum([
   PENDING_APPROVAL_STATUS,
@@ -159,8 +167,8 @@ const ApprovalsResolveOutputSchema = z
   })
   .strict()
 
-const ReasoningEffortSchema = z.enum(['off', 'low', 'medium', 'high'])
-const InboxModeSchema = z.enum(['followup', 'steer'])
+const ReasoningEffortSchema = z.enum(REASONING_EFFORT_VALUES)
+const InboxModeSchema = z.enum(INBOX_MODE_VALUES)
 const ApprovalModeSchema = z.enum(APPROVAL_MODE_VALUES)
 const ExecutionModeSchema = z.enum(EXECUTION_MODE_VALUES)
 const ChatAttachmentInputSchema = z
@@ -174,6 +182,22 @@ const ChatAttachmentInputSchema = z
   })
   .strict()
 
+const SharedTurnTuningInputFields = {
+  modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
+  temperature: z.number().min(MIN_TEMPERATURE).max(MAX_TEMPERATURE).optional(),
+  maxOutputTokens: z.number().int().min(1).max(MAX_OUTPUT_TOKENS_LIMIT).optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
+  maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
+  disabledTools: z
+    .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+    .max(MAX_DISABLED_TOOLS_COUNT)
+    .optional(),
+  isMemoryEnabled: z.boolean().optional(),
+  approvalMode: ApprovalModeSchema.optional(),
+  workingDirectory: z.string().max(MAX_WORKING_DIRECTORY_CHARS).optional(),
+}
+
 const AgentSubmitMessageInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
@@ -181,23 +205,12 @@ const AgentSubmitMessageInputSchema = z
     text: z.string(),
     attachments: z.array(ChatAttachmentInputSchema).max(MAX_CHAT_ATTACHMENTS_PER_TURN).optional(),
     contextBlocks: z.array(z.string()).max(MAX_CONTEXT_BLOCKS_PER_TURN).optional(),
-    modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
-    temperature: z.number().min(MIN_TEMPERATURE).max(MAX_TEMPERATURE).optional(),
-    maxOutputTokens: z.number().int().min(1).max(MAX_OUTPUT_TOKENS_LIMIT).optional(),
-    reasoningEffort: ReasoningEffortSchema.optional(),
-    maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
+    ...SharedTurnTuningInputFields,
     allowedTools: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .max(MAX_ALLOWED_TOOLS_COUNT)
       .optional(),
-    disabledTools: z
-      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
-      .max(MAX_DISABLED_TOOLS_COUNT)
-      .optional(),
-    isMemoryEnabled: z.boolean().optional(),
     inboxMode: InboxModeSchema.optional(),
-    approvalMode: ApprovalModeSchema.optional(),
     executionMode: ExecutionModeSchema.optional(),
   })
   .strict()
@@ -265,15 +278,16 @@ const AgentGetThreadOutputSchema = z
   })
   .strict()
 
-const MemoryNamespaceTypeSchema = z.enum(['global', 'guild', 'channel', 'user'])
-const MemoryCategorySchema = z.enum(['fact', 'preference', 'rule', 'summary', 'episode'])
-const MemoryVisibilitySchema = z.enum(['private', 'public'])
+const MemoryNamespaceTypeSchema = z.enum(MEMORY_NAMESPACE_TYPE_VALUES)
+const MemoryCategorySchema = z.enum(MEMORY_CATEGORY_VALUES)
+const MemoryVisibilitySchema = z.enum(MEMORY_VISIBILITY_VALUES)
 
 const AgentListSessionsInputSchema = z
   .object({
     cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     limit: z.number().int().min(1).max(MAX_SESSIONS_LIMIT).default(DEFAULT_SESSIONS_LIMIT),
     status: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    includeArchived: z.boolean().optional(),
     platform: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     channelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
   })
@@ -315,7 +329,7 @@ const AgentCancelSessionOutputSchema = z
   })
   .strict()
 
-const AgentArchiveSessionInputSchema = z
+const AgentSessionIdInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
   })
@@ -325,6 +339,37 @@ const AgentArchiveSessionOutputSchema = z
   .object({
     sessionId: z.string(),
     isArchived: z.boolean(),
+  })
+  .strict()
+
+const AgentUnarchiveSessionOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    isUnarchived: z.boolean(),
+  })
+  .strict()
+
+const AgentDeleteSessionOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    isDeleted: z.boolean(),
+  })
+  .strict()
+
+const AgentExecutePlanInputSchema = z
+  .object({
+    sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    planId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    ...SharedTurnTuningInputFields,
+  })
+  .strict()
+
+const AgentExecutePlanOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    planId: z.string(),
+    turnId: z.string(),
+    isQueued: z.boolean(),
   })
   .strict()
 
@@ -557,6 +602,34 @@ interface OptionalAgentServiceLike {
   cancelTurn?(turnId: string, reason?: string): Promise<boolean>
   cancelSession?(sessionId: string, reason?: string): Promise<boolean>
   archiveSession?(sessionId: string): Promise<void>
+  unarchiveSession?(sessionId: string): Promise<void>
+  deleteSession?(sessionId: string): Promise<void>
+  executePlan?(input: {
+    readonly sessionId: string
+    readonly planId: string
+    readonly caller?: {
+      readonly userId: string | null
+      readonly displayName: string
+      readonly role: string
+      readonly isAdmin: boolean
+    }
+    readonly tuning?: {
+      readonly profileId?: string
+      readonly temperature?: number
+      readonly maxOutputTokens?: number
+      readonly reasoningEffort?: ControlPlaneReasoningEffort
+      readonly maxSteps?: number
+      readonly allowedTools?: readonly string[]
+      readonly disabledTools?: readonly string[]
+      readonly approvalMode?: ControlPlaneApprovalMode
+      readonly executionMode?: ControlPlaneExecutionMode
+      readonly workingDirectory?: string
+    }
+    readonly modelId?: string
+    readonly systemSections?: readonly string[]
+    readonly filterContext?: Readonly<Record<string, unknown>>
+    readonly signal?: AbortSignal
+  }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
   getSession?(sessionId: string): Promise<Readonly<Record<string, unknown>> | null>
   forkSession?(
     sourceSessionId: string,
@@ -602,6 +675,7 @@ interface OptionalAgentServiceLike {
     readonly inboxMode?: ControlPlaneInboxMode
     readonly approvalMode?: ControlPlaneApprovalMode
     readonly executionMode?: ControlPlaneExecutionMode
+    readonly workingDirectory?: string
     readonly filterContext?: Readonly<Record<string, unknown>>
     readonly signal?: AbortSignal
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
@@ -624,23 +698,16 @@ interface OptionalAgentServiceLike {
 
 interface ApprovalQueryBuilderLike {
   selectAll(): ApprovalQueryBuilderLike
-  where(column: string, op: '=', value: string): ApprovalQueryBuilderLike
+  where(column: string, op: '=' | '!=', value: string): ApprovalQueryBuilderLike
   orderBy(column: string, direction: 'asc' | 'desc'): ApprovalQueryBuilderLike
   limit(limit: number): ApprovalQueryBuilderLike
   offset?(offset: number): ApprovalQueryBuilderLike
   execute(): Promise<readonly Readonly<Record<string, unknown>>[]>
 }
 
-interface OptionalDbUpdateBuilderLike {
-  set(values: Readonly<Record<string, unknown>>): OptionalDbUpdateBuilderLike
-  where(column: string, op: '=', value: string): OptionalDbUpdateBuilderLike
-  executeTakeFirst(): Promise<{ readonly numUpdatedRows?: bigint | number } | undefined>
-}
-
 interface OptionalDbForApprovalsLike {
   readonly kysely: {
     selectFrom(table: string): ApprovalQueryBuilderLike
-    updateTable?(table: string): OptionalDbUpdateBuilderLike
   }
 }
 
@@ -827,7 +894,7 @@ export async function listPendingApprovalsSoft(
 
 function registerApprovalsListRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'approvals',
+    namespace: APPROVALS_NAMESPACE,
     method: 'list',
     summary: 'List pending or historical Agent tool approvals via optional ctx.agent/ctx.db probe',
     access: RpcAccessLevel.OBSERVER,
@@ -842,7 +909,7 @@ function registerApprovalsListRpc(deps: BuiltinRpcRegistrationDeps): Disposable 
 
 function registerApprovalsResolveRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'approvals',
+    namespace: APPROVALS_NAMESPACE,
     method: 'resolve',
     summary: 'Approve or reject a pending Agent tool approval via optional ctx.agent probe',
     access: RpcAccessLevel.OWNER,
@@ -986,17 +1053,37 @@ function validateAndBuildSubmitContent(
 }
 
 function buildOptionalSubmitTurnTuning(
-  input: AgentSubmitMessagePayload,
+  input: {
+    readonly modelId?: string
+    readonly systemPrompt?: string
+    readonly temperature?: number
+    readonly maxOutputTokens?: number
+    readonly reasoningEffort?: ControlPlaneReasoningEffort
+    readonly maxSteps?: number
+    readonly allowedTools?: readonly string[]
+    readonly disabledTools?: readonly string[]
+    readonly isMemoryEnabled?: boolean
+    readonly inboxMode?: ControlPlaneInboxMode
+    readonly approvalMode?: ControlPlaneApprovalMode
+    readonly executionMode?: ControlPlaneExecutionMode
+    readonly workingDirectory?: string
+  },
   assistantBaseline: OptionalWebuiAssistantConfigLike | undefined,
+  profileId: string,
 ) {
+  // `webui:assistant` already injects `assistantBaseline.systemPrompt` via its registered profile.
   const effectiveSystemPrompt =
-    readNonEmptyTrimmed(input.systemPrompt) ?? readNonEmptyTrimmed(assistantBaseline?.systemPrompt)
+    profileId === WEBUI_ASSISTANT_PROFILE_ID
+      ? readNonEmptyTrimmed(input.systemPrompt)
+      : (readNonEmptyTrimmed(input.systemPrompt) ??
+        readNonEmptyTrimmed(assistantBaseline?.systemPrompt))
   const effectiveModelId = input.modelId ?? readNonEmptyTrimmed(assistantBaseline?.modelId)
   const effectiveAllowedTools =
     input.allowedTools ?? readNonEmptyStringList(assistantBaseline?.allowedTools)
   const mergedDisabledTools = [
     ...new Set([...(assistantBaseline?.disabledTools ?? []), ...(input.disabledTools ?? [])]),
   ]
+  const effectiveWorkingDirectory = readNonEmptyTrimmed(input.workingDirectory)
 
   return {
     ...(effectiveModelId !== undefined ? { modelId: effectiveModelId } : {}),
@@ -1011,6 +1098,9 @@ function buildOptionalSubmitTurnTuning(
     ...(input.inboxMode !== undefined ? { inboxMode: input.inboxMode } : {}),
     ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
     ...(input.executionMode !== undefined ? { executionMode: input.executionMode } : {}),
+    ...(effectiveWorkingDirectory !== undefined
+      ? { workingDirectory: effectiveWorkingDirectory }
+      : {}),
   }
 }
 
@@ -1051,10 +1141,10 @@ function assertApprovalModeAuthorized(
 
 function resolveSubmitProfileId(
   agent: OptionalAgentServiceLike,
-  input: AgentSubmitMessagePayload,
+  explicitProfileIdInput: string | undefined,
   assistantBaseline: OptionalWebuiAssistantConfigLike | undefined,
 ): string {
-  const explicitProfileId = readNonEmptyTrimmed(input.profileId)
+  const explicitProfileId = readNonEmptyTrimmed(explicitProfileIdInput)
   if (explicitProfileId !== undefined) {
     return explicitProfileId
   }
@@ -1067,9 +1157,34 @@ function resolveSubmitProfileId(
   return WEBUI_ASSISTANT_PROFILE_ID
 }
 
+function buildWebuiAdminPrincipal(
+  resolvedUserId: string,
+  principal: { readonly username: string; readonly role: string },
+) {
+  return {
+    userId: resolvedUserId,
+    displayName: principal.username,
+    role: principal.role,
+    isAdmin: true,
+  }
+}
+
+function buildWebuiFilterContext(
+  resolvedUserId: string,
+  principalRole: string,
+): Readonly<Record<string, unknown>> {
+  return {
+    platform: WEBUI_PLATFORM_ID,
+    scene: FilterScene.WEBUI,
+    isDirect: true,
+    userId: resolvedUserId,
+    principal: { levelId: principalRole },
+  }
+}
+
 function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'submitMessage',
     summary: 'Submit a test console turn to ctx.agent from the WebUI Chat workbench',
     access: RpcAccessLevel.OWNER,
@@ -1080,9 +1195,9 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
       assertApprovalModeAuthorized(input.approvalMode, rpcCtx.principal.role)
       const content = validateAndBuildSubmitContent(input)
       const assistantBaseline = readWebuiAssistantBaseline(deps.ctx)
-      const tuning = buildOptionalSubmitTurnTuning(input, assistantBaseline)
       const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
-      const profileId = resolveSubmitProfileId(agent, input, assistantBaseline)
+      const profileId = resolveSubmitProfileId(agent, input.profileId, assistantBaseline)
+      const tuning = buildOptionalSubmitTurnTuning(input, assistantBaseline, profileId)
       const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
       const sessionId = await resolveOrCreateWebuiSessionId(
         agent,
@@ -1094,21 +1209,10 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
       const turnHandle = await agent.submitTurn({
         sessionId,
         content,
-        principal: {
-          userId: resolvedUserId,
-          displayName: rpcCtx.principal.username,
-          role: rpcCtx.principal.role,
-          isAdmin: true,
-        },
+        principal: buildWebuiAdminPrincipal(resolvedUserId, rpcCtx.principal),
         profileId,
         ...tuning,
-        filterContext: {
-          platform: WEBUI_PLATFORM_ID,
-          scene: FilterScene.WEBUI,
-          isDirect: true,
-          userId: resolvedUserId,
-          principal: { levelId: rpcCtx.principal.role },
-        },
+        filterContext: buildWebuiFilterContext(resolvedUserId, rpcCtx.principal.role),
         signal: rpcCtx.signal,
       })
       return {
@@ -1122,7 +1226,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
 
 function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'getThread',
     summary: 'Load a read-only Agent session thread with cursor-paginated redacted events',
     access: RpcAccessLevel.OBSERVER,
@@ -1192,7 +1296,7 @@ function redactAgentMemoryItem(
 
 function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'listSessions',
     summary: 'List persisted Agent sessions with cursor pagination via optional ctx.db',
     access: RpcAccessLevel.OBSERVER,
@@ -1207,7 +1311,11 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
       return runWithDbUnavailableTranslation(async () => {
         const offset = parseOffsetCursor(input.cursor)
         let builder = optionalDb.kysely.selectFrom(AGENT_SESSIONS_TABLE).selectAll()
-        if (input.status !== undefined) builder = builder.where('status', '=', input.status)
+        if (input.status !== undefined) {
+          builder = builder.where('status', '=', input.status)
+        } else if (!input.includeArchived) {
+          builder = builder.where('status', '!=', ARCHIVED_SESSION_STATUS)
+        }
         if (input.platform !== undefined) builder = builder.where('platform', '=', input.platform)
         if (input.channelId !== undefined) {
           builder = builder.where('channel_id', '=', input.channelId)
@@ -1230,7 +1338,7 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
 
 function registerAgentCancelTurnRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'cancelTurn',
     summary: 'Request deterministic cancellation of an active or queued Agent turn',
     access: RpcAccessLevel.OWNER,
@@ -1253,7 +1361,7 @@ function registerAgentCancelTurnRpc(deps: BuiltinRpcRegistrationDeps): Disposabl
 
 function registerAgentCancelSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'cancelSession',
     summary: 'Cancel all active and queued turns plus child subagents on an Agent session',
     access: RpcAccessLevel.OWNER,
@@ -1274,49 +1382,143 @@ function registerAgentCancelSessionRpc(deps: BuiltinRpcRegistrationDeps): Dispos
   })
 }
 
-function registerAgentArchiveSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+type AgentSessionMutationMethod = 'archiveSession' | 'unarchiveSession' | 'deleteSession'
+
+function registerAgentSessionLifecycleRpc<TOutput>(
+  deps: BuiltinRpcRegistrationDeps,
+  spec: {
+    readonly method: AgentSessionMutationMethod
+    readonly summary: string
+    readonly unavailableMessage: string
+    readonly output: z.ZodType<TOutput>
+    readonly formatOutput: (sessionId: string) => TOutput
+  },
+): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
-    method: 'archiveSession',
-    summary: 'Archive an Agent session after cancelling any active or queued work',
+    namespace: AGENT_NAMESPACE,
+    method: spec.method,
+    summary: spec.summary,
     access: RpcAccessLevel.OWNER,
     requiresServices: [AGENT_SERVICE_KEY],
-    input: AgentArchiveSessionInputSchema,
-    output: AgentArchiveSessionOutputSchema,
+    input: AgentSessionIdInputSchema,
+    output: spec.output,
     handler: async (input) => {
-      const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
-      if (typeof agent?.archiveSession === 'function') {
-        await agent.archiveSession(input.sessionId)
-        return { sessionId: input.sessionId, isArchived: true }
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
+      const handler = agent[spec.method]
+      if (typeof handler !== 'function') {
+        throw createServiceUnavailableError(AGENT_SERVICE_KEY, spec.unavailableMessage)
       }
-      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, DB_SERVICE_KEY)
-      const updateTable = optionalDb?.kysely.updateTable
-      if (optionalDb === undefined || typeof updateTable !== 'function') {
-        throw createServiceUnavailableError(
-          AGENT_SERVICE_KEY,
-          'Agent session archival is not active',
-        )
+      await handler.call(agent, input.sessionId)
+      return spec.formatOutput(input.sessionId)
+    },
+  })
+}
+
+function registerAgentArchiveSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return registerAgentSessionLifecycleRpc(deps, {
+    method: 'archiveSession',
+    summary: 'Archive an Agent session after cancelling any active or queued work',
+    unavailableMessage: 'Agent session archival is not active',
+    output: AgentArchiveSessionOutputSchema,
+    formatOutput: (sessionId) => ({ sessionId, isArchived: true }),
+  })
+}
+
+function registerAgentUnarchiveSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return registerAgentSessionLifecycleRpc(deps, {
+    method: 'unarchiveSession',
+    summary: 'Restore an archived Agent session back to active status',
+    unavailableMessage: 'Agent session unarchival is not active',
+    output: AgentUnarchiveSessionOutputSchema,
+    formatOutput: (sessionId) => ({ sessionId, isUnarchived: true }),
+  })
+}
+
+function registerAgentDeleteSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return registerAgentSessionLifecycleRpc(deps, {
+    method: 'deleteSession',
+    summary: 'Permanently delete an Agent session and its associated events',
+    unavailableMessage: 'Agent session deletion is not active',
+    output: AgentDeleteSessionOutputSchema,
+    formatOutput: (sessionId) => ({ sessionId, isDeleted: true }),
+  })
+}
+
+function buildExecutePlanTurnTuning(
+  profileId: string,
+  resolvedTuning: ReturnType<typeof buildOptionalSubmitTurnTuning>,
+) {
+  return {
+    profileId,
+    ...(resolvedTuning.temperature !== undefined
+      ? { temperature: resolvedTuning.temperature }
+      : {}),
+    ...(resolvedTuning.maxOutputTokens !== undefined
+      ? { maxOutputTokens: resolvedTuning.maxOutputTokens }
+      : {}),
+    ...(resolvedTuning.reasoningEffort !== undefined
+      ? { reasoningEffort: resolvedTuning.reasoningEffort }
+      : {}),
+    ...(resolvedTuning.maxSteps !== undefined ? { maxSteps: resolvedTuning.maxSteps } : {}),
+    ...(resolvedTuning.allowedTools !== undefined
+      ? { allowedTools: resolvedTuning.allowedTools }
+      : {}),
+    ...(resolvedTuning.disabledTools !== undefined
+      ? { disabledTools: resolvedTuning.disabledTools }
+      : {}),
+    ...(resolvedTuning.approvalMode !== undefined
+      ? { approvalMode: resolvedTuning.approvalMode }
+      : {}),
+    ...(resolvedTuning.workingDirectory !== undefined
+      ? { workingDirectory: resolvedTuning.workingDirectory }
+      : {}),
+  }
+}
+
+function registerAgentExecutePlanRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: AGENT_NAMESPACE,
+    method: 'executePlan',
+    summary: 'Atomically approve a submitted plan and launch its execution turn',
+    access: RpcAccessLevel.OWNER,
+    requiresServices: [AGENT_SERVICE_KEY],
+    input: AgentExecutePlanInputSchema,
+    output: AgentExecutePlanOutputSchema,
+    handler: async (input, rpcCtx) => {
+      assertApprovalModeAuthorized(input.approvalMode, rpcCtx.principal.role)
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
+      if (typeof agent.executePlan !== 'function') {
+        throw createServiceUnavailableError(AGENT_SERVICE_KEY, 'Agent plan execution is not active')
       }
-      const updateResult = await runWithDbUnavailableTranslation(
-        () =>
-          updateTable
-            .call(optionalDb.kysely, AGENT_SESSIONS_TABLE)
-            .set({ status: ARCHIVED_SESSION_STATUS, updated_at: Date.now() })
-            .where('id', '=', input.sessionId)
-            .executeTakeFirst(),
-        'Agent session archival unavailable',
-      )
-      if (updateResult !== undefined && Number(updateResult.numUpdatedRows) === 0) {
-        throw createAgentSessionNotFoundError(input.sessionId)
+      const assistantBaseline = readWebuiAssistantBaseline(deps.ctx)
+      const profileId = resolveSubmitProfileId(agent, undefined, assistantBaseline)
+      const resolvedTuning = buildOptionalSubmitTurnTuning(input, assistantBaseline, profileId)
+      const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
+      const turnHandle = await agent.executePlan({
+        sessionId: input.sessionId,
+        planId: input.planId,
+        caller: buildWebuiAdminPrincipal(resolvedUserId, rpcCtx.principal),
+        tuning: buildExecutePlanTurnTuning(profileId, resolvedTuning),
+        ...(resolvedTuning.modelId !== undefined ? { modelId: resolvedTuning.modelId } : {}),
+        ...(resolvedTuning.systemSections !== undefined
+          ? { systemSections: resolvedTuning.systemSections }
+          : {}),
+        filterContext: buildWebuiFilterContext(resolvedUserId, rpcCtx.principal.role),
+        signal: rpcCtx.signal,
+      })
+      return {
+        sessionId: turnHandle.sessionId,
+        planId: input.planId,
+        turnId: turnHandle.turnId,
+        isQueued: turnHandle.queued,
       }
-      return { sessionId: input.sessionId, isArchived: true }
     },
   })
 }
 
 function registerAgentForkSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'forkSession',
     summary: 'Fork an Agent session from its completed-turn history prefix',
     access: RpcAccessLevel.OWNER,
@@ -1357,7 +1559,7 @@ type AgentMemoryMutationInput = z.infer<
 
 function registerAgentListMemoriesRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'listMemories',
     summary: 'List layered Agent long-term memories via optional ctx.agent.memory probe',
     access: RpcAccessLevel.OBSERVER,
@@ -1446,7 +1648,7 @@ async function resolveMemoryUpsertPayload(
 
 function registerAgentUpdateMemoryRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'updateMemory',
     summary: 'Create, update, or delete an Agent memory entry via optional ctx.agent.memory',
     access: RpcAccessLevel.OWNER,
@@ -1490,7 +1692,7 @@ function mapAgentProfileSummary(profile: OptionalAgentProfileLike): ControlPlane
 
 function registerAgentListProfilesRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
-    namespace: 'agent',
+    namespace: AGENT_NAMESPACE,
     method: 'listProfiles',
     summary: 'List registered declarative Agent source profiles from optional ctx.agent probe',
     access: RpcAccessLevel.OBSERVER,
@@ -1589,6 +1791,9 @@ export function registerApprovalsRpcRoutes(
     registerAgentCancelTurnRpc(deps),
     registerAgentCancelSessionRpc(deps),
     registerAgentArchiveSessionRpc(deps),
+    registerAgentUnarchiveSessionRpc(deps),
+    registerAgentDeleteSessionRpc(deps),
+    registerAgentExecutePlanRpc(deps),
     registerAgentForkSessionRpc(deps),
     ...registerAgentMemoryRpcs(deps),
     registerAgentListProfilesRpc(deps),
