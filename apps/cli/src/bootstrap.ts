@@ -34,6 +34,11 @@ import {
 } from '@elysia-ai/kernel'
 import { buildAgentServiceOptions, buildLlmServiceOptions } from '@elysia-ai/plugin-agent'
 import { buildFusionServiceOptions } from '@elysia-ai/plugin-bot-agent'
+import {
+  Config as HarnessPluginConfigSchema,
+  harnessPlugin,
+  PLUGIN_HARNESS_PACKAGE_NAME,
+} from '@elysia-ai/plugin-harness'
 import { registerRuntimeNavPages } from '@elysia-ai/plugin-runtime'
 import { ProtocolService } from '@elysia-ai/protocol'
 import {
@@ -123,6 +128,15 @@ const WEBUI_CLIENT_INDEX_FILENAME = 'index.html'
 const WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH = '../../../packages/webui-client/dist'
 const LOADER_SERVICE_KEY = 'loader' as const
 const CLI_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const FALLBACK_HARNESS_EFFECT_LABEL = 'cli:fallback-harness'
+const CONFIG_RECONCILED_EVENT = 'config/reconciled' as const
+const CONFIG_RECONCILED_APPLIED_STATUS = 'applied' as const
+const CONFIG_ENTRIES_POINTER = '/entries' as const
+const HARNESS_PLUGIN_ALIASES: ReadonlySet<string> = new Set([
+  PLUGIN_HARNESS_PACKAGE_NAME,
+  'harness',
+  'plugin-harness',
+])
 
 /**
  * Options accepted by {@link startWorkerBootstrap}.
@@ -1262,8 +1276,81 @@ export async function startWorkerBootstrap(
   })
 
   await ensureDatabaseAvailableOrThrow(bootstrap, options?.isSafeMode ?? false)
+  await bindFallbackHarnessPlugin(bootstrap.kernel)
   auditRuntimeCapabilities(bootstrap.kernel)
   return buildWorkerRuntimeHandle(bootstrap, drainState)
+}
+
+function hasExplicitHarnessEntry(entries: readonly unknown[]): boolean {
+  return entries.some(
+    (entry) =>
+      isPlainRecord(entry) &&
+      typeof entry.plugin === 'string' &&
+      HARNESS_PLUGIN_ALIASES.has(entry.plugin),
+  )
+}
+
+async function bindFallbackHarnessPlugin(kernel: KernelHandle): Promise<void> {
+  let fallbackHarnessHandle: FiberHandle | null = null
+  let isDisposed = false
+
+  const disposeFallbackHarness = (): void => {
+    const activeHandle = fallbackHarnessHandle
+    if (activeHandle === null) return
+    fallbackHarnessHandle = null
+    void activeHandle.dispose().catch(() => undefined)
+  }
+
+  const mountFallbackHarnessIfNeeded = async (): Promise<void> => {
+    if (
+      isDisposed ||
+      kernel.isShuttingDown() ||
+      fallbackHarnessHandle !== null ||
+      kernel.root.get(AGENT_SERVICE_KEY, true) === undefined ||
+      hasExplicitHarnessEntry(kernel.root.config.getSnapshot().data.entries)
+    ) {
+      return
+    }
+    const defaultConfig = HarnessPluginConfigSchema.parse({})
+    const fiber = kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      harnessPlugin as KernelPlugin<Record<string, unknown>>,
+      defaultConfig as unknown as Record<string, unknown>,
+    )
+    fallbackHarnessHandle = fiber
+    try {
+      await Promise.resolve(fiber)
+    } catch (error: unknown) {
+      if (fallbackHarnessHandle === fiber) {
+        fallbackHarnessHandle = null
+      }
+      kernel.root
+        .logger(WORKER_LOGGER_SCOPE)
+        .warn({ err: error }, 'failed to mount default fallback @elysia-ai/plugin-harness')
+    }
+  }
+
+  // Watch `/entries` synchronously so fallback tools are disposed before `loader.reconcile` mounts an explicit entry.
+  const offEntriesWatch = kernel.root.config.watch(CONFIG_ENTRIES_POINTER, (nextEntries) => {
+    if (Array.isArray(nextEntries) && hasExplicitHarnessEntry(nextEntries)) {
+      disposeFallbackHarness()
+    }
+  })
+  const offReconciled = kernel.root.on(CONFIG_RECONCILED_EVENT, (event) => {
+    if (isPlainRecord(event) && event.status === CONFIG_RECONCILED_APPLIED_STATUS) {
+      void mountFallbackHarnessIfNeeded()
+    }
+  })
+  kernel.root.effect(() => {
+    return () => {
+      isDisposed = true
+      offEntriesWatch()
+      offReconciled()
+      disposeFallbackHarness()
+    }
+  }, FALLBACK_HARNESS_EFFECT_LABEL)
+
+  await mountFallbackHarnessIfNeeded()
 }
 
 function routeWorkerIpcMessage(

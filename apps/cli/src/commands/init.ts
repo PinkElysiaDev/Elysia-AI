@@ -34,6 +34,7 @@ const SCAFFOLD_SUBDIRECTORIES = [
 const SECRETS_STORE_VERSION = 1
 const ADMIN_TOKEN_SECRET_KEY = 'webui.admin_token'
 const ADMIN_TOKEN_BYTE_LENGTH = 32
+const HEX_ENCODING = 'hex' as const
 const UTF8_ENCODING = 'utf8'
 const JSON_INDENT_SPACES = 2
 
@@ -118,6 +119,12 @@ const DEFAULT_CONFIG_JSONC_TEMPLATE = `{
       "plugin": "@elysia-ai/plugin-bot-agent",
       "enabled": true,
       "config": {}
+    },
+    {
+      "id": "core-harness",
+      "plugin": "@elysia-ai/plugin-harness",
+      "enabled": true,
+      "config": {}
     }
   ]
 }
@@ -183,7 +190,7 @@ async function writeSecretsStoreIfMissing(
   const initialStore = {
     version: SECRETS_STORE_VERSION,
     secrets: {
-      [ADMIN_TOKEN_SECRET_KEY]: randomBytes(ADMIN_TOKEN_BYTE_LENGTH).toString('hex'),
+      [ADMIN_TOKEN_SECRET_KEY]: randomBytes(ADMIN_TOKEN_BYTE_LENGTH).toString(HEX_ENCODING),
     },
   }
   const serialized = `${JSON.stringify(initialStore, null, JSON_INDENT_SPACES)}\n`
