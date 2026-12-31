@@ -29,9 +29,11 @@ import {
   type LlmStreamChunk,
   type LlmStreamRequest,
   type PrincipalRef,
+  PromptSectionSlot,
   seedForkedSessionEvents,
   ToolApprovalMode,
   ToolApprovalPolicy,
+  ToolCategory,
   ToolErrorCode,
   ToolGuardAction,
   ToolRiskLevel,
@@ -74,6 +76,18 @@ const WRITE_CALL_ID = 'call_write_1'
 const WIPE_CALL_ID = 'call_wipe_1'
 const RBAC_DENIED_CALL_ID = 'call_rbac_1'
 const APPROVER_USER_ID = 'admin-approver'
+const PROFILE_IM_PERSONA_ID = 'im:persona'
+const PROFILE_SUPER_AGENT_ID = 'super-agent'
+const PROFILE_HARNESS_TOOL_NAME = 'harness.bash'
+const PROFILE_IM_ZETA_TOOL_NAME = 'im.zeta'
+const PROFILE_IM_ALPHA_TOOL_NAME = 'im.alpha'
+const PROFILE_DENIED_CALL_ID = 'call-denied-harness'
+const PROFILE_DEFAULT_IDENTITY_TOKEN = 'DEFAULT_GENERIC_AGENT_IDENTITY'
+const PROFILE_DEFAULT_RUNTIME_TOKEN = 'DEFAULT_RUNTIME_CONTEXT_BOILERPLATE'
+const PROFILE_HARNESS_GUIDANCE_TOKEN = 'HARNESS_BASH_GUIDANCE_TOKEN'
+const PROFILE_IM_ZETA_GUIDANCE_TOKEN = 'IM_ZETA_GUIDANCE_TOKEN'
+const PROFILE_PURE_PERSONA_VOICE_TOKEN = 'PURE_PERSONA_VOICE'
+const PROFILE_SORT_LOCALE = 'en-US'
 
 const ALICE_PRINCIPAL: PrincipalRef = Object.freeze({
   userId: 'alice',
@@ -297,6 +311,7 @@ function registerReadOnlyTestTool(
   description: string,
   text: string,
   onInvoke?: () => void,
+  extra?: { readonly category?: ToolCategory; readonly guidance?: string },
 ): void {
   kernel.root.agent.registerTool({
     name,
@@ -308,6 +323,8 @@ function registerReadOnlyTestTool(
     riskLevel: ToolRiskLevel.LOW,
     needsApproval: ToolApprovalPolicy.NEVER,
     requiredCapabilities: [],
+    ...(extra?.category !== undefined ? { category: extra.category } : {}),
+    ...(extra?.guidance !== undefined ? { guidance: extra.guidance } : {}),
     execute: async () => {
       onInvoke?.()
       return {
@@ -934,5 +951,145 @@ describe('ToolApprovalMode and TurnExecutionMode enforcement', () => {
     expect(pending.followup).toHaveLength(1)
     expect(pending.followup[0]?.approvalMode).toBe(ToolApprovalMode.ASK_BEFORE_EDITS)
     expect(pending.followup[0]?.executionMode).toBe(TurnExecutionMode.PLAN)
+  })
+
+  it('AgentProfileRegistry strips denied category schemas & guidance for im:persona, suppresses boilerplate, sorts en-US, and retains harness for super-agent', async () => {
+    const seenToolNamesByCall: string[][] = []
+    const seenSystemByCall: string[] = []
+    const { kernel, appender } = await createRegressionHarness({
+      streamFn: createScriptedToolStream(
+        [{ toolCallId: PROFILE_DENIED_CALL_ID, toolName: PROFILE_HARNESS_TOOL_NAME }],
+        'profile-ok',
+        (req) => {
+          seenToolNamesByCall.push((req.tools ?? []).map((tool) => tool.name))
+          seenSystemByCall.push((req.system ?? []).join('\n\n'))
+        },
+      ),
+    })
+
+    const agentService = kernel.root.agent as AgentService
+    agentService.promptComposer.registerSection({
+      id: 'core:identity',
+      slot: PromptSectionSlot.IDENTITY,
+      content: PROFILE_DEFAULT_IDENTITY_TOKEN,
+    })
+    agentService.promptComposer.registerSection({
+      id: 'core:runtime-context',
+      slot: PromptSectionSlot.RUNTIME_CONTEXT,
+      content: PROFILE_DEFAULT_RUNTIME_TOKEN,
+    })
+
+    registerReadOnlyTestTool(
+      kernel,
+      PROFILE_HARNESS_TOOL_NAME,
+      'Execute shell command',
+      'ok',
+      undefined,
+      { category: ToolCategory.HARNESS, guidance: PROFILE_HARNESS_GUIDANCE_TOKEN },
+    )
+    registerReadOnlyTestTool(kernel, PROFILE_IM_ZETA_TOOL_NAME, 'IM zeta tool', 'ok', undefined, {
+      category: ToolCategory.IM,
+      guidance: PROFILE_IM_ZETA_GUIDANCE_TOKEN,
+    })
+    registerReadOnlyTestTool(kernel, PROFILE_IM_ALPHA_TOOL_NAME, 'IM alpha tool', 'ok', undefined, {
+      category: ToolCategory.IM,
+    })
+
+    kernel.root.agent.registerProfile?.({
+      id: PROFILE_IM_PERSONA_ID,
+      displayName: 'IM 角色对话',
+      isExclusivePersona: true,
+      shouldIncludeRuntimeContext: false,
+      shouldAutoRecallMemory: true,
+      resolveSystemSections: () => [
+        {
+          id: 'persona:voice',
+          slot: PromptSectionSlot.IDENTITY,
+          content: PROFILE_PURE_PERSONA_VOICE_TOKEN,
+        },
+      ],
+      resolveToolPolicy: () => ({ deniedCategories: [ToolCategory.HARNESS] }),
+    })
+    kernel.root.agent.registerProfile?.({
+      id: PROFILE_SUPER_AGENT_ID,
+      displayName: 'Super Agent',
+      isExclusivePersona: false,
+      shouldIncludeRuntimeContext: true,
+      shouldAutoRecallMemory: true,
+    })
+
+    const imSession = await createTestSession(kernel, 'conv-profile-im')
+    const imHandle = await kernel.root.agent.submitTurn({
+      sessionId: imSession.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'hi persona' }],
+      principal: ALICE_PRINCIPAL,
+      profileId: PROFILE_IM_PERSONA_ID,
+    })
+    const imOutcome = await imHandle.done
+    expect(imOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+
+    const imTools = seenToolNamesByCall[0] ?? []
+    expect(imTools).not.toContain(PROFILE_HARNESS_TOOL_NAME)
+    expect(imTools).toContain(PROFILE_IM_ALPHA_TOOL_NAME)
+    expect(imTools).toContain(PROFILE_IM_ZETA_TOOL_NAME)
+    expect(imTools).toContain('skill.read')
+    expect(imTools).toContain('tool_search')
+    expect(imTools).toEqual(
+      [...imTools].sort((left, right) => left.localeCompare(right, PROFILE_SORT_LOCALE)),
+    )
+
+    const imSystem = seenSystemByCall[0] ?? ''
+    expect(imSystem).toContain(PROFILE_PURE_PERSONA_VOICE_TOKEN)
+    expect(imSystem).toContain(PROFILE_IM_ZETA_GUIDANCE_TOKEN)
+    expect(imSystem).not.toContain(PROFILE_HARNESS_GUIDANCE_TOKEN)
+    expect(imSystem).not.toContain(PROFILE_DEFAULT_IDENTITY_TOKEN)
+    expect(imSystem).not.toContain(PROFILE_DEFAULT_RUNTIME_TOKEN)
+
+    const imEvents = await appender.loadAllEvents(imSession.id)
+    const deniedResult = imEvents.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT &&
+        event.payload.toolCallId === PROFILE_DENIED_CALL_ID,
+    )
+    expect(deniedResult?.payload.isError).toBe(true)
+    expect(deniedResult?.payload.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
+
+    seenToolNamesByCall.length = 0
+    seenSystemByCall.length = 0
+    const saSession = await createTestSession(kernel, 'conv-profile-sa')
+    const saHandle = await kernel.root.agent.submitTurn({
+      sessionId: saSession.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'hi super agent' }],
+      principal: ALICE_PRINCIPAL,
+      profileId: PROFILE_SUPER_AGENT_ID,
+    })
+    await saHandle.done
+
+    const saTools = seenToolNamesByCall[0] ?? []
+    expect(saTools).toContain(PROFILE_HARNESS_TOOL_NAME)
+    expect(saTools).toEqual(
+      [...saTools].sort((left, right) => left.localeCompare(right, PROFILE_SORT_LOCALE)),
+    )
+    const saSystem = seenSystemByCall[0] ?? ''
+    expect(saSystem).toContain(PROFILE_HARNESS_GUIDANCE_TOKEN)
+    expect(saSystem).toContain(PROFILE_DEFAULT_IDENTITY_TOKEN)
+    expect(saSystem).toContain(PROFILE_DEFAULT_RUNTIME_TOKEN)
+  })
+
+  it('persists profileId in DurableInbox', async () => {
+    const { kernel, inbox } = await createRegressionHarness()
+    const session = await createTestSession(kernel, 'conv-profile-inbox-persist')
+
+    await inbox.enqueue({
+      sessionId: session.id,
+      inboxId: 'inbox-profile-1',
+      principal: ALICE_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'queued with profile' }],
+      profileId: PROFILE_IM_PERSONA_ID,
+    })
+
+    const pending = await inbox.listPending(session.id)
+    expect(pending.followup).toHaveLength(1)
+    expect(pending.followup[0]?.profileId).toBe(PROFILE_IM_PERSONA_ID)
   })
 })

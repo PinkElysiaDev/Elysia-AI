@@ -57,6 +57,18 @@ const QUICK_SETUP_BASE_URL_TEST_ID = 'quick-setup-base-url'
 const QUICK_SETUP_API_KEY_TEST_ID = 'quick-setup-api-key'
 const QUICK_SETUP_SUBMIT_TEST_ID = 'quick-setup-submit-btn'
 const AGENT_WORKSPACE_TEST_ID = 'agent-workspace-page'
+const EXPAND_SIDEBAR_BTN_TEST_ID = 'agent-expand-sidebar-btn'
+const COMPOSER_DOCK_TEST_ID = 'agent-composer-dock'
+const COMPOSER_ATTACH_BTN_TEST_ID = 'agent-composer-attach-btn'
+const COMPOSER_APPROVAL_SELECT_TEST_ID = 'composer-approval-mode-select'
+const COMPOSER_PLAN_TOGGLE_TEST_ID = 'composer-plan-toggle'
+const TOPBAR_COMPANION_BTN_TEST_ID = 'topbar-agent-companion-btn'
+const COMPANION_PANE_TEST_ID = 'agent-companion-pane'
+const COMPANION_CLOSE_BTN_TEST_ID = 'agent-companion-close-btn'
+const FLOATING_DOCK_OUTLINE_TEST_ID = 'floating-dock-outline'
+const FLOATING_DOCK_SAVE_TEST_ID = 'floating-dock-save'
+const FLOATING_DOCK_PREVIEW_TEST_ID = 'floating-dock-preview'
+const FLOATING_DOCK_POPOVER_TEST_ID = 'floating-dock-popover'
 const PLUGINS_HUB_TEST_ID = 'plugins-hub-page'
 const PLUGIN_DETAIL_PAGE_TEST_ID = 'plugin-detail-page'
 const PLUGIN_WORKBENCH_TABS_TEST_ID = 'plugin-workbench-tabs'
@@ -425,13 +437,13 @@ async function assertFloatingDockPopoverBehavior(page: Page): Promise<void> {
     mainElement.scrollTop = scrollTopPx
   }, FLOATING_DOCK_SCROLL_OFFSET_PX)
 
-  const outlineButton = page.getByTestId('floating-dock-outline')
-  await expect(page.getByTestId('floating-dock-save')).toBeVisible()
-  await expect(page.getByTestId('floating-dock-preview')).toBeVisible()
+  const outlineButton = page.getByTestId(FLOATING_DOCK_OUTLINE_TEST_ID)
+  await expect(page.getByTestId(FLOATING_DOCK_SAVE_TEST_ID)).toBeVisible()
+  await expect(page.getByTestId(FLOATING_DOCK_PREVIEW_TEST_ID)).toBeVisible()
   await expect(outlineButton).toBeVisible()
   await outlineButton.click()
 
-  const dockPopover = page.getByTestId('floating-dock-popover')
+  const dockPopover = page.getByTestId(FLOATING_DOCK_POPOVER_TEST_ID)
   await expect(dockPopover).toBeVisible()
   const outlineButtonBox = requireBoundingBox(
     await outlineButton.boundingBox(),
@@ -531,23 +543,38 @@ async function assertAgentOutlineJumpScrollContained(page: Page, baseUrl: string
   await expect(page.locator('[data-schema-form]')).toBeVisible()
   await expect(page.getByTestId('schema-advanced-collapse')).toHaveAttribute('data-state', 'closed')
 
-  await page.getByTestId('floating-dock-outline').click()
+  const initialHeaderBox = requireBoundingBox(
+    await page.locator('header').first().boundingBox(),
+    'initial shell header',
+  )
+  const initialMainBox = requireBoundingBox(
+    await page.locator('main').boundingBox(),
+    'initial shell main',
+  )
+
+  await page.getByTestId(FLOATING_DOCK_OUTLINE_TEST_ID).click()
   const extensibilityOutlineButton = page.getByTestId('floating-outline-item-extensibility-adv')
   await expect(extensibilityOutlineButton).toBeVisible()
   await extensibilityOutlineButton.click()
   await page.waitForTimeout(AGENT_OUTLINE_JUMP_SETTLE_MS)
 
-  const headerBox = requireBoundingBox(
+  const afterHeaderBox = requireBoundingBox(
     await page.locator('header').first().boundingBox(),
     'shell header',
   )
-  const mainBox = requireBoundingBox(await page.locator('main').boundingBox(), 'shell main')
-  expect(Math.abs(headerBox.y)).toBeLessThanOrEqual(VIEWPORT_EDGE_TOLERANCE_PX)
-  expect(Math.abs(mainBox.y + mainBox.height - E2E_DESKTOP_VIEWPORT_HEIGHT_PX)).toBeLessThanOrEqual(
+  const afterMainBox = requireBoundingBox(await page.locator('main').boundingBox(), 'shell main')
+  expect(afterHeaderBox.y).toBeGreaterThanOrEqual(0)
+  expect(Math.abs(afterHeaderBox.y - initialHeaderBox.y)).toBeLessThanOrEqual(
     VIEWPORT_EDGE_TOLERANCE_PX,
   )
-  expect(mainBox.y).toBeGreaterThanOrEqual(
-    headerBox.y + headerBox.height - VIEWPORT_EDGE_TOLERANCE_PX,
+  expect(Math.abs(afterMainBox.y - initialMainBox.y)).toBeLessThanOrEqual(
+    VIEWPORT_EDGE_TOLERANCE_PX,
+  )
+  expect(Math.abs(afterMainBox.height - initialMainBox.height)).toBeLessThanOrEqual(
+    VIEWPORT_EDGE_TOLERANCE_PX,
+  )
+  expect(afterMainBox.y).toBeGreaterThanOrEqual(
+    afterHeaderBox.y + afterHeaderBox.height - VIEWPORT_EDGE_TOLERANCE_PX,
   )
 
   const nonZeroAncestorScrolls = await page.locator('main').evaluate((mainElement) => {
@@ -569,9 +596,61 @@ async function assertAgentOutlineJumpScrollContained(page: Page, baseUrl: string
     await targetSection.boundingBox(),
     'extensibility-adv section',
   )
-  expect(sectionBox.y).toBeGreaterThanOrEqual(mainBox.y - VIEWPORT_EDGE_TOLERANCE_PX)
-  expect(sectionBox.y).toBeLessThan(mainBox.y + mainBox.height - OUTLINE_SECTION_VISIBLE_MARGIN_PX)
+  expect(sectionBox.y).toBeGreaterThanOrEqual(afterMainBox.y - VIEWPORT_EDGE_TOLERANCE_PX)
+  expect(sectionBox.y).toBeLessThan(
+    afterMainBox.y + afterMainBox.height - OUTLINE_SECTION_VISIBLE_MARGIN_PX,
+  )
   await expect(page.locator('[data-field-path="subagents.defaultMaxSteps"]')).toBeVisible()
+}
+
+async function assertComposerCapsuleAndModeControls(page: Page): Promise<void> {
+  await expect(page.getByTestId(EXPAND_SIDEBAR_BTN_TEST_ID)).toBeVisible()
+  await expect(page.getByRole('button', { name: '会话历史' })).toHaveCount(1)
+  const composerTextareaBox = requireBoundingBox(
+    await page.getByLabel('对话输入框').boundingBox(),
+    'composer textarea',
+  )
+  const composerSendBox = requireBoundingBox(
+    await page.getByRole('button', { name: '发送' }).boundingBox(),
+    'composer send button',
+  )
+  expect(composerTextareaBox.y + composerTextareaBox.height).toBeLessThanOrEqual(
+    composerSendBox.y + COMPOSER_ALIGN_TOLERANCE_PX,
+  )
+  await assertVerticalCenterAligned(
+    page.getByTestId(COMPOSER_ATTACH_BTN_TEST_ID),
+    page.getByRole('button', { name: '发送' }),
+    COMPOSER_ALIGN_TOLERANCE_PX,
+  )
+  const composerDock = page.getByTestId(COMPOSER_DOCK_TEST_ID)
+  await expect(composerDock.locator('.studio-hairline-t')).toHaveCount(0)
+  await expect(page.getByTestId(COMPOSER_APPROVAL_SELECT_TEST_ID)).toContainText('自动审批')
+  const planToggle = page.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID)
+  await expect(planToggle).toHaveAttribute('aria-pressed', 'false')
+  await planToggle.click()
+  await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+  await planToggle.click()
+  await expect(planToggle).toHaveAttribute('aria-pressed', 'false')
+}
+
+async function assertCompanionPaneDualCardFlow(page: Page): Promise<void> {
+  const companionToggleBtn = page.getByTestId(TOPBAR_COMPANION_BTN_TEST_ID)
+  await companionToggleBtn.click()
+  const companionPane = page.getByTestId(COMPANION_PANE_TEST_ID)
+  await expect(companionPane).toBeVisible()
+  await expect(companionPane).toContainText('@当前页面')
+  await expect(companionPane).toContainText('核心运行时与消息总线')
+  await expect(page.getByTestId(COMPANION_CLOSE_BTN_TEST_ID)).toHaveCount(0)
+  const mainCardHeaderBox = requireBoundingBox(
+    await page.locator('header').first().boundingBox(),
+    'main card header',
+  )
+  const companionBox = requireBoundingBox(await companionPane.boundingBox(), 'companion pane')
+  expect(Math.abs(mainCardHeaderBox.y - companionBox.y)).toBeLessThanOrEqual(
+    DOCK_POPOVER_GAP_TOLERANCE_PX,
+  )
+  await companionToggleBtn.click()
+  await expect(companionPane).toHaveCount(0)
 }
 
 async function signIn(page: Page, baseUrl: string): Promise<void> {
@@ -631,33 +710,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId(QUICK_SETUP_SUBMIT_TEST_ID).click()
 
     await expect(page.getByTestId(AGENT_WORKSPACE_TEST_ID)).toBeVisible()
-    await expect(page.getByTestId('agent-expand-sidebar-btn')).toBeVisible()
-    await expect(page.getByRole('button', { name: '会话历史' })).toHaveCount(1)
-    const composerTextareaBox = requireBoundingBox(
-      await page.getByLabel('对话输入框').boundingBox(),
-      'composer textarea',
-    )
-    const composerSendBox = requireBoundingBox(
-      await page.getByRole('button', { name: '发送' }).boundingBox(),
-      'composer send button',
-    )
-    expect(composerTextareaBox.y + composerTextareaBox.height).toBeLessThanOrEqual(
-      composerSendBox.y + COMPOSER_ALIGN_TOLERANCE_PX,
-    )
-    await assertVerticalCenterAligned(
-      page.getByTestId('agent-composer-attach-btn'),
-      page.getByRole('button', { name: '发送' }),
-      COMPOSER_ALIGN_TOLERANCE_PX,
-    )
-    const composerDock = page.getByTestId('agent-composer-dock')
-    await expect(composerDock.locator('.studio-hairline-t')).toHaveCount(0)
-    await expect(page.getByTestId('composer-approval-mode-select')).toContainText('自动审批')
-    const planToggle = page.getByTestId('composer-plan-toggle')
-    await expect(planToggle).toHaveAttribute('aria-pressed', 'false')
-    await planToggle.click()
-    await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
-    await planToggle.click()
-    await expect(planToggle).toHaveAttribute('aria-pressed', 'false')
+    await assertComposerCapsuleAndModeControls(page)
 
     await assertPersistedLlmQuickSetup(server.workspace, mockOpenAi.baseUrl)
   })
@@ -684,13 +737,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
     await expect(page.getByRole('button', { name: RETURN_TO_HUB_BUTTON_LABEL })).toHaveCount(0)
 
-    await page.getByTestId('topbar-agent-companion-btn').click()
-    const companionPane = page.getByTestId('agent-companion-pane')
-    await expect(companionPane).toBeVisible()
-    await expect(companionPane).toContainText('@当前页面')
-    await expect(companionPane).toContainText('核心运行时与消息总线')
-    await page.getByTestId('agent-companion-close-btn').click()
-    await expect(companionPane).toHaveCount(0)
+    await assertCompanionPaneDualCardFlow(page)
     const runtimeTabs = page.getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '过滤器规则' })).toBeVisible()

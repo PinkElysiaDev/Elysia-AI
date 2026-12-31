@@ -71,6 +71,8 @@ const EXPECTED_SAMPLE_TOKEN_USAGE = {
 } as const
 const INITIAL_COMMENT = '// keep-this-top-comment: production baseline'
 const INLINE_COMMENT = '// keep-this-port-comment: default listener'
+const WEBUI_ASSISTANT_PROFILE_ID = 'webui:assistant'
+const SUPER_AGENT_PROFILE_ID = 'super-agent'
 
 function removeTempDir(dirPath: string): Promise<void> {
   return rm(dirPath, {
@@ -466,6 +468,35 @@ class MockAgentService extends Service {
     readonly sourceSessionId: string
     readonly input: Readonly<Record<string, unknown>>
   }> = []
+  private readonly profiles = new Map<
+    string,
+    {
+      readonly id: string
+      readonly displayName: string
+      readonly description?: string
+      readonly isExclusivePersona?: boolean
+    }
+  >()
+
+  registerProfile(profile: {
+    readonly id: string
+    readonly displayName: string
+    readonly description?: string
+    readonly isExclusivePersona?: boolean
+  }) {
+    this.profiles.set(profile.id, profile)
+    return () => {
+      this.profiles.delete(profile.id)
+    }
+  }
+
+  getProfile(profileId: string) {
+    return this.profiles.get(profileId)
+  }
+
+  listProfiles() {
+    return [...this.profiles.values()]
+  }
   private readonly events: readonly ControlPlaneAgentEventItem[] = [
     {
       sessionId: 'ses_01',
@@ -1644,6 +1675,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     })
     expect(agent.submittedTurns[0]).toMatchObject({
       sessionId: 'ses_01',
+      profileId: WEBUI_ASSISTANT_PROFILE_ID,
       modelId: 'moyuu/gemini-4-hydrogen_as',
       systemSections: ['Be concise.'],
       temperature: 0.4,
@@ -1656,6 +1688,43 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       approvalMode: 'ask-before-edits',
       executionMode: 'plan',
     })
+
+    const profilesRes = await harness.callRpc<{
+      readonly items: readonly {
+        readonly id: string
+        readonly displayName: string
+        readonly isExclusivePersona: boolean
+      }[]
+    }>('agent/listProfiles', {}, harness.observerCookie)
+    expect(profilesRes.status).toBe(HTTP_OK)
+    expect(profilesRes.body.items.some((item) => item.id === WEBUI_ASSISTANT_PROFILE_ID)).toBe(true)
+
+    const disposeSuperAgent = agent.registerProfile({
+      id: SUPER_AGENT_PROFILE_ID,
+      displayName: 'Super Agent',
+      description: 'Autonomous workspace agent',
+      isExclusivePersona: false,
+    })
+    const profilesWithSuperRes = await harness.callRpc<{
+      readonly items: readonly { readonly id: string }[]
+    }>('agent/listProfiles', {}, harness.observerCookie)
+    expect(profilesWithSuperRes.body.items.map((item) => item.id)).toContain(SUPER_AGENT_PROFILE_ID)
+
+    const superDefaultSubmitRes = await harness.callRpc('agent/submitMessage', {
+      sessionId: 'ses_01',
+      text: 'default to super-agent',
+    })
+    expect(superDefaultSubmitRes.status).toBe(HTTP_OK)
+    expect(agent.submittedTurns[1]).toMatchObject({ profileId: SUPER_AGENT_PROFILE_ID })
+
+    const explicitProfileSubmitRes = await harness.callRpc('agent/submitMessage', {
+      sessionId: 'ses_01',
+      text: 'explicit persona',
+      profileId: WEBUI_ASSISTANT_PROFILE_ID,
+    })
+    expect(explicitProfileSubmitRes.status).toBe(HTTP_OK)
+    expect(agent.submittedTurns[2]).toMatchObject({ profileId: WEBUI_ASSISTANT_PROFILE_ID })
+    disposeSuperAgent()
 
     // Empty message with no attachments/contextBlocks is rejected with 400.
     const emptySubmitRes = await harness.callRpc<RpcErrorEnvelope>('agent/submitMessage', {
@@ -1710,9 +1779,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       disabledTools: ['fs.delete'],
     })
     expect(multimodalSubmitRes.status).toBe(HTTP_OK)
-    const multimodalTurn = agent.submittedTurns[1]
+    const multimodalTurn = agent.submittedTurns[3]
     expect(multimodalTurn).toMatchObject({
       sessionId: 'ses_01',
+      profileId: WEBUI_ASSISTANT_PROFILE_ID,
       modelId: 'baseline/model-v1',
       systemSections: ['Baseline console assistant prompt.'],
       allowedTools: ['tool.read', 'tool.search'],

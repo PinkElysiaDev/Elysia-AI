@@ -52,10 +52,20 @@ const TUNING_OPEN_BTN_TEST_ID = 'agent-tuning-open-btn'
 const TUNING_DRAWER_TEST_ID = 'agent-tuning-drawer'
 const CAPABILITIES_OPEN_BTN_TEST_ID = 'agent-capabilities-open-btn'
 const CAPABILITIES_DRAWER_TEST_ID = 'agent-capabilities-drawer'
+const COMPOSER_DOCK_TEST_ID = 'agent-composer-dock'
+const COMPOSER_ATTACH_BTN_TEST_ID = 'agent-composer-attach-btn'
+const COMPOSER_OPEN_TUNING_BTN_TEST_ID = 'composer-open-tuning-btn'
 const COMPOSER_PLAN_TOGGLE_TEST_ID = 'composer-plan-toggle'
 const COMPOSER_APPROVAL_SELECT_TEST_ID = 'composer-approval-mode-select'
 const COMPOSER_SEND_TEST_ID = 'agent-composer-send'
 const EXECUTE_PLAN_BTN_TEST_ID = 'agent-execute-plan-btn'
+const TOPBAR_COMPANION_BTN_TEST_ID = 'topbar-agent-companion-btn'
+const COMPANION_PANE_TEST_ID = 'agent-companion-pane'
+const COMPANION_CLOSE_BTN_TEST_ID = 'agent-companion-close-btn'
+const LOAD_EARLIER_BTN_TEST_ID = 'agent-load-earlier-btn'
+const APPROVAL_ARGS_SLIDE_OVER_TEST_ID = 'approval-args-slide-over'
+const MENTION_MENU_TEST_ID = 'agent-composer-mention-menu'
+const SLASH_MENU_TEST_ID = 'agent-composer-slash-menu'
 
 const SAMPLE_TOOLS = [
   { name: 'read_file', description: '读取文件', riskLevel: 'low' },
@@ -171,9 +181,7 @@ const SAMPLE_APPROVAL: ControlPlaneApprovalItem = {
 afterEach(() => {
   cleanup()
   localStorage.clear()
-  if (typeof window !== 'undefined') {
-    window.history.replaceState(null, '', '/')
-  }
+  window.history.replaceState(null, '', '/')
   useStudioStore.setState({
     pendingApprovals: [],
     liveLogs: [],
@@ -200,6 +208,12 @@ function renderWorkspace(element: JSX.Element): void {
       <StudioToaster />
     </QueryClientProvider>,
   )
+}
+
+async function expectSelectedModel(modelId: string): Promise<void> {
+  await waitFor(() => {
+    expect((screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement).value).toBe(modelId)
+  })
 }
 
 function submitComposerText(text: string): void {
@@ -352,10 +366,7 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     const { rpcClient, calls } = createHarness({ defaultModel: STALE_DEFAULT_MODEL })
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
-    await waitFor(() => {
-      const modelButton = screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement
-      expect(modelButton.value).toBe(MOYUU_HYDROGEN_MODEL)
-    })
+    await expectSelectedModel(MOYUU_HYDROGEN_MODEL)
 
     submitComposerText('你好 Gemini')
 
@@ -370,11 +381,7 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     const { rpcClient, calls } = createHarness({ defaultModel: STALE_DEFAULT_MODEL })
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
-    await waitFor(() => {
-      expect((screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement).value).toBe(
-        MOYUU_HYDROGEN_MODEL,
-      )
-    })
+    await expectSelectedModel(MOYUU_HYDROGEN_MODEL)
 
     fireEvent.click(screen.getByTestId(TUNING_OPEN_BTN_TEST_ID))
     const drawer = await screen.findByTestId(TUNING_DRAWER_TEST_ID)
@@ -471,7 +478,7 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
 
     // Editable approval args & reason inside slide-over while preserving raw JSON preview
     fireEvent.click(screen.getByRole('button', { name: '查看完整参数' }))
-    const argsDrawer = await screen.findByTestId('approval-args-slide-over')
+    const argsDrawer = await screen.findByTestId(APPROVAL_ARGS_SLIDE_OVER_TEST_ID)
     expect(argsDrawer.textContent).toContain('v2.4.0')
     fireEvent.click(within(argsDrawer).getByRole('button', { name: '编辑参数 JSON' }))
     fireEvent.change(within(argsDrawer).getByLabelText('编辑参数 JSON'), {
@@ -618,7 +625,7 @@ describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
       limit: THREAD_PAGE_LIMIT,
     })
 
-    const loadEarlierBtn = screen.getByTestId('agent-load-earlier-btn')
+    const loadEarlierBtn = screen.getByTestId(LOAD_EARLIER_BTN_TEST_ID)
     expect(loadEarlierBtn.textContent).toBe('加载更早消息')
     fireEvent.click(loadEarlierBtn)
 
@@ -628,7 +635,7 @@ describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
       beforeSeq: TAIL_FIRST_SEQ,
       limit: THREAD_PAGE_LIMIT,
     })
-    expect(screen.queryByTestId('agent-load-earlier-btn')).toBeNull()
+    expect(screen.queryByTestId(LOAD_EARLIER_BTN_TEST_ID)).toBeNull()
     expect(screen.getAllByText('最新提问')).toHaveLength(1)
   })
 
@@ -790,42 +797,68 @@ describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
   })
 })
 
+const SAMPLE_QQ_PLUGIN = {
+  packageName: SAMPLE_PLUGIN_PACKAGE,
+  version: '1.0.0',
+  description: 'QQ 官方机器人适配器',
+  isInstalled: true,
+  isOfficial: true,
+  isProtected: false,
+  manifest: {
+    manifestVersion: 1,
+    name: SAMPLE_PLUGIN_PACKAGE,
+    version: '1.0.0',
+    kind: 'adapter',
+    category: 'adapter',
+    displayName: 'QQ 官方机器人适配器',
+    description: 'QQ 官方机器人适配器',
+    bootStage: 'business',
+    protected: false,
+    reusable: true,
+    ownedTables: [],
+    services: { provide: ['adapter'], inject: ['runtime'], optional: [] },
+    ui: { mode: 'schema', sandbox: 'inline-esm' },
+  },
+  entries: [
+    {
+      id: 'qq-main',
+      plugin: SAMPLE_PLUGIN_PACKAGE,
+      enabled: true,
+      required: false,
+      status: 'active',
+      config: {},
+    },
+  ],
+}
+
+function dispatchCompanionSpecificRpc(rpcKey: BuiltinRpcKey): unknown | undefined {
+  if (rpcKey === 'agent/onboardingStatus') {
+    return { needsSetup: false, configuredProviders: [] }
+  }
+  if (rpcKey === 'plugins/catalog') {
+    return { items: [SAMPLE_QQ_PLUGIN] }
+  }
+  if (rpcKey === 'plugins/getDetail') {
+    return {
+      rev: 1,
+      ...SAMPLE_QQ_PLUGIN,
+      selectedEntryId: 'qq-main',
+      projectedSchema: null,
+    }
+  }
+  if (rpcKey === 'agent/getThread') {
+    return {
+      session: { ...SAMPLE_SESSION, id: COMPANION_SESSION_ID },
+      events: [],
+      nextCursor: null,
+    }
+  }
+  return undefined
+}
+
 function createCompanionAppRpcClient(
   calls: RecordedCalls = createEmptyRecordedCalls(),
 ): ControlPlaneRpcClient {
-  const qqPlugin = {
-    packageName: SAMPLE_PLUGIN_PACKAGE,
-    version: '1.0.0',
-    description: 'QQ 官方机器人适配器',
-    isInstalled: true,
-    isOfficial: true,
-    isProtected: false,
-    manifest: {
-      manifestVersion: 1,
-      name: SAMPLE_PLUGIN_PACKAGE,
-      version: '1.0.0',
-      kind: 'adapter',
-      category: 'adapter',
-      displayName: 'QQ 官方机器人适配器',
-      description: 'QQ 官方机器人适配器',
-      bootStage: 'business',
-      protected: false,
-      reusable: true,
-      ownedTables: [],
-      services: { provide: ['adapter'], inject: ['runtime'], optional: [] },
-      ui: { mode: 'schema', sandbox: 'inline-esm' },
-    },
-    entries: [
-      {
-        id: 'qq-main',
-        plugin: SAMPLE_PLUGIN_PACKAGE,
-        enabled: true,
-        required: false,
-        status: 'active',
-        config: {},
-      },
-    ],
-  }
   return {
     getAuthStatus: async () => ({
       authMode: 'both',
@@ -847,45 +880,9 @@ function createCompanionAppRpcClient(
       rpcKey: K,
       input: BuiltinRpcContractMap[K]['input'],
     ): Promise<BuiltinRpcContractMap[K]['output']> {
-      if (rpcKey === 'agent/onboardingStatus') {
-        return {
-          needsSetup: false,
-          configuredProviders: [],
-        } as unknown as BuiltinRpcContractMap[K]['output']
-      }
-      if (rpcKey === 'plugins/catalog') {
-        return { items: [qqPlugin] } as unknown as BuiltinRpcContractMap[K]['output']
-      }
-      if (rpcKey === 'plugins/getDetail') {
-        return {
-          rev: 1,
-          packageName: '@elysia-ai/plugin-adapter-qq',
-          version: '0.1.0',
-          description: 'QQ adapter',
-          isInstalled: true,
-          isOfficial: true,
-          isProtected: false,
-          manifest: qqPlugin.manifest,
-          entries: [
-            {
-              id: 'qq-main',
-              plugin: '@elysia-ai/plugin-adapter-qq',
-              enabled: true,
-              required: false,
-              status: 'active',
-              config: {},
-            },
-          ],
-          selectedEntryId: 'qq-main',
-          projectedSchema: null,
-        } as unknown as BuiltinRpcContractMap[K]['output']
-      }
-      if (rpcKey === 'agent/getThread') {
-        return {
-          session: { ...SAMPLE_SESSION, id: COMPANION_SESSION_ID },
-          events: [],
-          nextCursor: null,
-        } as unknown as BuiltinRpcContractMap[K]['output']
+      const companionResult = dispatchCompanionSpecificRpc(rpcKey)
+      if (companionResult !== undefined) {
+        return companionResult as BuiltinRpcContractMap[K]['output']
       }
       const queryResult = dispatchMockQueryRpc(rpcKey, {
         defaultModel: MOYUU_HYDROGEN_MODEL,
@@ -910,11 +907,7 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
     })
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
-    await waitFor(() => {
-      expect((screen.getByLabelText(MODEL_SELECT_LABEL) as HTMLButtonElement).value).toBe(
-        MOYUU_HYDROGEN_MODEL,
-      )
-    })
+    await expectSelectedModel(MOYUU_HYDROGEN_MODEL)
 
     fireEvent.click(screen.getByTestId(TUNING_OPEN_BTN_TEST_ID))
     const drawer = await screen.findByTestId(TUNING_DRAWER_TEST_ID)
@@ -989,10 +982,10 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
 
     const textarea = await screen.findByLabelText(COMPOSER_INPUT_LABEL)
     fireEvent.change(textarea, { target: { value: '@' } })
-    expect(await screen.findByTestId('agent-composer-mention-menu')).toBeTruthy()
+    expect(await screen.findByTestId(MENTION_MENU_TEST_ID)).toBeTruthy()
 
     fireEvent.change(textarea, { target: { value: '/' } })
-    expect(await screen.findByTestId('agent-composer-slash-menu')).toBeTruthy()
+    expect(await screen.findByTestId(SLASH_MENU_TEST_ID)).toBeTruthy()
   })
 
   it('opens AgentCompanionPane on plugin workbench, attaches @当前页面 chip, subscribes agent.turnDelta, and streams live', async () => {
@@ -1012,12 +1005,14 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
       />,
     )
 
-    const toggleButton = await screen.findByTestId('topbar-agent-companion-btn')
+    const toggleButton = await screen.findByTestId(TOPBAR_COMPANION_BTN_TEST_ID)
     await waitFor(() => expect(mockWs.socket.onopen).toBeTruthy())
     act(() => mockWs.emitOpen())
 
     fireEvent.click(toggleButton)
-    const companionPane = await screen.findByTestId('agent-companion-pane')
+    const companionPane = await screen.findByTestId(COMPANION_PANE_TEST_ID)
+    expect(screen.queryByTestId(COMPANION_CLOSE_BTN_TEST_ID)).toBeNull()
+    expect(screen.queryByTestId(COMPOSER_OPEN_TUNING_BTN_TEST_ID)).toBeNull()
     await waitFor(() => {
       expect(companionPane.textContent).toContain('@当前页面')
       expect(companionPane.textContent).toContain('QQ 官方机器人适配器')
@@ -1042,17 +1037,24 @@ describe('Agent companion pane, default model label, attachments, and mention/sl
     })
 
     expect(await within(companionPane).findByText('侧栏实时流式回复')).toBeTruthy()
+
+    // Clicking the top-bar companion toggle again closes the right card cleanly.
+    fireEvent.click(toggleButton)
+    await waitFor(() => {
+      expect(screen.queryByTestId(COMPANION_PANE_TEST_ID)).toBeNull()
+    })
   })
 })
 
 describe('AgentComposerDock seamless capsule & execution/approval modes', () => {
-  it('renders agent-composer-dock without any .studio-hairline-t horizontal divider', async () => {
+  it('renders agent-composer-dock without any .studio-hairline-t horizontal divider or redundant tuning pill', async () => {
     const { rpcClient } = createHarness({ defaultModel: MOYUU_HYDROGEN_MODEL })
     renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
 
-    const dock = await screen.findByTestId('agent-composer-dock')
+    const dock = await screen.findByTestId(COMPOSER_DOCK_TEST_ID)
     expect(dock.querySelector('.studio-hairline-t')).toBeNull()
-    expect(screen.getByTestId('agent-composer-attach-btn')).toBeTruthy()
+    expect(screen.queryByTestId(COMPOSER_OPEN_TUNING_BTN_TEST_ID)).toBeNull()
+    expect(screen.getByTestId(COMPOSER_ATTACH_BTN_TEST_ID)).toBeTruthy()
     expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID)).toBeTruthy()
     expect(screen.getByTestId(COMPOSER_APPROVAL_SELECT_TEST_ID)).toBeTruthy()
     expect(screen.getByTestId(COMPOSER_SEND_TEST_ID)).toBeTruthy()
