@@ -6,7 +6,12 @@ import {
   AgentComposerDock,
   type AgentComposerDockProps,
   type AgentComposerSlashHandlers,
+  type AgentComposerSubmission,
 } from '../components/agent/AgentComposerDock.tsx'
+import {
+  AgentConversationViewport,
+  useScrollAwareSubmission,
+} from '../components/agent/AgentConversationViewport.tsx'
 import { AgentMessageTimeline } from '../components/agent/AgentMessageTimeline.tsx'
 import {
   AgentSessionRail,
@@ -69,6 +74,13 @@ const DEFAULT_MODEL_FALLBACK_LABEL = '默认模型'
 
 const FLOATING_BAR_CLASS =
   'relative z-10 px-4 pt-2.5 pb-1 flex items-center justify-between gap-2 shrink-0 text-xs'
+const FLOATING_BAR_LEFT_CLASS = 'flex items-center gap-1.5 min-w-0'
+const FLOATING_BAR_RIGHT_CLASS = 'flex items-center gap-1.5 shrink-0'
+const MODEL_SELECT_WRAPPER_CLASS = 'w-auto max-w-72'
+const SETUP_CTA_CLASS = 'border-[var(--studio-warn-border)] text-[var(--studio-warn)]'
+const DEFAULT_MODEL_FALLBACK_CLASS = 'text-[var(--studio-ink-muted)] px-1'
+const WORKSPACE_PAGE_CLASS = 'h-full flex overflow-hidden'
+const WORKSPACE_MAIN_COLUMN_CLASS = 'flex-1 flex flex-col min-h-0 min-w-0'
 
 let isBuiltinComposerSlotRegistered = false
 
@@ -137,7 +149,7 @@ function ModelSelectorControl(props: {
         options={options}
         value={props.effectiveModelId}
         onValueChange={props.onSelectModelId}
-        wrapperClassName="w-auto max-w-72"
+        wrapperClassName={MODEL_SELECT_WRAPPER_CLASS}
       />
     )
   }
@@ -148,13 +160,13 @@ function ModelSelectorControl(props: {
         size="sm"
         data-testid={INLINE_SETUP_CTA_TEST_ID}
         onClick={props.onSetupAction}
-        className="border-[var(--studio-warn-border)] text-[var(--studio-warn)]"
+        className={SETUP_CTA_CLASS}
       >
         {SETUP_LLM_LABEL}
       </StudioButton>
     )
   }
-  return <span className="text-[var(--studio-ink-muted)] px-1">{DEFAULT_MODEL_FALLBACK_LABEL}</span>
+  return <span className={DEFAULT_MODEL_FALLBACK_CLASS}>{DEFAULT_MODEL_FALLBACK_LABEL}</span>
 }
 
 function WorkspaceFloatingBar(props: {
@@ -174,7 +186,7 @@ function WorkspaceFloatingBar(props: {
 }): JSX.Element {
   return (
     <div className={FLOATING_BAR_CLASS}>
-      <div className="flex items-center gap-1.5 min-w-0">
+      <div className={FLOATING_BAR_LEFT_CLASS}>
         {props.isSidebarCollapsed && props.onToggleSidebar && (
           <StudioButton
             variant="ghost"
@@ -205,7 +217,7 @@ function WorkspaceFloatingBar(props: {
         )}
       </div>
 
-      <div className="flex items-center gap-1.5 shrink-0">
+      <div className={FLOATING_BAR_RIGHT_CLASS}>
         <ModelSelectorControl
           models={props.models}
           effectiveModelId={props.effectiveModelId}
@@ -234,6 +246,7 @@ function buildComposerSlotPayload(params: {
   readonly controller: AgentConversationController
   readonly isReadOnly: boolean
   readonly tuningCallbacks: TuningComposerCallbacks
+  readonly onSendMessage: (input: string | AgentComposerSubmission) => void
   readonly onOpenSettings: () => void
   readonly slashHandlers: AgentComposerSlashHandlers
 }): ComposerSlotPayload {
@@ -244,8 +257,8 @@ function buildComposerSlotPayload(params: {
     isSubmitting: controller.isSubmitting,
     isStreaming: controller.isStreaming,
     isCancelling: controller.isCancelling,
-    onSendMessage: controller.submitMessage,
-    onSendSubmission: controller.submitMessage,
+    onSendMessage: params.onSendMessage,
+    onSendSubmission: params.onSendMessage,
     onStopStreaming: controller.stopStreaming,
     models: controller.models,
     effectiveModelId: controller.effectiveModelId,
@@ -259,6 +272,25 @@ function buildComposerSlotPayload(params: {
     mentionSources: controller.mentionSources,
     slashHandlers: params.slashHandlers,
   }
+}
+
+function seedHistoricalPlanIds(
+  seenPlanIds: Set<string>,
+  sessionPlans: readonly SessionPlanItem[],
+): void {
+  // Pre-seed already persisted historical plans so switching threads doesn't pop open old plans.
+  for (const plan of sessionPlans) {
+    if (plan.status !== PLAN_STATUS_STREAMING && !plan.isLiveEvent) {
+      seenPlanIds.add(plan.planId)
+    }
+  }
+}
+
+function isAutoOpenablePlan(plan: SessionPlanItem): boolean {
+  return (
+    plan.status === PLAN_STATUS_STREAMING ||
+    (plan.status === PLAN_STATUS_PENDING && plan.isLiveEvent === true)
+  )
 }
 
 function useWorkspacePlanSync(params: {
@@ -337,24 +369,15 @@ function useWorkspacePlanSync(params: {
     if (!seenForSession) {
       seenForSession = new Set<string>()
       seenPlanIdsBySessionRef.current.set(activeSessionId, seenForSession)
-      // Pre-seed already persisted historical plans so switching threads doesn't pop open old plans.
-      for (const plan of sessionPlans) {
-        if (plan.status !== PLAN_STATUS_STREAMING && !plan.isLiveEvent) {
-          seenForSession.add(plan.planId)
-        }
-      }
+      seedHistoricalPlanIds(seenForSession, sessionPlans)
     }
     for (const plan of sessionPlans) {
       if (seenForSession.has(plan.planId) || dismissedPlanIdsRef.current.has(plan.planId)) {
         continue
       }
-      if (
-        plan.status === PLAN_STATUS_STREAMING ||
-        (plan.status === PLAN_STATUS_PENDING && plan.isLiveEvent)
-      ) {
-        seenForSession.add(plan.planId)
-        openPlanSelection(activeSessionId, plan.planId)
-      }
+      if (!isAutoOpenablePlan(plan)) continue
+      seenForSession.add(plan.planId)
+      openPlanSelection(activeSessionId, plan.planId)
     }
   }, [activeSessionId, isSessionArchived, openPlanSelection, sessionPlans])
 
@@ -424,6 +447,11 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     }
   }, [activeSessionId, controller.selectSession, initialSessionId])
 
+  const { userSubmitGeneration, handleSendMessage, handleExecutePlan } = useScrollAwareSubmission({
+    onSubmitMessage: controller.submitMessage,
+    onExecutePlan: controller.executePlan,
+  })
+
   const handleOpenPlan = useWorkspacePlanSync({
     activeSessionId,
     isReadOnly,
@@ -431,7 +459,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     isSubmitting: controller.isSubmitting,
     sessionPlans: controller.sessionPlans,
     sessionPlansById: controller.sessionPlansById,
-    onExecutePlan: controller.executePlan,
+    onExecutePlan: handleExecutePlan,
   })
 
   const tuningCallbacks = useMemo(
@@ -460,12 +488,13 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     controller,
     isReadOnly,
     tuningCallbacks,
+    onSendMessage: handleSendMessage,
     onOpenSettings: drawers.openSettings,
     slashHandlers: drawers.slashHandlers,
   })
 
   return (
-    <div data-testid={WORKSPACE_PAGE_TEST_ID} className="h-full flex overflow-hidden">
+    <div data-testid={WORKSPACE_PAGE_TEST_ID} className={WORKSPACE_PAGE_CLASS}>
       <AgentSessionRail
         isOpen={isHistoryOpen}
         sessions={controller.sessions}
@@ -483,7 +512,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
         onForkSession={(sessionId) => controller.forkSession(sessionId)}
       />
 
-      <div className="flex-1 flex flex-col min-h-0 min-w-0">
+      <div className={WORKSPACE_MAIN_COLUMN_CLASS}>
         <WorkspaceFloatingBar
           isSidebarCollapsed={isSidebarCollapsed}
           onToggleSidebar={onToggleSidebar}
@@ -517,7 +546,16 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           />
         )}
 
-        <div className="flex-1 overflow-y-auto studio-scroll-stable px-4 sm:px-6 py-4">
+        <AgentConversationViewport
+          sessionId={activeSessionId}
+          isStreaming={controller.isStreaming}
+          isSubmitting={controller.isSubmitting}
+          isLoadingEarlier={controller.isLoadingEarlier}
+          userSubmitGeneration={userSubmitGeneration}
+          persistedEvents={controller.persistedEvents}
+          liveEvents={controller.liveEvents}
+          streamingDrafts={controller.streamingDrafts}
+        >
           <AgentMessageTimeline
             persistedEvents={controller.persistedEvents}
             liveEvents={controller.liveEvents}
@@ -528,17 +566,17 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
             hasEarlierMessages={controller.hasEarlierMessages}
             isLoadingEarlier={controller.isLoadingEarlier}
             onLoadEarlier={controller.loadEarlier}
-            onSendPrompt={controller.submitMessage}
-            onRetryPrompt={controller.submitMessage}
+            onSendPrompt={handleSendMessage}
+            onRetryPrompt={handleSendMessage}
             onOpenPlan={handleOpenPlan}
-            onExecutePlan={controller.executePlan}
+            onExecutePlan={handleExecutePlan}
             onForkFromSeq={
               activeSessionId !== null
                 ? (seq) => controller.forkSession(activeSessionId, seq)
                 : undefined
             }
           />
-        </div>
+        </AgentConversationViewport>
 
         {!isSessionArchived && (
           <SlotHost<ComposerSlotPayload>

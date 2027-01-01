@@ -9,6 +9,10 @@ import {
 } from '../ui/index.ts'
 import { AgentApprovalPanel } from './AgentApprovalPanel.tsx'
 import { AgentComposerDock, type AgentPageContextChip } from './AgentComposerDock.tsx'
+import {
+  AgentConversationViewport,
+  useScrollAwareSubmission,
+} from './AgentConversationViewport.tsx'
 import { AgentMessageTimeline } from './AgentMessageTimeline.tsx'
 import { ArchivedSessionBanner } from './AgentSessionRail.tsx'
 import { AgentSessionSettingsDrawer } from './AgentSessionSettingsDrawer.tsx'
@@ -43,6 +47,9 @@ const COMPANION_DRAFT_COMPOSER_KEY = 'companion-draft'
 
 const HEADER_CLASS =
   'h-11 px-2.5 flex items-center justify-between gap-1.5 studio-glass studio-hairline-b shrink-0'
+const HEADER_LEFT_CLASS = 'flex items-center gap-1 min-w-0 flex-1'
+const SESSION_SELECT_WRAPPER_CLASS = 'min-w-0 flex-1 max-w-52'
+const HEADER_ACTIONS_CLASS = 'flex items-center gap-0.5 shrink-0'
 
 /** Props accepted by {@link AgentCompanionPane}. */
 export interface AgentCompanionPaneProps {
@@ -107,7 +114,7 @@ function CompanionPaneHeader(props: {
 }): JSX.Element {
   return (
     <header className={HEADER_CLASS}>
-      <div className="flex items-center gap-1 min-w-0 flex-1">
+      <div className={HEADER_LEFT_CLASS}>
         <StudioSelect
           aria-label={COMPANION_SESSION_SELECT_ARIA_LABEL}
           size="xs"
@@ -116,7 +123,7 @@ function CompanionPaneHeader(props: {
           onValueChange={(nextValue) =>
             props.onSelectSession(nextValue === COMPANION_SESSION_DRAFT_VALUE ? null : nextValue)
           }
-          wrapperClassName="min-w-0 flex-1 max-w-52"
+          wrapperClassName={SESSION_SELECT_WRAPPER_CLASS}
         />
         <StudioButton
           variant="ghost"
@@ -130,7 +137,7 @@ function CompanionPaneHeader(props: {
         />
       </div>
 
-      <div className="flex items-center gap-0.5 shrink-0">
+      <div className={HEADER_ACTIONS_CLASS}>
         <StudioButton
           variant="ghost"
           size="xs"
@@ -182,6 +189,10 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
     currentPageChip,
   })
   const drawers = useAgentDrawerControls(controller.createSlashHandlers)
+  const { userSubmitGeneration, handleSendMessage, handleExecutePlan } = useScrollAwareSubmission({
+    onSubmitMessage: controller.submitMessage,
+    onExecutePlan: controller.executePlan,
+  })
 
   const activeSessionId = controller.activeSessionId
   const isSessionArchived = controller.activeSession?.status === ARCHIVED_SESSION_STATUS
@@ -226,7 +237,7 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
           plan={selectedPlan}
           isReadOnly={props.isReadOnly || isSessionArchived}
           isSubmitting={controller.isSubmitting}
-          onExecutePlan={controller.executePlan}
+          onExecutePlan={handleExecutePlan}
           onBack={() => setSelectedPlanId(null)}
           onClose={() => setSelectedPlanId(null)}
         />
@@ -266,7 +277,17 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
             />
           )}
 
-          <div className="flex-1 min-h-0 overflow-y-auto studio-scroll-stable px-3 py-3">
+          <AgentConversationViewport
+            isCompact
+            sessionId={activeSessionId}
+            isStreaming={controller.isStreaming}
+            isSubmitting={controller.isSubmitting}
+            isLoadingEarlier={controller.isLoadingEarlier}
+            userSubmitGeneration={userSubmitGeneration}
+            persistedEvents={controller.persistedEvents}
+            liveEvents={controller.liveEvents}
+            streamingDrafts={controller.streamingDrafts}
+          >
             <AgentMessageTimeline
               isCompact
               persistedEvents={controller.persistedEvents}
@@ -278,17 +299,17 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
               hasEarlierMessages={controller.hasEarlierMessages}
               isLoadingEarlier={controller.isLoadingEarlier}
               onLoadEarlier={controller.loadEarlier}
-              onSendPrompt={controller.submitMessage}
-              onRetryPrompt={controller.submitMessage}
+              onSendPrompt={handleSendMessage}
+              onRetryPrompt={handleSendMessage}
               onOpenPlan={setSelectedPlanId}
-              onExecutePlan={controller.executePlan}
+              onExecutePlan={handleExecutePlan}
               onForkFromSeq={
                 activeSessionId !== null
                   ? (seq) => controller.forkSession(activeSessionId, seq)
                   : undefined
               }
             />
-          </div>
+          </AgentConversationViewport>
 
           {!isSessionArchived && (
             <AgentComposerDock
@@ -298,8 +319,8 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
               isSubmitting={controller.isSubmitting}
               isStreaming={controller.isStreaming}
               isCancelling={controller.isCancelling}
-              onSendMessage={controller.submitMessage}
-              onSendSubmission={controller.submitMessage}
+              onSendMessage={handleSendMessage}
+              onSendSubmission={handleSendMessage}
               onStopStreaming={controller.stopStreaming}
               models={controller.models}
               effectiveModelId={controller.effectiveModelId}
