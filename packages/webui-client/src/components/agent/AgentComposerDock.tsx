@@ -25,6 +25,7 @@ import {
   type DragEvent,
   type JSX,
   type KeyboardEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -125,11 +126,11 @@ const IMAGE_ATTACHMENT_KIND = 'image'
 const INLINE_PLAN_PREFIX_PATTERN = /^\/plan\s+([\s\S]+)$/i
 
 const QUICK_REASONING_OPTIONS: readonly StudioSelectOptionItem[] = [
-  { value: DEFAULT_REASONING_EFFORT, label: '思考: 默认' },
-  { value: 'off', label: '思考: 关闭' },
-  { value: 'low', label: '思考: 低' },
-  { value: 'medium', label: '思考: 中' },
-  { value: 'high', label: '思考: 高' },
+  { value: DEFAULT_REASONING_EFFORT, label: '默认' },
+  { value: 'off', label: '关闭' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
 ]
 
 const APPROVAL_MODE_OPTIONS: readonly StudioSelectOptionItem[] = [
@@ -993,22 +994,25 @@ function useComposerDraftState(effectiveSessionKey: string) {
   const [isMenuDismissed, setIsMenuDismissed] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
+  const resetMenuState = useCallback((): void => {
+    setIsMenuDismissed(false)
+    setActiveMenuIndex(0)
+  }, [])
+
   useEffect(() => {
     const savedDraft = draftTextBySessionKey.get(effectiveSessionKey) ?? ''
     setDraftText(savedDraft)
     setCursorPosition(savedDraft.length)
-    setIsMenuDismissed(false)
-    setActiveMenuIndex(0)
+    resetMenuState()
     if (textareaRef.current) {
       resizeComposerTextarea(textareaRef.current)
     }
-  }, [effectiveSessionKey])
+  }, [effectiveSessionKey, resetMenuState])
 
   const updateDraft = (nextText: string, nextCursor?: number): void => {
     setDraftText(nextText)
     draftTextBySessionKey.set(effectiveSessionKey, nextText)
-    setIsMenuDismissed(false)
-    setActiveMenuIndex(0)
+    resetMenuState()
     if (nextCursor !== undefined) {
       setCursorPosition(nextCursor)
     }
@@ -1021,8 +1025,7 @@ function useComposerDraftState(effectiveSessionKey: string) {
     setDraftText('')
     draftTextBySessionKey.delete(effectiveSessionKey)
     setCursorPosition(0)
-    setIsMenuDismissed(false)
-    setActiveMenuIndex(0)
+    resetMenuState()
     if (textareaRef.current) {
       textareaRef.current.style.height = AUTO_HEIGHT_CSS
     }
@@ -1076,6 +1079,30 @@ function useComposerCommandMenus(params: {
   return { mentionMatch, slashMatch, mentionOptions, slashOptions }
 }
 
+function dispatchComposerSubmission(params: {
+  readonly textToSend: string
+  readonly attachments: readonly ComposerAttachmentItem[]
+  readonly contextChips: readonly AgentPageContextChip[]
+  readonly executionModeOverride?: ControlPlaneExecutionMode
+  readonly onSendMessage: (text: string) => void
+  readonly onSendSubmission?: (submission: AgentComposerSubmission) => void
+}): void {
+  const contextBlocks = buildContextBlocks(params.contextChips)
+  const payloadAttachments = params.attachments.map(toChatAttachmentPayload)
+  if (params.onSendSubmission) {
+    params.onSendSubmission({
+      text: params.textToSend,
+      ...(payloadAttachments.length > 0 ? { attachments: payloadAttachments } : {}),
+      ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
+      ...(params.executionModeOverride !== undefined
+        ? { executionModeOverride: params.executionModeOverride }
+        : {}),
+    })
+    return
+  }
+  params.onSendMessage(params.textToSend)
+}
+
 function useComposerInteractionHandlers(params: {
   readonly props: AgentComposerDockProps
   readonly executionMode: ControlPlaneExecutionMode
@@ -1111,44 +1138,28 @@ function useComposerInteractionHandlers(params: {
     chipState.clearManualChips()
   }
 
-  const dispatchSubmission = (
-    textToSend: string,
-    attachmentList: readonly ComposerAttachmentItem[],
-    chipList: readonly AgentPageContextChip[],
-    executionModeOverride?: ControlPlaneExecutionMode,
-  ): void => {
-    const contextBlocks = buildContextBlocks(chipList)
-    const payloadAttachments = attachmentList.map(toChatAttachmentPayload)
-    if (props.onSendSubmission) {
-      props.onSendSubmission({
-        text: textToSend,
-        ...(payloadAttachments.length > 0 ? { attachments: payloadAttachments } : {}),
-        ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
-        ...(executionModeOverride !== undefined ? { executionModeOverride } : {}),
-      })
-      return
-    }
-    props.onSendMessage(textToSend)
-  }
-
   const submitMessage = (): void => {
     if (!params.canSend) return
     const inlinePlanMatch = INLINE_PLAN_PREFIX_PATTERN.exec(params.trimmedText)
     const inlinePlanPrompt = inlinePlanMatch?.[1]?.trim()
     if (inlinePlanPrompt) {
       if (!params.isPlanMode) activatePlanMode()
-      dispatchSubmission(
-        inlinePlanPrompt,
-        attachmentState.attachments,
-        chipState.activeContextChips,
-        PLAN_EXECUTION_MODE,
-      )
+      dispatchComposerSubmission({
+        textToSend: inlinePlanPrompt,
+        attachments: attachmentState.attachments,
+        contextChips: chipState.activeContextChips,
+        executionModeOverride: PLAN_EXECUTION_MODE,
+        onSendMessage: props.onSendMessage,
+        onSendSubmission: props.onSendSubmission,
+      })
     } else {
-      dispatchSubmission(
-        params.trimmedText,
-        attachmentState.attachments,
-        chipState.activeContextChips,
-      )
+      dispatchComposerSubmission({
+        textToSend: params.trimmedText,
+        attachments: attachmentState.attachments,
+        contextChips: chipState.activeContextChips,
+        onSendMessage: props.onSendMessage,
+        onSendSubmission: props.onSendSubmission,
+      })
     }
     clearDraftAndAttachments()
   }
@@ -1179,7 +1190,13 @@ function useComposerInteractionHandlers(params: {
       onChangeApprovalMode: props.onChangeApprovalMode,
       onClearDraft: clearDraftAndAttachments,
       onCompactContext: () => {
-        dispatchSubmission(SLASH_COMPACT_PROMPT, [], chipState.activeContextChips)
+        dispatchComposerSubmission({
+          textToSend: SLASH_COMPACT_PROMPT,
+          attachments: [],
+          contextChips: chipState.activeContextChips,
+          onSendMessage: props.onSendMessage,
+          onSendSubmission: props.onSendSubmission,
+        })
         clearDraftAndAttachments()
       },
     })
