@@ -56,6 +56,9 @@ const CHUNK_TYPE_MESSAGE_STOP = 'message_stop'
 /** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks. */
 export const AGENT_TURN_DELTA_TOPIC = 'agent.turnDelta' as const
 
+/** Stream event type emitted when a session title is created or updated server-side. */
+export const SESSION_TITLE_UPDATED_EVENT_TYPE = 'session.title_updated' as const
+
 const WS_CLOSE_UNAUTHORIZED_CODES: ReadonlySet<number> = new Set([
   WS_CLOSE_UNAUTHORIZED_APP_CODE,
   WS_CLOSE_UNAUTHORIZED_HTTP_CODE,
@@ -98,6 +101,12 @@ const PLUGIN_INSTALL_DONE_QUERY_KEYS: readonly (readonly unknown[])[] = [
   STUDIO_QUERY_KEYS.diagnosticsPlugins,
   STUDIO_QUERY_KEYS.manifest,
 ]
+
+const SESSION_TITLE_UPDATED_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  STUDIO_QUERY_KEYS.agentSessions,
+]
+
+const APPROVAL_UPDATE_QUERY_KEYS: readonly (readonly unknown[])[] = [STUDIO_QUERY_KEYS.approvals]
 
 const BASELINE_QUERY_KEYS: readonly (readonly unknown[])[] = [
   ...PLUGIN_AND_MODEL_QUERY_KEYS,
@@ -540,9 +549,11 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     }
     if (topic === 'agent.stream') {
       const streamEvent = toAgentStreamEvent(payload, seq, timestamp)
-      if (streamEvent) {
-        this.#pendingAgentQueue.push(streamEvent)
-        this.#scheduleBatchFlush()
+      if (!streamEvent) return
+      this.#pendingAgentQueue.push(streamEvent)
+      this.#scheduleBatchFlush()
+      if (streamEvent.type === SESSION_TITLE_UPDATED_EVENT_TYPE) {
+        invalidateStudioQueryKeys(this.#queryClient, SESSION_TITLE_UPDATED_QUERY_KEYS)
       }
       return
     }
@@ -587,7 +598,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       const normalized = normalizeApprovalFromEvent(eventRecord, approvalId)
       if (normalized) state.upsertApprovalItem(normalized)
     }
-    void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
+    invalidateStudioQueryKeys(this.#queryClient, APPROVAL_UPDATE_QUERY_KEYS)
   }
 
   #handleUnauthorizedShutdown(reason: string): void {

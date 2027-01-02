@@ -9,8 +9,9 @@ import type {
   ControlPlaneLlmModelItem,
   ControlPlaneLogEntry,
 } from '@elysia-ai/webui/contracts'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   type ControlPlaneRpcClient,
   invalidateModelAndAgentConfigQueries,
@@ -22,6 +23,7 @@ import {
   type StreamingAgentDraft,
   useStudioStore,
 } from '../../lib/store.ts'
+import { SESSION_TITLE_UPDATED_EVENT_TYPE } from '../../lib/ws-client.ts'
 import { useStudioToast } from '../ui/index.ts'
 import {
   type ApprovalDecision,
@@ -41,6 +43,7 @@ import {
   isDraftCommittedByAssistantMessage,
   truncateSessionSnippet,
 } from './AgentMessageTimeline.tsx'
+import { normalizeOptionalTitle } from './AgentSessionRail.tsx'
 import {
   type AgentSessionTuningState,
   ARCHIVED_SESSION_STATUS,
@@ -53,6 +56,7 @@ import {
   isPlainRecord,
   PLAN_EXECUTION_MODE,
   resolveEffectiveChatModelId,
+  unwrapEventPayload,
   useSessionTuningMap,
 } from './agent-session-tuning.ts'
 import {
@@ -280,6 +284,26 @@ function normalizeSubmission(input: string | AgentComposerSubmission): AgentComp
   return typeof input === 'string' ? { text: input } : input
 }
 
+function invalidateSessionAndThreadQueries(queryClient: QueryClient, sessionId: string): void {
+  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentThread(sessionId) })
+}
+
+function findActiveSessionSummary(
+  activeSessionId: string | null,
+  threadSession: ControlPlaneAgentSessionSummary | undefined,
+  sessions: readonly ControlPlaneAgentSessionSummary[],
+  archivedSessions: readonly ControlPlaneAgentSessionSummary[],
+): ControlPlaneAgentSessionSummary | null {
+  if (threadSession !== undefined) return threadSession
+  if (activeSessionId === null) return null
+  return (
+    sessions.find((session) => session.id === activeSessionId) ??
+    archivedSessions.find((session) => session.id === activeSessionId) ??
+    null
+  )
+}
+
 function useEarlierThreadPagination(
   rpcClient: ControlPlaneRpcClient,
   activeSessionId: string | null,
@@ -356,30 +380,106 @@ function useEarlierThreadPagination(
   }
 }
 
-function useSessionTitles(
-  activeSessionId: string | null,
-  persistedEvents: readonly ControlPlaneAgentEventItem[],
-) {
-  const [titlesBySessionId, setTitlesBySessionId] = useState<Readonly<Record<string, string>>>({})
+interface UseSessionTitlesParams {
+  readonly activeSessionId: string | null
+  readonly sessions: readonly ControlPlaneAgentSessionSummary[]
+  readonly archivedSessions: readonly ControlPlaneAgentSessionSummary[]
+  readonly activeSession: ControlPlaneAgentSessionSummary | null
+  readonly persistedEvents: readonly ControlPlaneAgentEventItem[]
+}
+
+function extractLatestLiveSessionTitle(events: readonly LiveAgentStreamEvent[]): string | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (!event || event.type !== SESSION_TITLE_UPDATED_EVENT_TYPE || !event.payload) continue
+    const unwrapped = unwrapEventPayload(event.payload)
+    const normalizedTitle = normalizeOptionalTitle(
+      typeof unwrapped.title === 'string' ? unwrapped.title : null,
+    )
+    if (normalizedTitle !== null) return normalizedTitle
+  }
+  return null
+}
+
+function selectLiveSessionTitles(
+  liveAgentEventsBySession: Readonly<Record<string, readonly LiveAgentStreamEvent[]>>,
+): Readonly<Record<string, string>> {
+  const titles: Record<string, string> = {}
+  for (const [sessionId, events] of Object.entries(liveAgentEventsBySession)) {
+    const latestTitle = extractLatestLiveSessionTitle(events)
+    if (latestTitle !== null) {
+      titles[sessionId] = latestTitle
+    }
+  }
+  return titles
+}
+
+function assignPersistedSessionTitle(
+  target: Record<string, string>,
+  session: ControlPlaneAgentSessionSummary,
+): void {
+  const persistedTitle = normalizeOptionalTitle(session.title)
+  if (persistedTitle !== null) {
+    target[session.id] = persistedTitle
+  }
+}
+
+function assignPersistedSessionTitles(
+  target: Record<string, string>,
+  sessions: readonly ControlPlaneAgentSessionSummary[],
+): void {
+  for (const session of sessions) {
+    assignPersistedSessionTitle(target, session)
+  }
+}
+
+function useSessionTitles(params: UseSessionTitlesParams) {
+  const { activeSessionId, sessions, archivedSessions, activeSession, persistedEvents } = params
+  const [localSeedTitles, setLocalSeedTitles] = useState<Readonly<Record<string, string>>>({})
+  const liveTitlesBySessionId = useStudioStore(
+    useShallow((state) => selectLiveSessionTitles(state.liveAgentEventsBySession)),
+  )
 
   const recordSessionTitle = useCallback((sessionId: string, text: string) => {
     const snippet = truncateSessionSnippet(text)
     if (!snippet) return
-    setTitlesBySessionId((previousTitles) =>
+    setLocalSeedTitles((previousTitles) =>
       previousTitles[sessionId] ? previousTitles : { ...previousTitles, [sessionId]: snippet },
     )
   }, [])
 
-  useEffect(() => {
-    if (activeSessionId === null) return
-    const snippet = extractFirstUserMessageSnippet(persistedEvents)
-    if (!snippet) return
-    setTitlesBySessionId((previousTitles) =>
-      previousTitles[activeSessionId] === snippet
-        ? previousTitles
-        : { ...previousTitles, [activeSessionId]: snippet },
-    )
-  }, [activeSessionId, persistedEvents])
+  const activeFallbackSnippet = useMemo(
+    () => (activeSessionId !== null ? extractFirstUserMessageSnippet(persistedEvents) : null),
+    [activeSessionId, persistedEvents],
+  )
+
+  const titlesBySessionId = useMemo<Readonly<Record<string, string>>>(() => {
+    const resolvedTitles: Record<string, string> = { ...localSeedTitles }
+
+    if (activeSessionId !== null && activeFallbackSnippet !== null) {
+      resolvedTitles[activeSessionId] = activeFallbackSnippet
+    }
+
+    assignPersistedSessionTitles(resolvedTitles, archivedSessions)
+    assignPersistedSessionTitles(resolvedTitles, sessions)
+    if (activeSession !== null) {
+      assignPersistedSessionTitle(resolvedTitles, activeSession)
+    }
+
+    for (const [sessionId, liveTitle] of Object.entries(liveTitlesBySessionId)) {
+      resolvedTitles[sessionId] = liveTitle
+    }
+
+    return resolvedTitles
+  }, [
+    activeFallbackSnippet,
+    activeSession,
+    activeSessionId,
+    archivedSessions,
+    liveTitlesBySessionId,
+    localSeedTitles,
+    sessions,
+  ])
 
   return { titlesBySessionId, recordSessionTitle }
 }
@@ -456,13 +556,12 @@ function useConversationQueries(rpcClient: ControlPlaneRpcClient, activeSessionI
   const archivedSessions = readArrayOrEmpty(archivedSessionsQuery.data?.items).filter(
     (session) => session.status === ARCHIVED_SESSION_STATUS,
   )
-  const activeSession =
-    threadQuery.data?.session ??
-    (activeSessionId !== null
-      ? (sessions.find((session) => session.id === activeSessionId) ??
-        archivedSessions.find((session) => session.id === activeSessionId) ??
-        null)
-      : null)
+  const activeSession = findActiveSessionSummary(
+    activeSessionId,
+    threadQuery.data?.session,
+    sessions,
+    archivedSessions,
+  )
 
   return {
     sessions,
@@ -543,10 +642,7 @@ function useTurnExecutionMutations(
         params.onRecordSessionTitle(submitResult.sessionId, titleSeed)
       }
       params.onSelectSession(submitResult.sessionId)
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
-      void queryClient.invalidateQueries({
-        queryKey: STUDIO_QUERY_KEYS.agentThread(submitResult.sessionId),
-      })
+      invalidateSessionAndThreadQueries(queryClient, submitResult.sessionId)
     },
     onError: (error: unknown) => notifyError(error, SEND_MESSAGE_ERROR_FALLBACK),
   })
@@ -611,10 +707,7 @@ function useSessionLifecycleMutations(
         params.onSelectSession,
       )
       pushToast({ tone: 'success', message: ARCHIVE_SESSION_SUCCESS_MESSAGE })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
-      void queryClient.invalidateQueries({
-        queryKey: STUDIO_QUERY_KEYS.agentThread(archivedSessionId),
-      })
+      invalidateSessionAndThreadQueries(queryClient, archivedSessionId)
     },
     onError: (error: unknown) => notifyError(error, ARCHIVE_SESSION_ERROR_FALLBACK),
   })
@@ -624,10 +717,7 @@ function useSessionLifecycleMutations(
       params.rpcClient.call('agent/unarchiveSession', { sessionId }),
     onSuccess: (_result, unarchivedSessionId) => {
       pushToast({ tone: 'success', message: UNARCHIVE_SESSION_SUCCESS_MESSAGE })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
-      void queryClient.invalidateQueries({
-        queryKey: STUDIO_QUERY_KEYS.agentThread(unarchivedSessionId),
-      })
+      invalidateSessionAndThreadQueries(queryClient, unarchivedSessionId)
       params.onSelectSession(unarchivedSessionId)
     },
     onError: (error: unknown) => notifyError(error, UNARCHIVE_SESSION_ERROR_FALLBACK),
@@ -656,10 +746,7 @@ function useSessionLifecycleMutations(
     onSuccess: (forkResult) => {
       params.onSelectSession(forkResult.session.id)
       pushToast({ tone: 'success', message: FORK_SESSION_SUCCESS_MESSAGE })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
-      void queryClient.invalidateQueries({
-        queryKey: STUDIO_QUERY_KEYS.agentThread(forkResult.session.id),
-      })
+      invalidateSessionAndThreadQueries(queryClient, forkResult.session.id)
     },
     onError: (error: unknown) => notifyError(error, FORK_SESSION_ERROR_FALLBACK),
   })
@@ -812,10 +899,7 @@ function useSessionPlanExecution(params: {
           ...planTuning,
         })
         .then(() => {
-          void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
-          void queryClient.invalidateQueries({
-            queryKey: STUDIO_QUERY_KEYS.agentThread(activeSessionId),
-          })
+          invalidateSessionAndThreadQueries(queryClient, activeSessionId)
         })
         .catch((error: unknown) => {
           if (isPlanAlreadyResolvedError(error)) {
@@ -990,10 +1074,13 @@ export function useAgentConversationController(
     queries.persistedEvents,
     queries.threadPrevCursor,
   )
-  const { titlesBySessionId, recordSessionTitle } = useSessionTitles(
+  const { titlesBySessionId, recordSessionTitle } = useSessionTitles({
     activeSessionId,
-    earlierPagination.mergedPersistedEvents,
-  )
+    sessions: queries.sessions,
+    archivedSessions: queries.archivedSessions,
+    activeSession: queries.activeSession,
+    persistedEvents: earlierPagination.mergedPersistedEvents,
+  })
 
   const selectSession = useCallback(
     (nextSessionId: string | null) => {

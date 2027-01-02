@@ -14,7 +14,7 @@ import {
   useScrollAwareSubmission,
 } from './AgentConversationViewport.tsx'
 import { AgentMessageTimeline } from './AgentMessageTimeline.tsx'
-import { ArchivedSessionBanner } from './AgentSessionRail.tsx'
+import { ArchivedSessionBanner, normalizeOptionalTitle } from './AgentSessionRail.tsx'
 import { AgentSessionSettingsDrawer } from './AgentSessionSettingsDrawer.tsx'
 import { ARCHIVED_SESSION_STATUS, buildTuningComposerCallbacks } from './agent-session-tuning.ts'
 import {
@@ -73,29 +73,44 @@ export interface AgentCompanionPaneProps {
   readonly onOpenInMainWorkspace: (sessionId: string | null) => void
 }
 
-function formatSessionOptionLabel(sessionId: string, title: string | undefined): string {
-  const trimmedTitle = title?.trim()
-  if (trimmedTitle) return trimmedTitle
+function formatSessionOptionLabel(
+  sessionId: string,
+  primaryTitle: string | null | undefined,
+  fallbackTitle?: string | null,
+): string {
+  const normalizedTitle =
+    normalizeOptionalTitle(primaryTitle) ?? normalizeOptionalTitle(fallbackTitle)
+  if (normalizedTitle !== null) return normalizedTitle
   return `${COMPANION_FALLBACK_SESSION_PREFIX}${sessionId.slice(0, COMPANION_SESSION_SHORT_ID_LEN)}`
 }
 
+function createCompanionSessionOption(
+  sessionId: string,
+  sessionTitle: string | null | undefined,
+  titlesBySessionId: Readonly<Record<string, string>>,
+): StudioSelectOptionItem {
+  return {
+    value: sessionId,
+    label: formatSessionOptionLabel(sessionId, titlesBySessionId[sessionId], sessionTitle),
+  }
+}
+
 function buildCompanionSessionOptions(
-  sessions: readonly { readonly id: string }[],
+  sessions: readonly { readonly id: string; readonly title?: string | null }[],
   activeSessionId: string | null,
+  activeSessionTitle: string | null | undefined,
   titlesBySessionId: Readonly<Record<string, string>>,
 ): readonly StudioSelectOptionItem[] {
-  const sessionOptions: StudioSelectOptionItem[] = sessions.map((session) => ({
-    value: session.id,
-    label: formatSessionOptionLabel(session.id, titlesBySessionId[session.id]),
-  }))
+  const sessionOptions: StudioSelectOptionItem[] = sessions.map((session) =>
+    createCompanionSessionOption(session.id, session.title, titlesBySessionId),
+  )
   if (
     activeSessionId !== null &&
     !sessionOptions.some((option) => option.value === activeSessionId)
   ) {
-    sessionOptions.unshift({
-      value: activeSessionId,
-      label: formatSessionOptionLabel(activeSessionId, titlesBySessionId[activeSessionId]),
-    })
+    sessionOptions.unshift(
+      createCompanionSessionOption(activeSessionId, activeSessionTitle, titlesBySessionId),
+    )
   }
   return [
     { value: COMPANION_SESSION_DRAFT_VALUE, label: COMPANION_SESSION_DRAFT_LABEL },
@@ -196,6 +211,7 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
 
   const activeSessionId = controller.activeSessionId
   const isSessionArchived = controller.activeSession?.status === ARCHIVED_SESSION_STATUS
+  const isEffectiveReadOnly = props.isReadOnly || isSessionArchived
   const selectedPlanId =
     selectedPlanState !== null && selectedPlanState.sessionId === activeSessionId
       ? selectedPlanState.planId
@@ -212,9 +228,15 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
       buildCompanionSessionOptions(
         controller.sessions,
         activeSessionId,
+        controller.activeSession?.title,
         controller.titlesBySessionId,
       ),
-    [activeSessionId, controller.sessions, controller.titlesBySessionId],
+    [
+      activeSessionId,
+      controller.activeSession?.title,
+      controller.sessions,
+      controller.titlesBySessionId,
+    ],
   )
 
   const tuningCallbacks = useMemo(
@@ -235,7 +257,7 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
       {selectedPlan !== null ? (
         <PlanDetailPane
           plan={selectedPlan}
-          isReadOnly={props.isReadOnly || isSessionArchived}
+          isReadOnly={isEffectiveReadOnly}
           isSubmitting={controller.isSubmitting}
           onExecutePlan={handleExecutePlan}
           onBack={() => setSelectedPlanId(null)}
@@ -294,7 +316,7 @@ export function AgentCompanionPane(props: AgentCompanionPaneProps): JSX.Element 
               liveEvents={controller.liveEvents}
               streamingDrafts={controller.streamingDrafts}
               plansById={controller.sessionPlansById}
-              isReadOnly={props.isReadOnly || isSessionArchived}
+              isReadOnly={isEffectiveReadOnly}
               isSubmitting={controller.isSubmitting}
               hasEarlierMessages={controller.hasEarlierMessages}
               isLoadingEarlier={controller.isLoadingEarlier}

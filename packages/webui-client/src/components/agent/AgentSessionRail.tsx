@@ -50,8 +50,9 @@ const SESSION_ROW_WITH_ACTIONS_CLASS = 'group-hover:pr-14'
 const SESSION_ROW_SELECTED_CLASS = 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
 const SESSION_ROW_IDLE_CLASS =
   'hover:bg-[var(--studio-surface-hover)] text-[var(--studio-ink-primary)]'
-const ROW_ACTION_BUTTON_CLASS =
-  'inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface)] hover:text-[var(--studio-ink-primary)] cursor-pointer transition-colors'
+const ROW_ACTION_BUTTON_BASE_CLASS =
+  'inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] cursor-pointer transition-colors'
+const ROW_ACTION_BUTTON_CLASS = `${ROW_ACTION_BUTTON_BASE_CLASS} hover:bg-[var(--studio-surface)] hover:text-[var(--studio-ink-primary)]`
 const MODEL_ID_SEPARATOR = '/'
 const TOKEN_SUFFIX = ' tok'
 const SESSION_META_SEPARATOR = ' · '
@@ -73,8 +74,7 @@ const ARCHIVED_LIST_TEST_ID = 'agent-archived-list'
 const UNARCHIVE_BTN_TEST_ID = 'agent-unarchive-session-btn'
 const DELETE_BTN_TEST_ID = 'agent-delete-session-btn'
 const CONFIRM_DELETE_BTN_TEST_ID = 'agent-confirm-delete-session-btn'
-const DELETE_ACTION_BUTTON_CLASS =
-  'inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-danger-soft)] hover:text-[var(--studio-danger)] cursor-pointer transition-colors'
+const DELETE_ACTION_BUTTON_CLASS = `${ROW_ACTION_BUTTON_BASE_CLASS} hover:bg-[var(--studio-danger-soft)] hover:text-[var(--studio-danger)]`
 const CONFIRM_DELETE_PILL_CLASS =
   'inline-flex items-center rounded-full border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--studio-danger)] hover:opacity-90 cursor-pointer transition-opacity'
 
@@ -87,6 +87,29 @@ const PLATFORM_LABELS: Readonly<Record<string, string>> = {
   lark: '飞书',
   satori: 'Satori',
   bililive: 'B站直播',
+}
+
+/**
+ * Normalize an optional session title by trimming whitespace and collapsing blank values to `null`.
+ *
+ * @param title - Candidate persisted or live session title.
+ * @returns Trimmed non-empty title, or `null` when absent or empty.
+ */
+export function normalizeOptionalTitle(title: string | null | undefined): string | null {
+  if (typeof title !== 'string') return null
+  const trimmed = title.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function resolveFriendlySessionTitle(
+  session: ControlPlaneAgentSessionSummary,
+  titlesBySessionId: Readonly<Record<string, string>>,
+): string {
+  return (
+    normalizeOptionalTitle(titlesBySessionId[session.id]) ??
+    normalizeOptionalTitle(session.title) ??
+    DEFAULT_SESSION_TITLE
+  )
 }
 
 function formatPlatformLabel(platform: string): string {
@@ -217,7 +240,7 @@ function SessionHistoryList(props: {
           key={session.id}
           session={session}
           isSelected={session.id === props.activeSessionId}
-          friendlyTitle={props.titlesBySessionId[session.id] ?? DEFAULT_SESSION_TITLE}
+          friendlyTitle={resolveFriendlySessionTitle(session, props.titlesBySessionId)}
           nowMs={nowMs}
           isReadOnly={props.isReadOnly}
           onSelectSession={props.onSelectSession}
@@ -309,10 +332,8 @@ function ArchivedSessionsFooter(props: {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   const handleToggle = (): void => {
-    setIsExpanded((previous) => {
-      if (previous) setConfirmDeleteId(null)
-      return !previous
-    })
+    if (isExpanded) setConfirmDeleteId(null)
+    setIsExpanded((isCurrentlyExpanded) => !isCurrentlyExpanded)
   }
 
   const handleConfirmDelete = (sessionId: string): void => {
@@ -348,7 +369,7 @@ function ArchivedSessionsFooter(props: {
             <ArchivedSessionRow
               key={session.id}
               session={session}
-              friendlyTitle={props.titlesBySessionId[session.id] ?? DEFAULT_SESSION_TITLE}
+              friendlyTitle={resolveFriendlySessionTitle(session, props.titlesBySessionId)}
               isReadOnly={props.isReadOnly}
               isConfirmingDelete={confirmDeleteId === session.id}
               onUnarchiveSession={props.onUnarchiveSession}
@@ -365,6 +386,9 @@ function ArchivedSessionsFooter(props: {
 /**
  * Read-only warning banner rendered above an archived conversation thread in both
  * {@link AgentWorkspacePage} and {@link AgentCompanionPane}, with a one-click restore trigger.
+ *
+ * @param props - Session identifier, read-only/compact flags, and unarchive callback.
+ * @returns Archived session warning banner element.
  */
 export function ArchivedSessionBanner(props: {
   readonly sessionId: string | null
@@ -420,6 +444,9 @@ export interface AgentSessionRailProps {
 export function AgentSessionRail(props: AgentSessionRailProps): JSX.Element {
   const isReducedMotion = useReducedMotion()
   const transition = pickTransition(isReducedMotion, SPRING_WING_UNFOLD)
+  const isReadOnly = props.isReadOnly ?? false
+  const archivedSessions = props.archivedSessions ?? []
+  const hasArchivedSessions = !props.isDbOffline && archivedSessions.length > 0
 
   return (
     <motion.aside
@@ -467,17 +494,17 @@ export function AgentSessionRail(props: AgentSessionRailProps): JSX.Element {
                 sessions={props.sessions}
                 activeSessionId={props.activeSessionId}
                 isDbOffline={props.isDbOffline}
-                isReadOnly={props.isReadOnly ?? false}
+                isReadOnly={isReadOnly}
                 titlesBySessionId={props.titlesBySessionId}
                 onSelectSession={props.onSelectSession}
                 onArchiveSession={props.onArchiveSession}
                 onForkSession={props.onForkSession}
               />
             </div>
-            {!props.isDbOffline && props.archivedSessions && props.archivedSessions.length > 0 && (
+            {hasArchivedSessions && (
               <ArchivedSessionsFooter
-                archivedSessions={props.archivedSessions}
-                isReadOnly={props.isReadOnly ?? false}
+                archivedSessions={archivedSessions}
+                isReadOnly={isReadOnly}
                 titlesBySessionId={props.titlesBySessionId}
                 onUnarchiveSession={props.onUnarchiveSession}
                 onDeleteSession={props.onDeleteSession}

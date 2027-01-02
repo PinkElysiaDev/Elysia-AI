@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { type JSX, useMemo, useState } from 'react'
 import type { LiveAgentStreamEvent, StreamingAgentDraft } from '../../lib/store.ts'
+import { SESSION_TITLE_UPDATED_EVENT_TYPE } from '../../lib/ws-client.ts'
 import {
   LunarDiamondDot,
   type LunarTone,
@@ -172,6 +173,7 @@ const SILENT_EVENT_TYPES: ReadonlySet<string> = new Set([
   'recovery.applied',
   PLAN_RESOLVED_EVENT_TYPE,
   SESSION_MODE_CHANGED_EVENT_TYPE,
+  SESSION_TITLE_UPDATED_EVENT_TYPE,
 ])
 
 const STARTER_PROMPTS: readonly string[] = [
@@ -319,8 +321,9 @@ function extractAttachmentsFromArray(rawAttachments: unknown): {
 }
 
 function extractContextTagsFromBlock(blockBody: string): readonly string[] {
+  const lines = blockBody.split(NEWLINE_CHAR)
   const headerTags: string[] = []
-  for (const line of blockBody.split(NEWLINE_CHAR)) {
+  for (const line of lines) {
     const trimmedLine = line.trim()
     if (!trimmedLine) continue
     const headerMatch = CONTEXT_HEADER_LINE_PATTERN.exec(trimmedLine)
@@ -330,7 +333,7 @@ function extractContextTagsFromBlock(blockBody: string): readonly string[] {
   }
   if (headerTags.length > 0) return headerTags
 
-  const firstLine = blockBody.split(NEWLINE_CHAR)[0]?.trim() ?? ''
+  const firstLine = lines[0]?.trim() ?? ''
   if (firstLine.length === 0) return []
   const truncatedTag =
     firstLine.length > CONTEXT_TAG_MAX_CHARS
