@@ -252,7 +252,10 @@ export interface SubmitTurnInput extends TurnExecutionTuning {
   readonly metadata?: Readonly<Record<string, unknown>>
   /** Optional cross-platform scope context used to filter tools via `ctx.filters`. */
   readonly filterContext?: ToolFilterContext
-  /** Optional caller cancellation signal merged with service shutdown signals. */
+  /**
+   * Optional cancellation signal bound to the **entire** background turn and queued followup
+   * lifetime (callers must never pass an HTTP request-scoped RPC signal).
+   */
   readonly signal?: AbortSignal
 }
 
@@ -491,6 +494,10 @@ export interface ExecuteApprovedPlanInput {
   readonly systemSections?: readonly string[]
   readonly metadata?: Readonly<Record<string, unknown>>
   readonly filterContext?: ToolFilterContext
+  /**
+   * Optional cancellation signal bound to the **entire** background turn and queued followup
+   * lifetime (callers must never pass an HTTP request-scoped RPC signal).
+   */
   readonly signal?: AbortSignal
 }
 
@@ -571,6 +578,7 @@ export const AgentLoopConfigSchema = z
       .max(MAX_AUTO_CONTINUATIONS_LIMIT)
       .default(DEFAULT_MAX_AUTO_CONTINUATIONS),
     enableStreamingToolPrefetch: z.boolean().default(true),
+    enableAutoTitleSummary: z.boolean().default(false),
     maxReactiveCompactsPerTurn: z
       .number()
       .int()
@@ -688,23 +696,38 @@ export interface UnregisteredToolCapabilityReport {
  * Complete public service contract exposed on `ctx.agent`.
  */
 export interface AgentServiceApi extends ToolRegistryApi {
+  /** Create a new persisted Agent session using the configured default model when omitted. */
   createSession(input: CreateAgentSessionInput): Promise<AgentSessionRecord>
+  /** Fork a new persisted Agent session seeded from the completed-turn prefix of `sourceSessionId`. */
   forkSession(sourceSessionId: string, input: ForkAgentSessionInput): Promise<AgentSessionRecord>
+  /** Fetch a persisted Agent session by primary ID, enriched with its event-sourced title. */
   getSession(sessionId: string): Promise<AgentSessionRecord | null>
+  /** Resolve authoritative session titles from `session.title_updated` events (with legacy fallback). */
+  resolveSessionTitles(sessionIds: readonly string[]): Promise<ReadonlyMap<string, string>>
+  /** Find the most recently updated non-archived session matching `conversationKey`. */
   findLatestSession(conversationKey: string): Promise<AgentSessionRecord | null>
+  /** Archive a session after cancelling any active or queued turns on it. */
   archiveSession(sessionId: string): Promise<void>
+  /** Restore an archived session back to `idle`. */
   unarchiveSession(sessionId: string): Promise<void>
+  /** Cancel active work and permanently delete a session and its owned event/approval rows. */
   deleteSession(sessionId: string): Promise<void>
   /** Atomically approve a submitted plan snapshot and start its execution turn in `default` mode. */
   executePlan(input: ExecuteApprovedPlanInput): Promise<TurnHandle>
+  /** Submit a user turn to a session, executing immediately or queuing in its Durable Inbox. */
   submitTurn(input: SubmitTurnInput): Promise<TurnHandle>
+  /** Request deterministic cancellation of an active or queued Turn by `turnId`. */
   cancelTurn(turnId: string, reason?: string): Promise<boolean>
+  /** Cancel all queued followups, child subagents, and any active Turn on a session. */
   cancelSession(sessionId: string, reason?: string): Promise<boolean>
+  /** Inspect the currently active Turn snapshot on a session, or `null` when idle. */
   getActiveTurn(sessionId: string): ActiveTurnSnapshot | null
+  /** Paginate persisted session events in ascending `seq` order (forward or tail/backward). */
   listEvents(
     sessionId: string,
     query?: ListSessionEventsQuery,
   ): Promise<PageResult<AgentEventRecord> & { readonly prevCursor?: string | null }>
+  /** Load a composite thread snapshot combining session metadata, events, messages, and active Turn. */
   getThread(sessionId: string, query?: ListSessionEventsQuery): Promise<AgentThreadView | null>
   /** Execute a single registered tool through the five-gate pipeline (G1–G5) without an LLM step. */
   executeTool(call: ToolCallRequest, options: FiveGateStepOptions): Promise<ToolBatchExecutionItem>

@@ -82,6 +82,10 @@ function buildLiveAgentLoopConfig(
       enumerable: true,
       get: () => readLiveAgent().enableStreamingToolPrefetch,
     },
+    enableAutoTitleSummary: {
+      enumerable: true,
+      get: () => true,
+    },
     maxStopHookRetries: { enumerable: true, get: () => readLiveAgent().maxStopHookRetries },
     llmRequestTimeoutMs: { enumerable: true, get: () => readLiveAgent().llmRequestTimeoutMs },
     llmTransientMaxRetries: { enumerable: true, get: () => readLiveAgent().llmTransientMaxRetries },

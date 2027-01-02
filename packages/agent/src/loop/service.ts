@@ -14,8 +14,11 @@ import {
 } from '@elysia-ai/kernel'
 import { TokenMeter } from '../llm/token-meter.ts'
 import {
+  type ContentBlock,
   ContentBlockType,
   EMPTY_TOKEN_USAGE_BUCKETS,
+  LlmMessageRole,
+  LlmReasoningEffort,
   type LlmToolDefinition,
 } from '../llm/types.ts'
 import type { McpManagerApi, McpProvider } from '../mcp/types.ts'
@@ -77,6 +80,8 @@ import {
   SessionErrorCode,
   type SessionModeChangedPayload,
   SessionModeChangeSource,
+  type SessionTitleUpdatedPayload,
+  SessionTitleUpdateSource,
 } from '../session/types.ts'
 import {
   type AgentExecutionBackend,
@@ -136,6 +141,14 @@ import {
   type ToolRegistry,
 } from '../tools/registry.ts'
 import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/index.ts'
+import {
+  createSessionSetTitleTool,
+  extractUserTextForTitle,
+  MAX_SEED_TITLE_CHARS,
+  MAX_SESSION_TITLE_CHARS,
+  SESSION_SET_TITLE_TOOL_NAME,
+  sanitizeSessionTitle,
+} from '../tools/session-title-tool.ts'
 import { createToolSearch, type ToolSearch, type ToolSearchOptions } from '../tools/tool-search.ts'
 import {
   type PendingApprovalView,
@@ -228,6 +241,19 @@ const ENABLE_MEMORY_METADATA_KEY = 'enableMemory' as const
 const MEMORY_CONTRIBUTOR_MARKER = 'memory' as const
 const DEFAULT_SPILL_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const MIN_MAINTENANCE_INTERVAL_MS = 10
+const TITLE_SUMMARY_TIMEOUT_MS = 15_000
+const TITLE_SUMMARY_MAX_OUTPUT_TOKENS = 48
+const TITLE_SUMMARY_TEMPERATURE = 0.2
+const MAX_AUTO_SUMMARY_TITLE_CHARS = 32
+const MIN_AUTO_SUMMARY_TITLE_CHARS = 2
+const TITLE_SNIPPET_MAX_CHARS = 400
+const TITLE_SUMMARY_TIMEOUT_ERROR_MESSAGE = 'session title summary timed out'
+const EMPTY_SESSION_TITLE_ERROR_MESSAGE =
+  'Session title must contain non-empty text after sanitization'
+const TITLE_SUMMARY_USER_LABEL = '用户：'
+const TITLE_SUMMARY_ASSISTANT_LABEL = '助手：'
+const TITLE_SUMMARY_SYSTEM_PROMPT =
+  '你是一个会话标题提炼器。根据用户的需求与助手的回复，输出一个简明准确的会话标题（使用与用户相同的语言，6~20个字，不加引号、句号、书名号或“标题：”前缀，只输出标题文本本身）。'
 
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_NOT_FOUND = 404
@@ -424,14 +450,40 @@ function checkLoadedSkillsAgainstGate(request: SkillGateCheckRequest): SkillGate
   })
 }
 
-function collectToolResultText(result: ToolExecutionResult): string {
+function joinTextContentBlocks(blocks: readonly ContentBlock[], separator: string = ''): string {
   const textParts: string[] = []
-  for (const block of result.content) {
+  for (const block of blocks) {
     if (block.type === ContentBlockType.TEXT) {
       textParts.push(block.text)
     }
   }
-  return textParts.join(EMPTY_LOADED_TEXT_SEPARATOR)
+  return textParts.join(separator)
+}
+
+function collectToolResultText(result: ToolExecutionResult): string {
+  return joinTextContentBlocks(result.content, EMPTY_LOADED_TEXT_SEPARATOR)
+}
+
+function formatAutoTitleSummaryPrompt(userSnippet: string, assistantSnippet: string): string {
+  return `${TITLE_SUMMARY_USER_LABEL}${userSnippet}\n${TITLE_SUMMARY_ASSISTANT_LABEL}${assistantSnippet}`
+}
+
+function createUnrefTimeoutSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+  timeoutErrorMessage: string,
+): { readonly signal: AbortSignal; readonly dispose: () => void } {
+  const timeoutController = new AbortController()
+  const timeoutHandle = setTimeout(() => {
+    timeoutController.abort(new Error(timeoutErrorMessage))
+  }, timeoutMs)
+  timeoutHandle.unref?.()
+  return {
+    signal: AbortSignal.any([parentSignal, timeoutController.signal]),
+    dispose: () => {
+      clearTimeout(timeoutHandle)
+    },
+  }
 }
 
 async function spillOversizedToolResult(
@@ -678,6 +730,7 @@ export class AgentService extends Service implements AgentServiceApi {
   private readonly serviceCtx: Context
   private readonly options: AgentServiceOptions
   private readonly now: () => number
+  private readonly redactor: SecretRedactor
   private readonly toolRegistry: ToolRegistry
   private readonly profileRegistry: AgentProfileRegistry
   private readonly composer: PromptComposer
@@ -695,6 +748,9 @@ export class AgentService extends Service implements AgentServiceApi {
   private readonly waitingSessionQueue: string[] = []
   private readonly archivingSessions = new Set<string>()
   private readonly executingPlanLocks = new Set<string>()
+  private readonly agentExplicitlyTitledSessions = new Set<string>()
+  private readonly autoSummarizedSessions = new Set<string>()
+  private readonly initialSeedTitleBySession = new Map<string, string>()
   private readonly sessionAdmissionLocks = new KeyedSerialLock()
   private readonly pendingDispatchTasks = new Set<Promise<void>>()
   private readonly activeMaintenanceTasks = new Set<Promise<void>>()
@@ -714,6 +770,7 @@ export class AgentService extends Service implements AgentServiceApi {
     this.serviceCtx = ctx
     this.options = options ?? {}
     this.now = options?.now ?? Date.now
+    this.redactor = options?.redactor ?? createSecretRedactor()
     this.toolRegistry = createToolRegistry({
       shouldEnforceReservedNamespaces: true,
       matchesFilterContext: (ownerCtx, filterContext) =>
@@ -950,6 +1007,7 @@ export class AgentService extends Service implements AgentServiceApi {
         self.profileRegistry.clear()
         self.toolRegistry.clear()
         runtime.skillRegistry.clear()
+        self.clearSessionTitleState()
         await runtime.appender.flushAndClose()
         self.activeRuntime = null
       }
@@ -1017,6 +1075,10 @@ export class AgentService extends Service implements AgentServiceApi {
       throw createSessionNotFoundError(sourceSessionId)
     }
 
+    const sourceTitle = await appender.resolveSingleSessionTitle(
+      sourceSession.id,
+      this.deriveLegacyUserEventTitle,
+    )
     const { upToSeq, ...createInput } = input
     const allSourceEvents = await appender.loadEventsFromLatestReplace(sourceSession.id)
     const prefix = extractCompletedTurnPrefix(allSourceEvents, upToSeq)
@@ -1026,21 +1088,55 @@ export class AgentService extends Service implements AgentServiceApi {
       modelId,
       parentSessionId: sourceSession.id,
     })
-    if (prefix.events.length === 0) {
-      return created
+    if (prefix.events.length > 0) {
+      await seedForkedSessionEvents(appender, created.id, prefix.events)
     }
-    await seedForkedSessionEvents(appender, created.id, prefix.events)
-    return (await appender.getSession(created.id)) ?? created
+    const isExplicitEmptyCutoff = upToSeq !== undefined && prefix.events.length === 0
+    if (sourceTitle !== null && !isExplicitEmptyCutoff) {
+      await this.inheritForkedSessionTitle(appender, created.id, sourceTitle)
+    }
+    return (await this.getSession(created.id)) ?? created
+  }
+
+  private async inheritForkedSessionTitle(
+    appender: EventAppender,
+    sessionId: string,
+    sourceTitle: string,
+  ): Promise<void> {
+    const inheritedTitle = await appender.resolveSingleSessionTitle(sessionId)
+    if (inheritedTitle !== null) return
+    await this.appendSessionTitleUpdatedEvent(appender, {
+      sessionId,
+      turnId: generateUuidV7(this.now()),
+      stepId: null,
+      title: sourceTitle,
+      source: SessionTitleUpdateSource.INITIAL,
+    })
   }
 
   /**
-   * Fetch a persisted Agent session by primary ID.
+   * Fetch a persisted Agent session by primary ID, enriched with its event-sourced title.
    *
    * @param sessionId - Target session identifier.
    * @returns Frozen {@link AgentSessionRecord}, or `null` if not found.
    */
   async getSession(sessionId: string): Promise<AgentSessionRecord | null> {
-    return this.requireActiveRuntime().appender.getSession(sessionId)
+    const { appender } = this.requireActiveRuntime()
+    const session = await appender.getSession(sessionId)
+    return session ? this.enrichSessionTitle(appender, session) : null
+  }
+
+  /**
+   * Resolve authoritative session titles from `session.title_updated` events with legacy fallback.
+   *
+   * @param sessionIds - Target session identifiers.
+   * @returns Map of session IDs to their resolved non-empty titles.
+   */
+  async resolveSessionTitles(sessionIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    return this.requireActiveRuntime().appender.resolveSessionTitles(
+      sessionIds,
+      this.deriveLegacyUserEventTitle,
+    )
   }
 
   /**
@@ -1098,6 +1194,7 @@ export class AgentService extends Service implements AgentServiceApi {
       await this.sessionAdmissionLocks.runExclusive(sessionId, async () => {
         await this.cancelSessionWorkLocked(sessionId, SESSION_DELETED_CANCEL_REASON)
         await appender.deleteSession(sessionId)
+        this.clearSessionTitleState(sessionId)
       })
     } finally {
       this.archivingSessions.delete(sessionId)
@@ -1474,10 +1571,11 @@ export class AgentService extends Service implements AgentServiceApi {
     query?: ListSessionEventsQuery,
   ): Promise<AgentThreadView | null> {
     const { appender } = this.requireActiveRuntime()
-    const session = await appender.getSession(sessionId)
-    if (!session) return null
+    const rawSession = await appender.getSession(sessionId)
+    if (!rawSession) return null
 
-    const [eventsPage, activeWindow] = await Promise.all([
+    const [session, eventsPage, activeWindow] = await Promise.all([
+      this.enrichSessionTitle(appender, rawSession),
       appender.listEvents(sessionId, query),
       appender.loadEventsFromLatestReplace(sessionId),
     ])
@@ -1793,7 +1891,7 @@ export class AgentService extends Service implements AgentServiceApi {
         this.options.allowSelfApproval ??
         this.serviceCtx.config.getSnapshot().data.agent.toolsSecurity?.allowSelfApproval ??
         true,
-      redactor: this.options.redactor,
+      redactor: this.redactor,
       now: this.now,
     })
     const skillRegistry = new SkillRegistry({
@@ -1816,7 +1914,7 @@ export class AgentService extends Service implements AgentServiceApi {
       workspaceRoot: this.options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
       checkSkillGate,
-      redactor: this.options.redactor,
+      redactor: this.redactor,
       spillToolOutput: (context) => spillOversizedToolResult(spillStore, context),
     })
     approvalBroker.setDefaultEditedArgsValidator((request) =>
@@ -1977,7 +2075,269 @@ export class AgentService extends Service implements AgentServiceApi {
       if (this.toolRegistry.has(planTool.name)) continue
       disposables.push(this.toolRegistry.register(planTool, this.serviceCtx))
     }
+    if (!this.toolRegistry.has(SESSION_SET_TITLE_TOOL_NAME)) {
+      disposables.push(
+        this.toolRegistry.register(
+          createSessionSetTitleTool({
+            onSetTitle: (params) => this.handleSessionSetTitleTool(runtime.appender, params),
+          }),
+          this.serviceCtx,
+        ),
+      )
+    }
     return Object.freeze(disposables)
+  }
+
+  private async handleSessionSetTitleTool(
+    appender: EventAppender,
+    params: {
+      readonly sessionId: string
+      readonly turnId: string
+      readonly stepId: string
+      readonly rawTitle: string
+    },
+  ): Promise<string> {
+    const cleanTitle = sanitizeSessionTitle(
+      this.redactor.redactString(params.rawTitle),
+      MAX_SESSION_TITLE_CHARS,
+      { shouldAppendEllipsis: true },
+    )
+    if (cleanTitle === null) {
+      throw new ElysiaError({
+        code: SessionErrorCode.EVENT_INVALID,
+        domain: ErrorDomain.AGENT,
+        message: EMPTY_SESSION_TITLE_ERROR_MESSAGE,
+        httpStatus: HTTP_STATUS_BAD_REQUEST,
+        retryable: false,
+      })
+    }
+    this.agentExplicitlyTitledSessions.add(params.sessionId)
+    await this.appendSessionTitleUpdatedEvent(appender, {
+      sessionId: params.sessionId,
+      turnId: params.turnId,
+      stepId: params.stepId,
+      title: cleanTitle,
+      source: SessionTitleUpdateSource.AGENT,
+    })
+    return cleanTitle
+  }
+
+  private clearSessionTitleState(sessionId?: string): void {
+    if (sessionId === undefined) {
+      this.agentExplicitlyTitledSessions.clear()
+      this.autoSummarizedSessions.clear()
+      this.initialSeedTitleBySession.clear()
+      return
+    }
+    this.agentExplicitlyTitledSessions.delete(sessionId)
+    this.autoSummarizedSessions.delete(sessionId)
+    this.initialSeedTitleBySession.delete(sessionId)
+  }
+
+  private readonly deriveLegacyUserEventTitle = (event: AgentEventRecord): string | null => {
+    if (!Array.isArray(event.payload.content)) return null
+    return this.deriveRedactedSeedTitle(event.payload.content as readonly ContentBlock[])
+  }
+
+  private async enrichSessionTitle(
+    appender: EventAppender,
+    session: AgentSessionRecord,
+  ): Promise<AgentSessionRecord> {
+    const title = await appender.resolveSingleSessionTitle(
+      session.id,
+      this.deriveLegacyUserEventTitle,
+    )
+    if (title === session.title) return session
+    return Object.freeze({ ...session, title })
+  }
+
+  private deriveRedactedSeedTitle(content: readonly ContentBlock[]): string | null {
+    const rawUserText = extractUserTextForTitle(content)
+    if (rawUserText === null) return null
+    return sanitizeSessionTitle(
+      this.redactor.redactString(rawUserText.slice(0, TITLE_SNIPPET_MAX_CHARS)),
+      MAX_SEED_TITLE_CHARS,
+      { shouldAppendEllipsis: true },
+    )
+  }
+
+  private async appendSessionTitleUpdatedEvent(
+    appender: EventAppender,
+    params: {
+      readonly sessionId: string
+      readonly turnId: string
+      readonly stepId: string | null
+      readonly title: string
+      readonly source: SessionTitleUpdateSource
+    },
+  ): Promise<void> {
+    if (appender.isClosed) return
+    const payload: SessionTitleUpdatedPayload = {
+      title: params.title,
+      source: params.source,
+    }
+    await appender.append({
+      sessionId: params.sessionId,
+      turnId: params.turnId,
+      stepId: params.stepId,
+      type: AgentEventType.SESSION_TITLE_UPDATED,
+      surface: EventSurface.EPHEMERAL,
+      payload: payload as unknown as Readonly<Record<string, unknown>>,
+      createdAt: this.now(),
+    })
+  }
+
+  private async seedInitialSessionTitle(
+    appender: EventAppender,
+    sessionId: string,
+    content: readonly ContentBlock[],
+    turnId: string,
+  ): Promise<void> {
+    if (this.agentExplicitlyTitledSessions.has(sessionId)) {
+      return
+    }
+    const existingTitle = await appender.resolveSingleSessionTitle(
+      sessionId,
+      this.deriveLegacyUserEventTitle,
+    )
+    if (existingTitle !== null) return
+    const seedTitle = this.deriveRedactedSeedTitle(content)
+    if (seedTitle === null) return
+    this.initialSeedTitleBySession.set(sessionId, seedTitle)
+    await this.appendSessionTitleUpdatedEvent(appender, {
+      sessionId,
+      turnId,
+      stepId: null,
+      title: seedTitle,
+      source: SessionTitleUpdateSource.INITIAL,
+    })
+  }
+
+  private maybeScheduleAutoTitleSummary(params: {
+    readonly sessionId: string
+    readonly turnId: string
+    readonly modelId: string
+    readonly userContent: readonly ContentBlock[]
+    readonly assistantText: string
+  }): void {
+    if (!this.readLoopConfig().enableAutoTitleSummary) {
+      return
+    }
+    const seedTitle = this.initialSeedTitleBySession.get(params.sessionId)
+    if (
+      seedTitle === undefined ||
+      this.autoSummarizedSessions.has(params.sessionId) ||
+      this.agentExplicitlyTitledSessions.has(params.sessionId)
+    ) {
+      return
+    }
+    const runtime = this.activeRuntime
+    if (
+      !runtime ||
+      runtime.appender.isClosed ||
+      typeof this.serviceCtx.llm?.complete !== 'function'
+    ) {
+      return
+    }
+    this.autoSummarizedSessions.add(params.sessionId)
+    this.trackMaintenanceTask(this.runAutoTitleSummary(runtime, { ...params, seedTitle }))
+  }
+
+  private canApplyAutoSummaryTitle(runtime: ActiveAgentRuntime, sessionId: string): boolean {
+    return (
+      !this.agentExplicitlyTitledSessions.has(sessionId) &&
+      !runtime.appender.isClosed &&
+      !this.rehydrationAbortController.signal.aborted
+    )
+  }
+
+  private async requestAutoTitleSummaryText(
+    params: {
+      readonly modelId: string
+      readonly userContent: readonly ContentBlock[]
+      readonly assistantText: string
+    },
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    const rawUserSnippet = (extractUserTextForTitle(params.userContent) ?? '').slice(
+      0,
+      TITLE_SNIPPET_MAX_CHARS,
+    )
+    const redactedUserSnippet = this.redactor.redactString(rawUserSnippet)
+    const redactedAssistantSnippet = this.redactor.redactString(
+      params.assistantText.trim().slice(0, TITLE_SNIPPET_MAX_CHARS),
+    )
+    const completion = await this.serviceCtx.llm.complete({
+      modelId: params.modelId,
+      system: [TITLE_SUMMARY_SYSTEM_PROMPT],
+      messages: [
+        {
+          role: LlmMessageRole.USER,
+          content: [
+            {
+              type: ContentBlockType.TEXT,
+              text: formatAutoTitleSummaryPrompt(redactedUserSnippet, redactedAssistantSnippet),
+            },
+          ],
+        },
+      ],
+      maxOutputTokens: TITLE_SUMMARY_MAX_OUTPUT_TOKENS,
+      temperature: TITLE_SUMMARY_TEMPERATURE,
+      reasoningEffort: LlmReasoningEffort.OFF,
+      signal,
+    })
+    const rawSummary = joinTextContentBlocks(completion.content)
+    const cleanSummary = sanitizeSessionTitle(
+      this.redactor.redactString(rawSummary),
+      MAX_AUTO_SUMMARY_TITLE_CHARS,
+      { shouldAppendEllipsis: false },
+    )
+    if (cleanSummary === null || cleanSummary.length < MIN_AUTO_SUMMARY_TITLE_CHARS) {
+      return null
+    }
+    return cleanSummary
+  }
+
+  private async runAutoTitleSummary(
+    runtime: ActiveAgentRuntime,
+    params: {
+      readonly sessionId: string
+      readonly turnId: string
+      readonly modelId: string
+      readonly seedTitle: string
+      readonly userContent: readonly ContentBlock[]
+      readonly assistantText: string
+    },
+  ): Promise<void> {
+    const summaryTimeout = createUnrefTimeoutSignal(
+      this.rehydrationAbortController.signal,
+      TITLE_SUMMARY_TIMEOUT_MS,
+      TITLE_SUMMARY_TIMEOUT_ERROR_MESSAGE,
+    )
+    try {
+      const cleanSummary = await this.requestAutoTitleSummaryText(params, summaryTimeout.signal)
+      if (cleanSummary === null || !this.canApplyAutoSummaryTitle(runtime, params.sessionId)) {
+        return
+      }
+      const currentTitle = await runtime.appender.resolveSingleSessionTitle(params.sessionId)
+      if (
+        currentTitle !== params.seedTitle ||
+        !this.canApplyAutoSummaryTitle(runtime, params.sessionId)
+      ) {
+        return
+      }
+      await this.appendSessionTitleUpdatedEvent(runtime.appender, {
+        sessionId: params.sessionId,
+        turnId: params.turnId,
+        stepId: null,
+        title: cleanSummary,
+        source: SessionTitleUpdateSource.AUTO_SUMMARY,
+      })
+    } catch {
+      // Keep the deterministic seed title intact when offline or mock providers fail.
+    } finally {
+      summaryTimeout.dispose()
+    }
   }
 
   private bindIdentityMergeHook(): Disposable {
@@ -2213,6 +2573,13 @@ export class AgentService extends Service implements AgentServiceApi {
       flags,
     )
     const effectiveModelId = this.resolveEffectiveModelId(input.modelId, fetchedSession.modelId)
+    const seedTurnId = generateUuidV7(this.now())
+    await this.seedInitialSessionTitle(
+      runtime.appender,
+      fetchedSession.id,
+      input.content,
+      seedTurnId,
+    )
 
     const normalizedInput: AdmittedTurnInput = {
       ...input,
@@ -2243,7 +2610,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const session = await this.persistSessionModelIfChanged(fetchedSession, effectiveModelId)
     return this.launchTurn({
       session,
-      turnId: generateUuidV7(this.now()),
+      turnId: seedTurnId,
       content: normalizedInput.content,
       principal: normalizedInput.principal,
       modelId: effectiveModelId,
@@ -2526,6 +2893,15 @@ export class AgentService extends Service implements AgentServiceApi {
     void machine.run().then(async (outcome) => {
       this.activeTurnsBySession.delete(params.session.id)
       this.activeTurnsById.delete(params.turnId)
+      if (outcome.finalPhase === TurnPhase.COMPLETED) {
+        this.maybeScheduleAutoTitleSummary({
+          sessionId: params.session.id,
+          turnId: params.turnId,
+          modelId: params.modelId,
+          userContent: params.content,
+          assistantText: outcome.finalText,
+        })
+      }
       if (this.activeTurnsBySession.size === 0 && this.attachedMcpProvider !== null) {
         await this.attachedMcpProvider.notifyTurnBoundary().catch(() => {})
       }
@@ -2966,7 +3342,7 @@ export class AgentService extends Service implements AgentServiceApi {
           }),
         ]),
       })
-      return redactToolExecutionResult(rawFailure, this.options.redactor ?? createSecretRedactor())
+      return redactToolExecutionResult(rawFailure, this.redactor)
     }
   }
 

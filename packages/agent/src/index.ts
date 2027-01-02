@@ -420,6 +420,8 @@ export {
   type SessionJsonlMetaHeader,
   type SessionModeChangedPayload,
   type SessionModeChangeSource,
+  type SessionTitleUpdatedPayload,
+  SessionTitleUpdateSource,
   type SessionTokenUsageTotals,
   type SpillLocator,
   type ToolCallPayload,
@@ -647,6 +649,19 @@ export {
   WindowsGuardSandboxBackend,
   type WindowsGuardSandboxOptions,
 } from './tools/sandbox/index.ts'
+export {
+  createSessionSetTitleTool,
+  extractUserTextForTitle,
+  MAX_SEED_TITLE_CHARS,
+  MAX_SESSION_TITLE_CHARS,
+  type SanitizeSessionTitleOptions,
+  SESSION_SET_TITLE_TOOL_NAME,
+  SESSION_TITLE_UPDATED_METADATA_KIND,
+  type SessionSetTitleDeps,
+  type SessionSetTitleInput,
+  SessionSetTitleInputSchema,
+  sanitizeSessionTitle,
+} from './tools/session-title-tool.ts'
 export {
   createToolSearch,
   DEFAULT_CATALOG_SUMMARY_MAX_CHARS,

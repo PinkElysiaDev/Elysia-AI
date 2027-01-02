@@ -53,6 +53,7 @@ export const AgentEventType = {
   SKILL_LOADED: 'skill.loaded',
   RECOVERY_APPLIED: 'recovery.applied',
   SESSION_MODE_CHANGED: 'session.mode_changed',
+  SESSION_TITLE_UPDATED: 'session.title_updated',
   PLAN_SUBMITTED: 'plan.submitted',
   PLAN_RESOLVED: 'plan.resolved',
   TURN_COMPLETED: 'turn.completed',
@@ -133,6 +134,7 @@ export interface AgentSessionRecord {
   readonly ownerUserId: string | null
   readonly parentSessionId: string | null
   readonly modelId: string
+  readonly title?: string | null
   readonly status: AgentSessionStatus
   readonly lastSeq: number
   readonly tokenUsage: SessionTokenUsageTotals
@@ -153,6 +155,7 @@ export interface CreateSessionInput {
   readonly ownerUserId?: string | null
   readonly parentSessionId?: string | null
   readonly modelId: string
+  readonly title?: string | null
   readonly createdAt?: number
 }
 
@@ -281,6 +284,28 @@ export interface SessionModeChangedPayload {
 }
 
 /**
+ * Origin of a persisted session title update recorded in `session.title_updated` events.
+ */
+export const SessionTitleUpdateSource = {
+  INITIAL: 'initial',
+  AUTO_SUMMARY: 'auto_summary',
+  AGENT: 'agent',
+  BACKFILL: 'backfill',
+} as const
+
+/** Union of valid {@link SessionTitleUpdateSource} string values. */
+export type SessionTitleUpdateSource =
+  (typeof SessionTitleUpdateSource)[keyof typeof SessionTitleUpdateSource]
+
+/**
+ * Payload schema for `session.title_updated` events (`surface = 'ephemeral'`).
+ */
+export interface SessionTitleUpdatedPayload {
+  readonly title: string
+  readonly source: SessionTitleUpdateSource
+}
+
+/**
  * Payload schema for `plan.submitted` events (`surface = 'append'`).
  */
 export interface PlanSubmittedPayload {
@@ -365,6 +390,7 @@ export interface SessionJsonlMetaHeader {
   readonly ownerUserId: string | null
   readonly parentSessionId: string | null
   readonly modelId: string
+  readonly title?: string | null
   readonly status: AgentSessionStatus
   readonly lastSeq: number
   readonly tokenUsage: SessionTokenUsageTotals

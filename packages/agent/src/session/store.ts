@@ -16,6 +16,7 @@ import {
   type Context,
   ElysiaError,
   ErrorDomain,
+  isPlainRecord,
   type PageQuery,
   type PageResult,
 } from '@elysia-ai/kernel'
@@ -25,7 +26,7 @@ import type { TokenUsageBuckets } from '../llm/types.ts'
 import {
   AGENT_EVENT_APPENDED_EVENT,
   type AgentEventRecord,
-  type AgentEventType,
+  AgentEventType,
   type AgentSessionRecord,
   type AppendEventInput,
   type CreateSessionInput,
@@ -474,12 +475,41 @@ function mapSessionRow(row: {
     ownerUserId: row.owner_user_id,
     parentSessionId: row.parent_session_id,
     modelId: row.model_id,
+    title: null,
     status: row.status,
     lastSeq: row.last_seq,
     tokenUsage: parseTokenUsageJson(row.token_usage_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   })
+}
+
+function normalizeNonEmptyTitle(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function deduplicateNonEmptySessionIds(sessionIds: readonly string[]): string[] {
+  const uniqueIds: string[] = []
+  const seenIds = new Set<string>()
+  for (const rawId of sessionIds) {
+    const trimmed = rawId.trim()
+    if (trimmed.length === 0 || seenIds.has(trimmed)) continue
+    seenIds.add(trimmed)
+    uniqueIds.push(trimmed)
+  }
+  return uniqueIds
+}
+
+function extractStoredEventTitle(payloadJson: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson)
+    if (!isPlainRecord(parsed)) return null
+    return normalizeNonEmptyTitle(parsed.title)
+  } catch {
+    return null
+  }
 }
 
 function mapEventRow(row: {
@@ -597,6 +627,7 @@ function buildInitialSessionRecord(
     ownerUserId: input.ownerUserId ?? null,
     parentSessionId: input.parentSessionId ?? null,
     modelId: input.modelId,
+    title: input.title ?? null,
     status: AgentSessionStatus.IDLE,
     lastSeq: 0,
     tokenUsage: EMPTY_SESSION_TOKEN_USAGE,
@@ -621,6 +652,7 @@ function buildJsonlMetaHeader(
     ownerUserId: session.ownerUserId,
     parentSessionId: session.parentSessionId,
     modelId: session.modelId,
+    title: session.title,
     status: session.status,
     lastSeq: session.lastSeq,
     tokenUsage: session.tokenUsage,
@@ -646,6 +678,7 @@ export class EventAppender {
   readonly #now: () => number
   readonly #sessionMutexes = new Map<string, SessionMutexEntry>()
   readonly #inFlightWrites = new Set<Promise<unknown>>()
+  readonly #resolvedTitleCache = new Map<string, string | null>()
   #isClosed = false
 
   /**
@@ -770,6 +803,54 @@ export class EventAppender {
   }
 
   /**
+   * Resolve authoritative session titles from `session.title_updated` events ordered ascending
+   * by `seq` (latest wins), with optional legacy fallback derived from the earliest `user.message`.
+   *
+   * @param sessionIds - Session IDs to resolve (deduplicated; blanks skipped).
+   * @param deriveLegacyTitle - Optional pure callback deriving a title for legacy sessions without `session.title_updated`.
+   * @returns Map containing every requested session ID with a non-empty resolved title.
+   */
+  async resolveSessionTitles(
+    sessionIds: readonly string[],
+    deriveLegacyTitle?: (firstUserEvent: AgentEventRecord) => string | null,
+  ): Promise<ReadonlyMap<string, string>> {
+    const uniqueIds = deduplicateNonEmptySessionIds(sessionIds)
+    if (uniqueIds.length === 0) {
+      return new Map()
+    }
+
+    const uncachedIds = uniqueIds.filter((id) => !this.#resolvedTitleCache.has(id))
+    if (uncachedIds.length > 0) {
+      await this.#loadAndCacheSessionTitles(uncachedIds, deriveLegacyTitle)
+    }
+
+    const resolved = new Map<string, string>()
+    for (const sessionId of uniqueIds) {
+      const cached = this.#resolvedTitleCache.get(sessionId)
+      if (typeof cached === 'string') {
+        resolved.set(sessionId, cached)
+      }
+    }
+    return resolved
+  }
+
+  /**
+   * Resolve the authoritative title for a single session from `session.title_updated` events,
+   * optionally falling back to deriving a legacy title from the earliest `user.message`.
+   *
+   * @param sessionId - Target session identifier.
+   * @param deriveLegacyTitle - Optional pure callback deriving a legacy title.
+   * @returns Non-empty title string, or `null` when untitled.
+   */
+  async resolveSingleSessionTitle(
+    sessionId: string,
+    deriveLegacyTitle?: (firstUserEvent: AgentEventRecord) => string | null,
+  ): Promise<string | null> {
+    const titles = await this.resolveSessionTitles([sessionId], deriveLegacyTitle)
+    return titles.get(sessionId) ?? null
+  }
+
+  /**
    * Mark a session as `archived` without overwriting `updated_at`.
    *
    * @param sessionId - Target session identifier.
@@ -813,6 +894,7 @@ export class EventAppender {
           throw this.#createSessionNotFoundError(sessionId)
         }
       })
+      this.#resolvedTitleCache.delete(sessionId)
     })
   }
 
@@ -896,6 +978,7 @@ export class EventAppender {
       return this.#commitDraftBatch(sessionId, drafts, options?.nextSessionStatus, nowMs)
     })
 
+    this.#updateTitleCacheFromCommittedEvents(committedRecords)
     for (const record of committedRecords) {
       this.#emitAppendedEvent(record)
     }
@@ -1144,6 +1227,86 @@ export class EventAppender {
     this.#isClosed = true
     while (this.#inFlightWrites.size > 0) {
       await Promise.allSettled([...this.#inFlightWrites])
+    }
+  }
+
+  async #loadAndCacheSessionTitles(
+    uncachedIds: readonly string[],
+    deriveLegacyTitle: ((firstUserEvent: AgentEventRecord) => string | null) | undefined,
+  ): Promise<void> {
+    const titleRows = await this.#db.kysely
+      .selectFrom('agent_events')
+      .select(['session_id', 'payload_json'])
+      .where('session_id', 'in', [...uncachedIds])
+      .where('type', '=', AgentEventType.SESSION_TITLE_UPDATED)
+      .orderBy('seq', 'asc')
+      .execute()
+
+    const latestTitleBySession = new Map<string, string>()
+    for (const row of titleRows) {
+      const title = extractStoredEventTitle(row.payload_json)
+      if (title !== null) {
+        latestTitleBySession.set(row.session_id, title)
+      }
+    }
+
+    const stillMissingIds: string[] = []
+    for (const sessionId of uncachedIds) {
+      const foundTitle = latestTitleBySession.get(sessionId)
+      if (foundTitle !== undefined) {
+        this.#resolvedTitleCache.set(sessionId, foundTitle)
+      } else {
+        stillMissingIds.push(sessionId)
+      }
+    }
+
+    if (stillMissingIds.length === 0 || deriveLegacyTitle === undefined) {
+      return
+    }
+    await this.#loadAndCacheLegacySessionTitles(stillMissingIds, deriveLegacyTitle)
+  }
+
+  async #loadAndCacheLegacySessionTitles(
+    missingIds: readonly string[],
+    deriveLegacyTitle: (firstUserEvent: AgentEventRecord) => string | null,
+  ): Promise<void> {
+    const userRows = await this.#db.kysely
+      .selectFrom('agent_events')
+      .selectAll()
+      .where('session_id', 'in', [...missingIds])
+      .where('type', '=', AgentEventType.USER_MESSAGE)
+      .orderBy('seq', 'asc')
+      .execute()
+
+    const firstUserRowBySession = new Map<string, (typeof userRows)[number]>()
+    for (const row of userRows) {
+      if (!firstUserRowBySession.has(row.session_id)) {
+        firstUserRowBySession.set(row.session_id, row)
+      }
+    }
+
+    for (const sessionId of missingIds) {
+      const firstRow = firstUserRowBySession.get(sessionId)
+      const derived = firstRow ? deriveLegacyTitle(mapEventRow(firstRow)) : null
+      this.#resolvedTitleCache.set(sessionId, normalizeNonEmptyTitle(derived))
+    }
+  }
+
+  #updateTitleCacheFromCommittedEvents(events: readonly AgentEventRecord[]): void {
+    for (const record of events) {
+      if (record.type === AgentEventType.SESSION_TITLE_UPDATED) {
+        const title = normalizeNonEmptyTitle(record.payload.title)
+        if (title !== null) {
+          this.#resolvedTitleCache.set(record.sessionId, title)
+        } else {
+          this.#resolvedTitleCache.delete(record.sessionId)
+        }
+      } else if (
+        record.type === AgentEventType.USER_MESSAGE &&
+        this.#resolvedTitleCache.get(record.sessionId) === null
+      ) {
+        this.#resolvedTitleCache.delete(record.sessionId)
+      }
     }
   }
 
