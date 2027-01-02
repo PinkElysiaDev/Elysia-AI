@@ -466,6 +466,7 @@ export interface ControlPlaneAgentSessionSummary {
   readonly threadId: string | null
   readonly ownerUserId: string | null
   readonly modelId: string
+  readonly title?: string | null
   readonly status: string
   readonly lastSeq: number
   readonly tokenUsage?: ControlPlaneTokenUsage

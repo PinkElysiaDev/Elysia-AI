@@ -19,6 +19,7 @@ import {
   type ControlPlaneAgentEventItem,
   type ControlPlaneAgentMemoryItem,
   type ControlPlaneAgentProfileItem,
+  type ControlPlaneAgentSessionSummary,
   type ControlPlaneApprovalItem,
   type ControlPlaneApprovalMode,
   type ControlPlaneExecutionMode,
@@ -43,12 +44,12 @@ import {
   ApprovalItemOutputSchema,
   type BuiltinRpcRegistrationDeps,
   MIN_NON_EMPTY_LENGTH,
-  mapAgentSessionDbRow,
   mapAgentSessionSummary,
   parseOffsetCursor,
   runWithDbUnavailableTranslation,
 } from './shared.ts'
 
+const PAGINATION_LOOKAHEAD = 1
 const DEFAULT_APPROVALS_LIMIT = 50
 const MAX_APPROVALS_LIMIT = 200
 const DEFAULT_SESSIONS_LIMIT = 50
@@ -628,9 +629,9 @@ interface OptionalAgentServiceLike {
     readonly modelId?: string
     readonly systemSections?: readonly string[]
     readonly filterContext?: Readonly<Record<string, unknown>>
-    readonly signal?: AbortSignal
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
   getSession?(sessionId: string): Promise<Readonly<Record<string, unknown>> | null>
+  resolveSessionTitles?(sessionIds: readonly string[]): Promise<ReadonlyMap<string, string>>
   forkSession?(
     sourceSessionId: string,
     input: {
@@ -677,7 +678,6 @@ interface OptionalAgentServiceLike {
     readonly executionMode?: ControlPlaneExecutionMode
     readonly workingDirectory?: string
     readonly filterContext?: Readonly<Record<string, unknown>>
-    readonly signal?: AbortSignal
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
   getThread(
     sessionId: string,
@@ -1206,6 +1206,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
         resolvedUserId,
         tuning.modelId,
       )
+      rpcCtx.signal.throwIfAborted()
       const turnHandle = await agent.submitTurn({
         sessionId,
         content,
@@ -1213,7 +1214,6 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
         profileId,
         ...tuning,
         filterContext: buildWebuiFilterContext(resolvedUserId, rpcCtx.principal.role),
-        signal: rpcCtx.signal,
       })
       return {
         sessionId: turnHandle.sessionId,
@@ -1246,7 +1246,7 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
         throw createAgentSessionNotFoundError(input.sessionId)
       }
       return {
-        session: mapAgentSessionSummary(thread.session),
+        session: mapAndRedactAgentSessionSummary(thread.session, deps.redactor),
         events: thread.events.map((eventRecord) =>
           redactAgentEventRecord(eventRecord, deps.redactor),
         ),
@@ -1255,6 +1255,32 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
       }
     },
   })
+}
+
+function mapAndRedactAgentSessionSummary(
+  record: Readonly<Record<string, unknown>>,
+  redactor: SecretRedactor,
+  titleOverride?: string,
+): ControlPlaneAgentSessionSummary {
+  const summary = mapAgentSessionSummary(record)
+  const effectiveTitle = titleOverride ?? summary.title
+  if (typeof effectiveTitle !== 'string') {
+    return summary
+  }
+  return {
+    ...summary,
+    title: redactor.redactString(effectiveTitle),
+  }
+}
+
+async function resolveSessionTitlesForRows(
+  ctx: Context,
+  rows: readonly Readonly<Record<string, unknown>>[],
+): Promise<ReadonlyMap<string, string> | undefined> {
+  if (rows.length === 0) return undefined
+  const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, AGENT_SERVICE_KEY)
+  if (typeof agent?.resolveSessionTitles !== 'function') return undefined
+  return agent.resolveSessionTitles(rows.map((row) => String(row.id ?? '')))
 }
 
 function redactAgentEventRecord(
@@ -1320,15 +1346,22 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
         if (input.channelId !== undefined) {
           builder = builder.where('channel_id', '=', input.channelId)
         }
-        builder = builder.orderBy('updated_at', 'desc').limit(input.limit + 1)
+        builder = builder.orderBy('updated_at', 'desc').limit(input.limit + PAGINATION_LOOKAHEAD)
         const rows =
           typeof builder.offset === 'function'
             ? await builder.offset(offset).execute()
             : await builder.execute()
         const hasMore = rows.length > input.limit
         const pageRows = hasMore ? rows.slice(0, input.limit) : rows
+        const resolvedTitles = await resolveSessionTitlesForRows(deps.ctx, pageRows)
         return {
-          items: pageRows.map(mapAgentSessionDbRow),
+          items: pageRows.map((row) =>
+            mapAndRedactAgentSessionSummary(
+              row,
+              deps.redactor,
+              resolvedTitles?.get(String(row.id ?? '')),
+            ),
+          ),
           nextCursor: hasMore ? String(offset + pageRows.length) : null,
         }
       }, 'Agent session listing unavailable')
@@ -1494,6 +1527,7 @@ function registerAgentExecutePlanRpc(deps: BuiltinRpcRegistrationDeps): Disposab
       const profileId = resolveSubmitProfileId(agent, undefined, assistantBaseline)
       const resolvedTuning = buildOptionalSubmitTurnTuning(input, assistantBaseline, profileId)
       const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
+      rpcCtx.signal.throwIfAborted()
       const turnHandle = await agent.executePlan({
         sessionId: input.sessionId,
         planId: input.planId,
@@ -1504,7 +1538,6 @@ function registerAgentExecutePlanRpc(deps: BuiltinRpcRegistrationDeps): Disposab
           ? { systemSections: resolvedTuning.systemSections }
           : {}),
         filterContext: buildWebuiFilterContext(resolvedUserId, rpcCtx.principal.role),
-        signal: rpcCtx.signal,
       })
       return {
         sessionId: turnHandle.sessionId,
@@ -1548,7 +1581,9 @@ function registerAgentForkSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposab
         ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
         ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
       })
-      return { session: mapAgentSessionSummary(forked) }
+      return {
+        session: mapAndRedactAgentSessionSummary(forked, deps.redactor),
+      }
     },
   })
 }
