@@ -34,6 +34,14 @@ const E2E_MOCK_MODEL_ID = 'e2e/mock-stream-model'
 const E2E_MODEL_CONTEXT_WINDOW = 32_000
 const E2E_MODEL_MAX_OUTPUT_TOKENS = 1_024
 const E2E_APPROVAL_TOOL_NAME = 'e2e.deploy_release'
+const FIRST_TURN_STEP_CALL_INDEX = 1
+const SECOND_TURN_STEP_CALL_INDEX = 2
+const E2E_DEPLOY_REPLY_PREFIX = '部署 '
+const E2E_DEPLOY_REPLY_SUFFIX = 'v2.4.0 已通过审批并完成！'
+const E2E_DEPLOY_REPLY_TEXT = `${E2E_DEPLOY_REPLY_PREFIX}${E2E_DEPLOY_REPLY_SUFFIX}`
+const E2E_AUTO_SUMMARY_TITLE = 'v2.4.0 发布审批部署'
+const CONVERSATION_VIEWPORT_TEST_ID = 'agent-conversation-scroll-viewport'
+const ADMIN_SESSION_ROW_SELECTOR = 'button[title^="webui:cfg_admin_token:"]'
 const STREAM_DELTA_PAUSE_MS = 120
 const STUDIO_SELECT_PORTAL_SELECTOR = '[data-studio-select-portal]'
 const SILENT_LOG_DESTINATION = {
@@ -218,6 +226,21 @@ async function assertMiddleInputKeepsFocusWhileTyping(page: Page): Promise<strin
   return expectedValue
 }
 
+async function* streamTextMessage(
+  chunks: readonly string[],
+  pauseMs = 0,
+): AsyncIterable<LlmStreamChunk> {
+  yield { type: 'block_start', index: 0, blockType: 'text' }
+  for (const [index, text] of chunks.entries()) {
+    if (index > 0 && pauseMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, pauseMs))
+    }
+    yield { type: 'text_delta', index: 0, text }
+  }
+  yield { type: 'block_stop', index: 0 }
+  yield { type: 'message_stop', finishReason: FinishReason.STOP }
+}
+
 function registerScriptedApprovalScenario(
   runtime: WorkerRuntimeHandle,
   executedReleases: string[],
@@ -243,7 +266,7 @@ function registerScriptedApprovalScenario(
     ],
     stream: async function* (): AsyncIterable<LlmStreamChunk> {
       llmCallIndex += 1
-      if (llmCallIndex === 1) {
+      if (llmCallIndex === FIRST_TURN_STEP_CALL_INDEX) {
         yield { type: 'block_start', index: 0, blockType: 'thinking' }
         yield { type: 'thinking_delta', index: 0, thinking: '正在检查发布版本并申请审批…' }
         await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
@@ -264,12 +287,15 @@ function registerScriptedApprovalScenario(
         yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
         return
       }
-      yield { type: 'block_start', index: 0, blockType: 'text' }
-      yield { type: 'text_delta', index: 0, text: '部署 ' }
-      await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
-      yield { type: 'text_delta', index: 0, text: 'v2.4.0 已通过审批并完成！' }
-      yield { type: 'block_stop', index: 0 }
-      yield { type: 'message_stop', finishReason: FinishReason.STOP }
+      if (llmCallIndex === SECOND_TURN_STEP_CALL_INDEX) {
+        yield* streamTextMessage(
+          [E2E_DEPLOY_REPLY_PREFIX, E2E_DEPLOY_REPLY_SUFFIX],
+          STREAM_DELTA_PAUSE_MS,
+        )
+        return
+      }
+      // Subsequent call is background post-turn auto-title summary; return a distinct title.
+      yield* streamTextMessage([E2E_AUTO_SUMMARY_TITLE])
     },
   })
 
@@ -459,9 +485,12 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await approvalCard.getByRole('button', { name: '批准' }).click()
 
     // Tool executes and final streaming response renders in timeline
-    await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
+    const conversationViewport = page.getByTestId(CONVERSATION_VIEWPORT_TEST_ID)
+    const sessionRow = page.locator(ADMIN_SESSION_ROW_SELECTOR).first()
+    await expect(conversationViewport.getByText(E2E_DEPLOY_REPLY_TEXT)).toBeVisible()
     expect(executedReleases).toEqual(['v2.4.0'])
     await expect(page.getByText(/^待审批 /)).toHaveCount(0)
+    await expect(sessionRow).toContainText(E2E_AUTO_SUMMARY_TITLE)
 
     // Reload and verify persisted assistant message remains visible in session thread
     await page.reload({ waitUntil: 'domcontentloaded' })
@@ -474,8 +503,9 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     if ((await historyToggle.getAttribute('aria-pressed')) === 'false') {
       await historyToggle.click()
     }
-    await page.locator('button[title^="webui:cfg_admin_token:"]').first().click()
-    await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
+    await expect(sessionRow).toContainText(E2E_AUTO_SUMMARY_TITLE)
+    await sessionRow.click()
+    await expect(conversationViewport.getByText(E2E_DEPLOY_REPLY_TEXT)).toBeVisible()
   })
 
   test('E2E-04B: hides MemoryPage navigation cleanly when @elysia-ai/plugin-memory is not mounted in Core', async ({
