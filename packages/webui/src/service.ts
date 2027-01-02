@@ -111,6 +111,10 @@ const DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 const AUTH_BODY_MAX_BYTES = 16 * 1024
 const DECIMAL_RADIX = 10
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
+const RPC_TIMEOUT_ERROR_MESSAGE = 'The operation was aborted due to timeout'
+const RPC_TIMEOUT_ERROR_NAME = 'TimeoutError'
+const RPC_MANIFEST_API_VERSION = 1 as const
+const DEFAULT_NAV_PAGE_ORDER = 100
 const SHUTDOWN_NOTICE_FLUSH_WAIT_MS = 30
 const DEFAULT_CLIENT_BUILD_HASH = 'dev-local'
 const WEBUI_CLIENT_PACKAGE_NAME = '@elysia-ai/webui-client'
@@ -715,6 +719,23 @@ function createPayloadTooLargeError(maxBytes: number) {
   })
 }
 
+function createUnrefTimeoutSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+): { readonly signal: AbortSignal; readonly dispose: () => void } {
+  const timeoutController = new AbortController()
+  const timeoutHandle = setTimeout(() => {
+    timeoutController.abort(new DOMException(RPC_TIMEOUT_ERROR_MESSAGE, RPC_TIMEOUT_ERROR_NAME))
+  }, timeoutMs)
+  timeoutHandle.unref?.()
+  return {
+    signal: AbortSignal.any([parentSignal, timeoutController.signal]),
+    dispose: () => {
+      clearTimeout(timeoutHandle)
+    },
+  }
+}
+
 function waitForFlushWindow(waitMs: number, signal?: AbortSignal): Promise<void> {
   if (waitMs <= 0 || signal?.aborted) return Promise.resolve()
   return new Promise<void>((resolve) => {
@@ -1228,12 +1249,13 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     }
 
     const sortedNavPages = [...this.navPages.values()].sort((left, right) => {
-      const orderDiff = (left.order ?? 100) - (right.order ?? 100)
+      const orderDiff =
+        (left.order ?? DEFAULT_NAV_PAGE_ORDER) - (right.order ?? DEFAULT_NAV_PAGE_ORDER)
       return orderDiff !== 0 ? orderDiff : left.title.localeCompare(right.title)
     })
 
     return {
-      apiVersion: 1,
+      apiVersion: RPC_MANIFEST_API_VERSION,
       serverEpoch: this.epochId,
       clientBuildHash: this.currentClientBuildHash,
       principalRole: role,
@@ -1629,16 +1651,21 @@ export class WebuiServiceImpl extends Service implements WebuiService {
 
       this.authManager.assertAuthorized(principal, spec.access)
       const rawBody = await this.parseJsonBodyWithLimit(c)
-      const redactedResult = await this.executeValidatedRpc(spec, rpcMethodKey, rawBody, {
-        principal,
-        requestId,
-        signal: AbortSignal.any([
-          c.req.raw.signal,
-          AbortSignal.timeout(this.options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS),
-        ]),
-        remoteIp: networkCtx.remoteIp,
-      })
-      return c.json({ ok: true, requestId, result: redactedResult }, WebuiHttpStatus.OK)
+      const rpcTimeout = createUnrefTimeoutSignal(
+        c.req.raw.signal,
+        this.options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS,
+      )
+      try {
+        const redactedResult = await this.executeValidatedRpc(spec, rpcMethodKey, rawBody, {
+          principal,
+          requestId,
+          signal: rpcTimeout.signal,
+          remoteIp: networkCtx.remoteIp,
+        })
+        return c.json({ ok: true, requestId, result: redactedResult }, WebuiHttpStatus.OK)
+      } finally {
+        rpcTimeout.dispose()
+      }
     } catch (error: unknown) {
       return this.buildErrorJsonResponse(c, error, requestId, rpcMethodKey)
     }
