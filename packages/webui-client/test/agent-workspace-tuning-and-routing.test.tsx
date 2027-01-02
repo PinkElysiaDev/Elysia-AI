@@ -79,6 +79,17 @@ const MENTION_MENU_TEST_ID = 'agent-composer-mention-menu'
 const SLASH_MENU_TEST_ID = 'agent-composer-slash-menu'
 const STREAMING_DRAFT_MULTI_TEST_ID = 'agent-streaming-draft-turn-multi'
 const PLAN_EXECUTED_LABEL = '✓ 已执行'
+const QUICK_REASONING_SELECT_LABEL = '快速切换思考深度'
+const EXPECTED_REASONING_OPTION_LABELS = ['默认', '关闭', '低', '中', '高'] as const
+const SECOND_SESSION_ID = 'sess-active-2'
+const SECOND_SESSION_CONVERSATION_KEY = 'webui:owner:second'
+const PERSISTED_TITLE_PRIMARY = '重构鉴权中间件'
+const PERSISTED_TITLE_SECONDARY = '排查审批超时问题'
+const LIVE_UPDATED_TITLE = '修复 RPC 超时透传'
+const LIVE_TITLE_TURN_ID = 'turn-title-live'
+const LIVE_TITLE_EVENT_SEQ = 20
+const LIVE_TITLE_TIME_OFFSET_MS = 500
+const FALLBACK_SESSION_TITLE = '新会话'
 
 const SAMPLE_TOOLS = [
   { name: 'read_file', description: '读取文件', riskLevel: 'low' },
@@ -249,11 +260,15 @@ function submitComposerText(text: string): void {
   fireEvent.click(screen.getByRole('button', { name: SEND_BUTTON_LABEL }))
 }
 
-function selectStudioOption(trigger: HTMLElement, optionNamePattern: RegExp): void {
+function openStudioSelectListbox(trigger: HTMLElement): HTMLElement {
   fireEvent.click(trigger)
   const listboxId = trigger.getAttribute('aria-controls')
   expect(listboxId).toBeTruthy()
-  const listbox = document.getElementById(listboxId as string) as HTMLElement
+  return document.getElementById(listboxId as string) as HTMLElement
+}
+
+function selectStudioOption(trigger: HTMLElement, optionNamePattern: RegExp): void {
+  const listbox = openStudioSelectListbox(trigger)
   fireEvent.click(within(listbox).getByRole('option', { name: optionNamePattern }))
 }
 
@@ -276,6 +291,17 @@ interface HarnessConfig {
   readonly approvals: readonly ControlPlaneApprovalItem[]
 }
 
+function filterMockSessions(
+  sessions: readonly ControlPlaneAgentSessionSummary[],
+  query: { readonly status?: string; readonly includeArchived?: boolean },
+): readonly ControlPlaneAgentSessionSummary[] {
+  if (query.status === 'archived') {
+    return sessions.filter((session) => session.status === 'archived')
+  }
+  if (query.includeArchived) return sessions
+  return sessions.filter((session) => session.status !== 'archived')
+}
+
 function dispatchMockQueryRpc(
   rpcKey: BuiltinRpcKey,
   config: HarnessConfig,
@@ -294,13 +320,7 @@ function dispatchMockQueryRpc(
   if (rpcKey === 'agent/listSkills') return { items: SAMPLE_SKILLS }
   if (rpcKey === 'agent/listSessions') {
     const query = (input ?? {}) as { readonly status?: string; readonly includeArchived?: boolean }
-    const filtered =
-      query.status === 'archived'
-        ? config.sessions.filter((session) => session.status === 'archived')
-        : query.includeArchived
-          ? config.sessions
-          : config.sessions.filter((session) => session.status !== 'archived')
-    return { items: filtered, nextCursor: null }
+    return { items: filterMockSessions(config.sessions, query), nextCursor: null }
   }
   if (rpcKey === 'agent/getThread') {
     const threadInput = (input ?? {}) as { readonly sessionId?: string }
@@ -968,46 +988,40 @@ function createCompanionAppRpcClient(
   } as unknown as ControlPlaneRpcClient
 }
 
+function applyArchiveSessionMutation(
+  rpcKey: BuiltinRpcKey,
+  input: unknown,
+  sessions: readonly ControlPlaneAgentSessionSummary[],
+): readonly ControlPlaneAgentSessionSummary[] {
+  if (rpcKey === 'agent/archiveSession') {
+    const { sessionId } = input as BuiltinRpcContractMap['agent/archiveSession']['input']
+    return sessions.map((item) => (item.id === sessionId ? { ...item, status: 'archived' } : item))
+  }
+  if (rpcKey === 'agent/unarchiveSession') {
+    const { sessionId } = input as BuiltinRpcContractMap['agent/unarchiveSession']['input']
+    return sessions.map((item) => (item.id === sessionId ? { ...item, status: 'idle' } : item))
+  }
+  if (rpcKey === 'agent/deleteSession') {
+    const { sessionId } = input as BuiltinRpcContractMap['agent/deleteSession']['input']
+    return sessions.filter((item) => item.id !== sessionId)
+  }
+  return sessions
+}
+
 function createStatefulArchiveRpcClient(
   initialSessions: readonly ControlPlaneAgentSessionSummary[],
   calls: RecordedCalls,
 ): ControlPlaneRpcClient {
-  let sessionList = [...initialSessions]
+  let sessionList: readonly ControlPlaneAgentSessionSummary[] = [...initialSessions]
   return {
     async call<K extends BuiltinRpcKey>(
       rpcKey: K,
       input: BuiltinRpcContractMap[K]['input'],
     ): Promise<BuiltinRpcContractMap[K]['output']> {
-      if (rpcKey === 'agent/archiveSession') {
-        const archiveInput = input as BuiltinRpcContractMap['agent/archiveSession']['input']
-        calls.archiveSession.push(archiveInput)
-        sessionList = sessionList.map((item) =>
-          item.id === archiveInput.sessionId ? { ...item, status: 'archived' } : item,
-        )
-        return {
-          sessionId: archiveInput.sessionId,
-          isArchived: true,
-        } as BuiltinRpcContractMap[K]['output']
-      }
-      if (rpcKey === 'agent/unarchiveSession') {
-        const unarchiveInput = input as BuiltinRpcContractMap['agent/unarchiveSession']['input']
-        calls.unarchiveSession.push(unarchiveInput)
-        sessionList = sessionList.map((item) =>
-          item.id === unarchiveInput.sessionId ? { ...item, status: 'idle' } : item,
-        )
-        return {
-          sessionId: unarchiveInput.sessionId,
-          isUnarchived: true,
-        } as BuiltinRpcContractMap[K]['output']
-      }
-      if (rpcKey === 'agent/deleteSession') {
-        const deleteInput = input as BuiltinRpcContractMap['agent/deleteSession']['input']
-        calls.deleteSession.push(deleteInput)
-        sessionList = sessionList.filter((item) => item.id !== deleteInput.sessionId)
-        return {
-          sessionId: deleteInput.sessionId,
-          isDeleted: true,
-        } as BuiltinRpcContractMap[K]['output']
+      const mutationResult = dispatchMockMutationRpc(rpcKey, input, calls)
+      if (mutationResult !== undefined) {
+        sessionList = applyArchiveSessionMutation(rpcKey, input, sessionList)
+        return mutationResult as BuiltinRpcContractMap[K]['output']
       }
       const queryResult = dispatchMockQueryRpc(
         rpcKey,
@@ -1378,5 +1392,67 @@ describe('AgentComposerDock seamless capsule & execution/approval modes', () => 
     expect(screen.getByTestId(COMPOSER_PLAN_TOGGLE_TEST_ID).getAttribute('aria-pressed')).toBe(
       'true',
     )
+  })
+})
+
+describe('AgentWorkspacePage quick reasoning labels & session rail title regressions', () => {
+  it('renders clean quick reasoning dropdown option labels without a 思考: prefix', async () => {
+    const { rpcClient } = createHarness({ defaultModel: MOYUU_HYDROGEN_MODEL })
+    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
+
+    const reasoningTrigger = await screen.findByLabelText(QUICK_REASONING_SELECT_LABEL)
+    const listbox = openStudioSelectListbox(reasoningTrigger)
+    const optionLabels = within(listbox)
+      .getAllByRole('option')
+      .map((option) => option.textContent?.trim())
+
+    expect(optionLabels).toEqual([...EXPECTED_REASONING_OPTION_LABELS])
+  })
+
+  it('displays persisted session titles immediately without selection and updates live on session.title_updated', async () => {
+    const titledSessions: readonly ControlPlaneAgentSessionSummary[] = [
+      {
+        ...SAMPLE_SESSION,
+        id: ACTIVE_SESSION_ID,
+        title: PERSISTED_TITLE_PRIMARY,
+      },
+      {
+        ...SAMPLE_SESSION,
+        id: SECOND_SESSION_ID,
+        conversationKey: SECOND_SESSION_CONVERSATION_KEY,
+        title: PERSISTED_TITLE_SECONDARY,
+      },
+    ]
+    const { rpcClient } = createHarness({
+      defaultModel: MOYUU_HYDROGEN_MODEL,
+      sessions: titledSessions,
+    })
+
+    renderWorkspace(<AgentWorkspacePage rpcClient={rpcClient} />)
+
+    ensureSessionHistoryRailOpen()
+    expect(await screen.findByText(PERSISTED_TITLE_PRIMARY)).toBeTruthy()
+    expect(await screen.findByText(PERSISTED_TITLE_SECONDARY)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: `归档会话 ${FALLBACK_SESSION_TITLE}` })).toBeNull()
+
+    act(() => {
+      useStudioStore.getState().appendAgentStreamBatch([
+        {
+          seq: LIVE_TITLE_EVENT_SEQ,
+          sessionId: ACTIVE_SESSION_ID,
+          turnId: LIVE_TITLE_TURN_ID,
+          type: 'session.title_updated',
+          payload: {
+            title: LIVE_UPDATED_TITLE,
+            source: 'agent',
+          },
+          timestamp: FIXED_TIME_MS + LIVE_TITLE_TIME_OFFSET_MS,
+        },
+      ])
+    })
+
+    expect(await screen.findByText(LIVE_UPDATED_TITLE)).toBeTruthy()
+    expect(screen.queryByText(PERSISTED_TITLE_PRIMARY)).toBeNull()
+    expect(screen.getByText(PERSISTED_TITLE_SECONDARY)).toBeTruthy()
   })
 })

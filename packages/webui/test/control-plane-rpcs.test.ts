@@ -75,6 +75,18 @@ const INITIAL_COMMENT = '// keep-this-top-comment: production baseline'
 const INLINE_COMMENT = '// keep-this-port-comment: default listener'
 const WEBUI_ASSISTANT_PROFILE_ID = 'webui:assistant'
 const SUPER_AGENT_PROFILE_ID = 'super-agent'
+const SHORT_RPC_TIMEOUT_MS = 60
+const BACKGROUND_APPROVAL_WAIT_MS = 150
+const HUNG_SYNC_RPC_WAIT_MS = 250
+const PRIMARY_SESSION_ID = 'ses_01'
+const SECONDARY_SESSION_ID = 'ses_02'
+const BG_SUBMIT_TURN_ID = 'trn_bg_submit'
+const BG_PLAN_TURN_ID = 'trn_bg_plan'
+const TIMEOUT_PLAN_ID = 'plan_timeout_check'
+const HUNG_SYNC_RPC_METHOD = 'testHungSyncRpc'
+const RESOLVED_TITLE_PRIMARY = '重构鉴权中间件'
+const RESOLVED_TITLE_SECONDARY = '排查审批超时问题'
+const RESOLVED_TITLE_SECRET_VALUE = `${RESOLVED_TITLE_PRIMARY} ${ADMIN_SECRET_VALUE}`
 
 function removeTempDir(dirPath: string): Promise<void> {
   return rm(dirPath, {
@@ -114,7 +126,6 @@ interface ControlPlaneTestHarness {
     payload: unknown,
     cookie?: string,
   ): Promise<RpcCallResult<T>>
-  cleanup(): Promise<void>
 }
 
 const activeCleanups: Array<() => Promise<void>> = []
@@ -143,14 +154,14 @@ class MockFilterService extends Service {
 
   async [Service.init](): Promise<void> {}
 
-  validate(raw: unknown) {
+  validate(rawFilter: unknown) {
     if (
-      typeof raw === 'object' &&
-      raw !== null &&
-      'op' in raw &&
-      (raw as { readonly op: unknown }).op === 'regex' &&
-      'pattern' in raw &&
-      (raw as { readonly pattern: unknown }).pattern === '(a+)+'
+      typeof rawFilter === 'object' &&
+      rawFilter !== null &&
+      'op' in rawFilter &&
+      (rawFilter as { readonly op: unknown }).op === 'regex' &&
+      'pattern' in rawFilter &&
+      (rawFilter as { readonly pattern: unknown }).pattern === '(a+)+'
     ) {
       return {
         valid: false,
@@ -1038,6 +1049,7 @@ function createHarnessRpcCaller(
 
 async function createControlPlaneHarness(options?: {
   readonly hasL2RestartHook?: boolean
+  readonly rpcTimeoutMs?: number
 }): Promise<ControlPlaneTestHarness> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   activeCleanups.push(() => removeTempDir(rootDir))
@@ -1075,6 +1087,7 @@ async function createControlPlaneHarness(options?: {
       isObserverAllowed: true,
       logBuffer: kernel.logBuffer,
       redactor: kernel.redactor,
+      ...(options?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
       ...(options?.hasL2RestartHook === true
         ? {
             onRequestL2Restart: async (reason: string) => {
@@ -1105,12 +1118,6 @@ async function createControlPlaneHarness(options?: {
     observerCookie,
     restartReasons,
     callRpc: createHarnessRpcCaller(baseUrl, ownerCookie),
-    cleanup: async (): Promise<void> => {
-      if (!kernel.isShuttingDown()) {
-        await kernel.shutdown({ reason: ShutdownReason.MANUAL })
-      }
-      await removeTempDir(rootDir)
-    },
   }
 }
 
@@ -1340,7 +1347,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(initialMasked.status).toBe(HTTP_OK)
 
     // 1. Nested object edit targeting parent path ['webui', 'auth'] with adminToken: '***' -> 400
-    const nestedObjAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+    const nestedObjectAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
       expectedRev: initialMasked.body.rev,
       summary: 'Nested object mask overwrite',
       edits: [
@@ -1350,10 +1357,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         },
       ],
     })
-    expect(nestedObjAttack.status).toBe(HTTP_BAD_REQUEST)
+    expect(nestedObjectAttack.status).toBe(HTTP_BAD_REQUEST)
 
     // 2. Nested array edit targeting ['entries'] with sensitive config.apiKey: '***' -> 400
-    const nestedArrAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+    const nestedArrayAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
       expectedRev: initialMasked.body.rev,
       summary: 'Nested array mask overwrite',
       edits: [
@@ -1370,7 +1377,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         },
       ],
     })
-    expect(nestedArrAttack.status).toBe(HTTP_BAD_REQUEST)
+    expect(nestedArrayAttack.status).toBe(HTTP_BAD_REQUEST)
 
     // 3. Nested MaskedSecretDescriptor object in edits -> 400
     const nestedDescriptorAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
@@ -2413,5 +2420,163 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(retryResponse.body.succeeded[0]?.id).toBe('recoverable-entry')
     expect(retryResponse.body.succeeded[0]?.status).toBe('active')
     expect(retryResponse.body.failed).toEqual([])
+  })
+})
+
+function waitForDelayOrAbort(
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<'completed' | 'aborted'> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve('aborted')
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve('completed')
+    }, delayMs)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve('aborted')
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+class RegressionAgentService extends Service {
+  static readonly provide = 'agent' as const
+  static readonly inject = ['config'] as const
+
+  readonly capturedSubmitInputs: Array<Readonly<Record<string, unknown>>> = []
+  readonly capturedExecutePlanInputs: Array<Readonly<Record<string, unknown>>> = []
+  readonly backgroundTurnResults: Promise<'completed' | 'aborted'>[] = []
+  readonly requestedTitleIds: string[][] = []
+
+  constructor(ctx: Context) {
+    super(ctx, RegressionAgentService.provide)
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  private recordBackgroundTurn(
+    capturedInputs: Array<Readonly<Record<string, unknown>>>,
+    input: Readonly<Record<string, unknown>>,
+    turnId: string,
+  ) {
+    capturedInputs.push(input)
+    const signal = input.signal instanceof AbortSignal ? input.signal : undefined
+    this.backgroundTurnResults.push(waitForDelayOrAbort(BACKGROUND_APPROVAL_WAIT_MS, signal))
+    return {
+      sessionId: String(input.sessionId ?? PRIMARY_SESSION_ID),
+      turnId,
+      queued: false,
+    }
+  }
+
+  async resolveSessionTitles(sessionIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    this.requestedTitleIds.push([...sessionIds])
+    return new Map<string, string>([
+      [PRIMARY_SESSION_ID, RESOLVED_TITLE_SECRET_VALUE],
+      [SECONDARY_SESSION_ID, RESOLVED_TITLE_SECONDARY],
+    ])
+  }
+
+  async submitTurn(input: Readonly<Record<string, unknown>>) {
+    return this.recordBackgroundTurn(this.capturedSubmitInputs, input, BG_SUBMIT_TURN_ID)
+  }
+
+  async executePlan(input: Readonly<Record<string, unknown>>) {
+    return this.recordBackgroundTurn(this.capturedExecutePlanInputs, input, BG_PLAN_TURN_ID)
+  }
+}
+
+async function mountRegressionAgent(kernel: KernelHandle): Promise<RegressionAgentService> {
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, RegressionAgentService))
+  return kernel.root.get('agent', true) as RegressionAgentService
+}
+
+describe('WebUI control-plane RPC regressions (timeout isolation & session title projection)', () => {
+  it('does not abort background submitTurn/executePlan approvals on short rpcTimeoutMs while still aborting hung sync RPCs', async () => {
+    const harness = await createControlPlaneHarness({ rpcTimeoutMs: SHORT_RPC_TIMEOUT_MS })
+    const agent = await mountRegressionAgent(harness.kernel)
+
+    const disposeHungRpc = harness.webui.registerRpc({
+      namespace: 'diagnostics',
+      method: HUNG_SYNC_RPC_METHOD,
+      summary: 'Simulate a synchronous RPC exceeding rpcTimeoutMs',
+      access: RpcAccessLevel.OBSERVER,
+      input: z.object({}).prefault({}),
+      output: z.object({ outcome: z.enum(['completed', 'aborted']) }),
+      handler: async (_input, rpcCtx) => {
+        const outcome = await waitForDelayOrAbort(HUNG_SYNC_RPC_WAIT_MS, rpcCtx.signal)
+        return { outcome }
+      },
+    })
+
+    try {
+      const submitResponse = await harness.callRpc<{
+        readonly sessionId: string
+        readonly turnId: string
+        readonly isQueued: boolean
+      }>('agent/submitMessage', {
+        sessionId: PRIMARY_SESSION_ID,
+        text: 'trigger long approval turn',
+      })
+      expect(submitResponse.status).toBe(HTTP_OK)
+      expect(submitResponse.body.turnId).toBe(BG_SUBMIT_TURN_ID)
+
+      const executePlanResponse = await harness.callRpc<{
+        readonly sessionId: string
+        readonly planId: string
+        readonly turnId: string
+        readonly isQueued: boolean
+      }>('agent/executePlan', {
+        sessionId: PRIMARY_SESSION_ID,
+        planId: TIMEOUT_PLAN_ID,
+      })
+      expect(executePlanResponse.status).toBe(HTTP_OK)
+      expect(executePlanResponse.body.turnId).toBe(BG_PLAN_TURN_ID)
+
+      expect(agent.capturedSubmitInputs).toHaveLength(1)
+      expect(agent.capturedExecutePlanInputs).toHaveLength(1)
+      expect(agent.capturedSubmitInputs[0]?.signal).toBeUndefined()
+      expect(agent.capturedExecutePlanInputs[0]?.signal).toBeUndefined()
+
+      // A synchronous RPC waiting beyond rpcTimeoutMs still receives an aborted signal.
+      const hungResponse = await harness.callRpc<{ readonly outcome: 'completed' | 'aborted' }>(
+        `diagnostics/${HUNG_SYNC_RPC_METHOD}`,
+        {},
+        harness.observerCookie,
+      )
+      expect(hungResponse.status).toBe(HTTP_OK)
+      expect(hungResponse.body.outcome).toBe('aborted')
+
+      // Background turns simulating a 150ms (> 2 * 60ms) approval wait complete without abort.
+      const backgroundOutcomes = await Promise.all(agent.backgroundTurnResults)
+      expect(backgroundOutcomes).toEqual(['completed', 'completed'])
+    } finally {
+      disposeHungRpc()
+    }
+  })
+
+  it('merges and redacts session titles from agent.resolveSessionTitles in agent/listSessions', async () => {
+    const harness = await createControlPlaneHarness()
+    await Promise.resolve(
+      harness.kernel.mountRootChild(RootChildGroup.DATABASE, MockReadOnlyDbService),
+    )
+    const agent = await mountRegressionAgent(harness.kernel)
+
+    const response = await harness.callRpc<{
+      readonly items: readonly { readonly id: string; readonly title: string | null }[]
+    }>('agent/listSessions', { includeArchived: true }, harness.observerCookie)
+
+    expect(response.status).toBe(HTTP_OK)
+    expect(agent.requestedTitleIds).toEqual([[PRIMARY_SESSION_ID, SECONDARY_SESSION_ID]])
+
+    const titlesById = new Map(response.body.items.map((item) => [item.id, item.title]))
+    expect(titlesById.get(PRIMARY_SESSION_ID)).toContain(RESOLVED_TITLE_PRIMARY)
+    expect(titlesById.get(PRIMARY_SESSION_ID)).not.toContain(ADMIN_SECRET_VALUE)
+    expect(titlesById.get(SECONDARY_SESSION_ID)).toBe(RESOLVED_TITLE_SECONDARY)
   })
 })
