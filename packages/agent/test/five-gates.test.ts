@@ -53,6 +53,7 @@ const CLEAN_EXIT_CODE = 0
 const WORKSPACE_ROOT = '/virtual/workspace'
 const SHORT_TOOL_TIMEOUT_MS = 40
 const SHORT_APPROVAL_TIMEOUT_MS = 40
+const LAGGING_CLOCK_OFFSET_MS = 2
 const MAX_ALLOWED_LIMIT = 100
 const REQUESTED_HIGH_LIMIT = 1000
 const EDITED_SAFE_LIMIT = 20
@@ -129,6 +130,7 @@ afterEach(async () => {
 async function createFiveGateHarness(options?: {
   readonly shouldAttachBroker?: boolean
   readonly approvalTimeoutMs?: number
+  readonly now?: () => number
   readonly pipelineOptions?: Partial<FiveGateToolPipelineOptions>
 }): Promise<FiveGateHarness> {
   const kernel = createKernel({
@@ -162,6 +164,7 @@ async function createFiveGateHarness(options?: {
     db,
     ctx: kernel.root,
     approvalTimeoutMs: options?.approvalTimeoutMs,
+    now: options?.now,
   })
   const pipeline = createFiveGateToolPipeline(kernel.root, registry, {
     workspaceRoot: WORKSPACE_ROOT,
@@ -244,6 +247,34 @@ function buildStubToolEntry(name: string) {
       content: [{ type: ContentBlockType.TEXT, text: `ok:${name}` }],
     }),
   }
+}
+
+function registerApprovalRequiredTool(
+  registry: FiveGateHarness['registry'],
+  options: {
+    readonly name: string
+    readonly description: string
+    readonly riskLevel: ToolRiskLevel
+    readonly outputText: string
+  },
+): () => number {
+  let executionCount = 0
+  registry.register({
+    name: options.name,
+    description: options.description,
+    inputSchema: z.object({}),
+    readOnly: false,
+    destructive: true,
+    concurrencySafe: false,
+    riskLevel: options.riskLevel,
+    requiredCapabilities: [],
+    needsApproval: ToolApprovalPolicy.ALWAYS,
+    execute: async () => {
+      executionCount += 1
+      return { ok: true, content: [{ type: ContentBlockType.TEXT, text: options.outputText }] }
+    },
+  })
+  return () => executionCount
 }
 
 describe('FiveGateToolPipeline (G1–G5 security invariants)', () => {
@@ -566,21 +597,11 @@ describe('FiveGateToolPipeline (G1–G5 security invariants)', () => {
 
   it('fails closed on missing broker, approval rejection, and approval timeout', async () => {
     const noBrokerHarness = await createFiveGateHarness({ shouldAttachBroker: false })
-    let noBrokerExecs = 0
-    noBrokerHarness.registry.register({
+    const getNoBrokerExecs = registerApprovalRequiredTool(noBrokerHarness.registry, {
       name: 'admin.wipe',
       description: 'Wipe cache',
-      inputSchema: z.object({}),
-      readOnly: false,
-      destructive: true,
-      concurrencySafe: false,
       riskLevel: ToolRiskLevel.CRITICAL,
-      requiredCapabilities: [],
-      needsApproval: ToolApprovalPolicy.ALWAYS,
-      execute: async () => {
-        noBrokerExecs += 1
-        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'wiped' }] }
-      },
+      outputText: 'wiped',
     })
     const noBrokerItem = await noBrokerHarness.pipeline.executeCall(
       { toolCallId: 'call_nobroker', toolName: 'admin.wipe', rawInput: {} },
@@ -588,26 +609,16 @@ describe('FiveGateToolPipeline (G1–G5 security invariants)', () => {
     )
     expect(noBrokerItem.result.ok).toBe(false)
     expect(noBrokerItem.result.errorCode).toBe(ToolErrorCode.APPROVAL_REQUIRED)
-    expect(noBrokerExecs).toBe(0)
+    expect(getNoBrokerExecs()).toBe(0)
 
     const timeoutHarness = await createFiveGateHarness({
       approvalTimeoutMs: SHORT_APPROVAL_TIMEOUT_MS,
     })
-    let timeoutExecs = 0
-    timeoutHarness.registry.register({
+    const getTimeoutExecs = registerApprovalRequiredTool(timeoutHarness.registry, {
       name: 'admin.restart',
       description: 'Restart worker',
-      inputSchema: z.object({}),
-      readOnly: false,
-      destructive: true,
-      concurrencySafe: false,
       riskLevel: ToolRiskLevel.HIGH,
-      requiredCapabilities: [],
-      needsApproval: ToolApprovalPolicy.ALWAYS,
-      execute: async () => {
-        timeoutExecs += 1
-        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'restarted' }] }
-      },
+      outputText: 'restarted',
     })
     const expiredItem = await timeoutHarness.pipeline.executeCall(
       { toolCallId: 'call_timeout_appr', toolName: 'admin.restart', rawInput: {} },
@@ -615,7 +626,43 @@ describe('FiveGateToolPipeline (G1–G5 security invariants)', () => {
     )
     expect(expiredItem.result.ok).toBe(false)
     expect(expiredItem.result.errorCode).toBe(SessionErrorCode.APPROVAL_TIMEOUT)
-    expect(timeoutExecs).toBe(0)
+    expect(getTimeoutExecs()).toBe(0)
+  })
+
+  it('re-arms the approval expiry timer when monotonic setTimeout wakes before expires_at', async () => {
+    // Deterministically simulate libuv monotonic setTimeout waking before Date.now() reaches expires_at.
+    let createdAtMs: number | null = null
+    let hasSimulatedEarlyWakeup = false
+    const laggingNow = (): number => {
+      const realNow = Date.now()
+      if (createdAtMs === null) {
+        createdAtMs = realNow
+        return realNow
+      }
+      if (!hasSimulatedEarlyWakeup && realNow >= createdAtMs + SHORT_APPROVAL_TIMEOUT_MS) {
+        hasSimulatedEarlyWakeup = true
+        return createdAtMs + SHORT_APPROVAL_TIMEOUT_MS - LAGGING_CLOCK_OFFSET_MS
+      }
+      return realNow
+    }
+    const laggingHarness = await createFiveGateHarness({
+      approvalTimeoutMs: SHORT_APPROVAL_TIMEOUT_MS,
+      now: laggingNow,
+    })
+    const getLaggingExecs = registerApprovalRequiredTool(laggingHarness.registry, {
+      name: 'admin.rearm',
+      description: 'Verify approval expiry timer re-arms on early wakeup',
+      riskLevel: ToolRiskLevel.HIGH,
+      outputText: 'rearmed',
+    })
+    const rearmedItem = await laggingHarness.pipeline.executeCall(
+      { toolCallId: 'call_timeout_rearm', toolName: 'admin.rearm', rawInput: {} },
+      buildStepOptions(laggingHarness.sessionId),
+    )
+    expect(hasSimulatedEarlyWakeup).toBe(true)
+    expect(rearmedItem.result.ok).toBe(false)
+    expect(rearmedItem.result.errorCode).toBe(SessionErrorCode.APPROVAL_TIMEOUT)
+    expect(getLaggingExecs()).toBe(0)
   })
 
   it('enforces unswallowable AbortSignal fuse, per-tool timeout, and optional G4 Spill callback', async () => {

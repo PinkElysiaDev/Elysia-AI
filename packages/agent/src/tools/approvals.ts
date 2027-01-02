@@ -1280,16 +1280,7 @@ export class ApprovalBroker {
       rejectPromise = reject
     })
 
-    const delayMs = Math.max(0, expiresAt - this.now())
-    const expiryTimer = setTimeout(() => {
-      void this.expireApprovalById(approvalId).catch((error: unknown) => {
-        this.ctx
-          ?.logger(APPROVAL_LOGGER_SCOPE)
-          .warn({ err: error, approvalId }, 'single-ticket approval expiry failed')
-      })
-    }, delayMs)
-    expiryTimer.unref?.()
-
+    const expiryTimer = this.createWaiterExpiryTimer(approvalId)
     const detachAbortListener = this.bindWaiterAbortSignal(approvalId, options)
     this.waiters.set(approvalId, {
       approvalId,
@@ -1300,10 +1291,45 @@ export class ApprovalBroker {
       reject: rejectPromise,
       validateEditedArgs: options?.validateEditedArgs,
       detachAbortListener,
-      clearExpiryTimer: () => clearTimeout(expiryTimer),
+      clearExpiryTimer: expiryTimer.clear,
       isSettled: false,
     })
+    expiryTimer.schedule(expiresAt)
     return promise
+  }
+
+  private createWaiterExpiryTimer(approvalId: string): {
+    readonly schedule: (targetExpiresAt: number) => void
+    readonly clear: () => void
+  } {
+    let activeTimer: ReturnType<typeof setTimeout> | null = null
+    const clear = (): void => {
+      if (activeTimer === null) return
+      clearTimeout(activeTimer)
+      activeTimer = null
+    }
+    const schedule = (targetExpiresAt: number): void => {
+      clear()
+      // Round sub-ms remainders up so monotonic libuv timers do not intentionally fire early.
+      const delayMs = Math.max(0, Math.ceil(targetExpiresAt - this.now()))
+      const timer = setTimeout(() => {
+        activeTimer = null
+        if (!this.isWaiterActive(approvalId)) return
+        if (this.now() < targetExpiresAt) {
+          schedule(targetExpiresAt)
+          return
+        }
+        void this.expireWaiterOnTimer(approvalId, schedule)
+      }, delayMs)
+      timer.unref?.()
+      activeTimer = timer
+    }
+    return { schedule, clear }
+  }
+
+  private isWaiterActive(approvalId: string): boolean {
+    const entry = this.waiters.get(approvalId)
+    return entry !== undefined && !entry.isSettled
   }
 
   private async settleExpiredDuringRehydration(
@@ -1640,13 +1666,38 @@ export class ApprovalBroker {
     )
   }
 
-  private async expireApprovalById(approvalId: string): Promise<void> {
+  private async expireWaiterOnTimer(
+    approvalId: string,
+    reschedule: (targetExpiresAt: number) => void,
+  ): Promise<void> {
+    try {
+      const remainingExpiresAt = await this.expireApprovalById(approvalId, () =>
+        this.isWaiterActive(approvalId),
+      )
+      if (remainingExpiresAt !== null && this.isWaiterActive(approvalId)) {
+        reschedule(remainingExpiresAt)
+      }
+    } catch (error: unknown) {
+      this.ctx
+        ?.logger(APPROVAL_LOGGER_SCOPE)
+        .warn({ err: error, approvalId }, 'single-ticket approval expiry failed')
+    }
+  }
+
+  private async expireApprovalById(
+    approvalId: string,
+    shouldProceed?: () => boolean,
+  ): Promise<number | null> {
     const row = await this.selectApprovalRow(approvalId)
+    if (!row || row.status !== ApprovalStatus.PENDING || shouldProceed?.() === false) {
+      return null
+    }
     const nowMs = this.now()
-    if (!row || row.status !== ApprovalStatus.PENDING || row.expires_at > nowMs) {
-      return
+    if (row.expires_at > nowMs) {
+      return row.expires_at
     }
     await this.expireApprovalRowCas(row, nowMs)
+    return null
   }
 
   private async expireApprovalRowCas(row: ApprovalDbRow, nowMs: number): Promise<string | null> {
